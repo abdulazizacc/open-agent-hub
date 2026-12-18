@@ -702,6 +702,10 @@ matter:
   always `false`; no workflow dispatch, run polling, branch creation, test execution, PR creation,
   or task-triggered GitHub API calls exist. The optional GitHub App connection only lists
   repositories and registers explicitly selected repositories as projects.
+  Phase 1 scaffolding is present: `workflows/open-agent-hub.yml`,
+  `migrations/0003_execution_runs.sql`, and `server/execution-callback.mjs`
+  provide the workflow, run table, and callback token format, but execution remains disabled
+  until configuration and real dispatch are implemented.
 - **Agent provider:** not connected. `agentProvider.isConfigured()` is `false`; no agent runs.
 - **Tasks stay queued.** The only server-created log entry is the honest queue message (plus a
   cancellation entry if you cancel). Test results and changed files remain empty until a real
