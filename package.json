@@ -1,14 +1,36 @@
 {
-  "name": "${PROJECT_NAME}",
-  "version": "1.0.0",
-  "description": "",
-  "main": "dist/index.js",
+  "name": "open-agent-hub",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
   "scripts": {
-    "build": "tsc"
+    "dev": "vite",
+    "server": "node server/index.mjs",
+    "start": "node server/index.mjs",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "preview": "vite preview",
+    "test": "node --test test/api.test.mjs test/github.test.mjs",
+    "test:worker": "npm run build && node --test test/worker-api.test.mjs",
+    "hash-password": "node server/hash-password.mjs",
+    "backup": "node server/backup.mjs",
+    "worker:dev": "wrangler dev --local",
+    "worker:deploy": "npm run build && wrangler deploy",
+    "worker:dry-run": "npm run build && wrangler deploy --dry-run --outdir .wrangler/dry-run",
+    "db:migrate:local": "wrangler d1 migrations apply open-agent-hub --local",
+    "db:migrate:remote": "wrangler d1 migrations apply open-agent-hub --remote"
   },
-  "dependencies": {},
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-router-dom": "^7.0.0"
+  },
   "devDependencies": {
-    "typescript": "^5.5.3"
-  },
-  "private": true
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "~5.7.2",
+    "vite": "^6.0.0",
+    "wrangler": "^4.175.0"
+  }
 }

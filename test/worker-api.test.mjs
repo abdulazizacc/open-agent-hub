@@ -1,0 +1,981 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import {
+  hashPasswordPbkdf2,
+  verifyPasswordPbkdf2,
+} from '../server/password-hash.mjs'
+import {
+  SESSION_COOKIE_NAME,
+  assertValidWorkerPasswordHash,
+  clearSessionCookie,
+  createSessionCredentials,
+  hashRateLimitKey,
+  hashSessionToken,
+  safeEqualText,
+  sessionCookie,
+} from '../worker/security.mjs'
+import {
+  createClient,
+  VALID_PROJECT,
+  VALID_TASK,
+} from './helpers.mjs'
+import {
+  MOCK_GITHUB_CONFIG,
+  MOCK_GITHUB_REPOSITORIES,
+  MOCK_GITHUB_SECRETS,
+  createMockGitHub,
+  createTestGitHubKeyPair,
+  startMockGitHubHttpServer,
+} from './github-helpers.mjs'
+import { removeState, startWorkerServer } from './worker-helpers.mjs'
+
+const WORKER_PASSWORD_FIXTURE = 'fixture password that must not appear in a hash'
+
+async function createProject(client, overrides = {}) {
+  const response = await client.request('/api/projects', {
+    method: 'POST',
+    body: { ...VALID_PROJECT, ...overrides },
+  })
+  assert.equal(response.status, 201, JSON.stringify(response.body))
+  return response.body.project
+}
+
+async function createTask(client, projectId, prompt = VALID_TASK.prompt) {
+  const response = await client.request('/api/tasks', {
+    method: 'POST',
+    body: { projectId, prompt },
+  })
+  assert.equal(response.status, 201, JSON.stringify(response.body))
+  return response.body.task
+}
+
+async function signedInClient(server) {
+  const client = createClient(server.baseUrl)
+  const response = await client.login(server.password)
+  assert.equal(response.status, 200, JSON.stringify(response.body))
+  return client
+}
+
+test('worker-compatible password, session, and cookie helpers preserve security properties', async () => {
+  const encoded = await hashPasswordPbkdf2(WORKER_PASSWORD_FIXTURE)
+  assert.match(encoded, /^pbkdf2-sha256\$100000\$[0-9a-f]{32}\$[0-9a-f]{64}$/)
+  assert.ok(!encoded.includes(WORKER_PASSWORD_FIXTURE))
+  assert.equal(await verifyPasswordPbkdf2(WORKER_PASSWORD_FIXTURE, encoded), true)
+  assert.equal(await verifyPasswordPbkdf2('wrong password', encoded), false)
+
+  const second = await hashPasswordPbkdf2(WORKER_PASSWORD_FIXTURE)
+  assert.notEqual(second, encoded, 'PBKDF2 hashes must use unique salts')
+  assert.throws(() => assertValidWorkerPasswordHash('scrypt$16384$8$1$c2FsdHNhbHQ$aGFzaA'))
+
+  // Regression: npm prints its script banner to stdout before the hash. Piping
+  // that output into `wrangler secret put` must not turn a valid hash into a
+  // configuration failure, and the hash must still verify.
+  const npmWrapped = [
+    '> open-agent-hub@0.1.0 hash-password',
+    '> node server/hash-password.mjs "fixture"',
+    '',
+    encoded,
+    '',
+  ].join('\n')
+  assert.doesNotThrow(() => assertValidWorkerPasswordHash(npmWrapped))
+  assert.equal(await verifyPasswordPbkdf2(WORKER_PASSWORD_FIXTURE, npmWrapped), true)
+
+  const prefixed = `HUB_PASSWORD_HASH=${encoded}`
+  assert.doesNotThrow(() => assertValidWorkerPasswordHash(prefixed))
+
+  assert.throws(
+    () => assertValidWorkerPasswordHash(`${encoded}\n${second}`),
+    /more than one PBKDF2 hash/,
+  )
+  assert.throws(() => assertValidWorkerPasswordHash('pbkdf2-sha256$100000$not-hex$also-not-hex'))
+
+  const credentials = await createSessionCredentials()
+  assert.equal(credentials.token.length, 64)
+  assert.equal(credentials.csrfToken.length, 64)
+  assert.equal(await hashSessionToken(credentials.token), credentials.tokenHash)
+  assert.equal(safeEqualText(credentials.csrfToken, credentials.csrfToken), true)
+  assert.equal(safeEqualText(credentials.csrfToken, `${credentials.csrfToken}x`), false)
+  const keyOne = await hashRateLimitKey('login', '203.0.113.10')
+  const keyTwo = await hashRateLimitKey('task-create', '203.0.113.10')
+  assert.notEqual(keyOne, keyTwo)
+  assert.ok(!keyOne.includes('203.0.113.10'), 'Rate-limit keys must not store raw IP addresses')
+
+  const secureCookie = sessionCookie('session-token', 3600, true)
+  assert.match(secureCookie, new RegExp(`^${SESSION_COOKIE_NAME}=session-token;`))
+  assert.match(secureCookie, /; HttpOnly/)
+  assert.match(secureCookie, /; SameSite=Strict/)
+  assert.match(secureCookie, /; Path=\//)
+  assert.match(secureCookie, /; Max-Age=3600/)
+  assert.match(secureCookie, /; Secure$/)
+  const localCookie = sessionCookie('session-token', 3600, false)
+  assert.ok(!localCookie.includes('; Secure'))
+  const cleared = clearSessionCookie(true)
+  assert.match(cleared, /Max-Age=0/)
+  assert.match(cleared, /HttpOnly/)
+  assert.match(cleared, /SameSite=Strict/)
+  assert.match(cleared, /; Secure$/)
+})
+
+test('Worker serves the SPA and enforces authentication, CSRF, Origin, and cookie protections', async () => {
+  const server = await startWorkerServer()
+  try {
+    const health = await fetch(`${server.baseUrl}/api/health`)
+    assert.equal(health.status, 200)
+    assert.deepEqual(await health.json(), { status: 'ok' })
+    assert.equal(health.headers.get('cache-control'), 'no-store')
+    assert.equal(health.headers.get('x-content-type-options'), 'nosniff')
+    assert.equal(health.headers.get('x-frame-options'), 'DENY')
+    assert.match(health.headers.get('content-security-policy'), /frame-ancestors 'none'/)
+
+    const root = await fetch(`${server.baseUrl}/`)
+    assert.equal(root.status, 200)
+    assert.match(root.headers.get('content-type'), /text\/html/)
+    assert.equal(root.headers.get('x-frame-options'), 'DENY')
+    assert.match(root.headers.get('content-security-policy'), /frame-ancestors 'none'/)
+    assert.match(await root.text(), /<div id="root">/)
+
+    const deepLink = await fetch(`${server.baseUrl}/tasks/tsk_example`)
+    assert.equal(deepLink.status, 200)
+    assert.match(await deepLink.text(), /<div id="root">/)
+
+    const assetPath = await fetch(`${server.baseUrl}/assets/missing.js`)
+    assert.equal(assetPath.status, 404)
+
+    const traversal = await fetch(`${server.baseUrl}/%2e%2e/package.json`)
+    assert.ok([400, 403, 404].includes(traversal.status))
+    assert.ok(!(await traversal.text()).includes('"open-agent-hub"'))
+
+    const client = createClient(server.baseUrl)
+    const guarded = [
+      ['GET', '/api/projects'],
+      ['POST', '/api/projects', VALID_PROJECT],
+      ['GET', '/api/tasks'],
+      ['POST', '/api/tasks', VALID_TASK],
+      ['GET', '/api/projects/prj_any'],
+      ['GET', '/api/tasks/tsk_any'],
+      ['POST', '/api/migration/import', { version: 1, projects: [], tasks: [] }],
+      ['POST', '/api/auth/logout'],
+      ['GET', '/api/unknown'],
+    ]
+    for (const [method, path, body] of guarded) {
+      const response = await client.request(path, { method, body })
+      assert.equal(response.status, 401, `${method} ${path}`)
+      assert.equal(response.body.error.code, 'authentication_required')
+    }
+
+    const wrongPassword = await client.login('not-the-password')
+    assert.equal(wrongPassword.status, 401)
+    assert.equal(wrongPassword.body.error.code, 'invalid_credentials')
+    assert.equal(client.cookie, '')
+
+    const login = await client.login(server.password)
+    assert.equal(login.status, 200)
+    assert.equal(login.body.authenticated, true)
+    assert.equal(typeof login.body.csrfToken, 'string')
+    assert.ok(!login.text.includes(server.password))
+    assert.ok(!login.text.includes('pbkdf2-sha256$'))
+    assert.equal(login.setCookies.length, 1)
+    const setCookie = login.setCookies[0]
+    assert.match(setCookie, /^oah_session=/)
+    assert.match(setCookie, /; HttpOnly/)
+    assert.match(setCookie, /; SameSite=Strict/)
+    assert.match(setCookie, /; Path=\//)
+    assert.ok(!setCookie.includes('; Secure'), 'Local HTTP should not set Secure')
+    assert.ok(!setCookie.includes(server.password))
+
+    const session = await client.request('/api/auth/session')
+    assert.equal(session.status, 200)
+    assert.equal(session.body.authenticated, true)
+    assert.equal(session.body.csrfToken, login.body.csrfToken)
+
+    const missingCsrf = await client.request('/api/projects', {
+      method: 'POST',
+      body: VALID_PROJECT,
+      csrf: false,
+    })
+    assert.equal(missingCsrf.status, 403)
+    assert.equal(missingCsrf.body.error.code, 'csrf_failed')
+
+    const wrongCsrf = await client.request('/api/projects', {
+      method: 'POST',
+      body: VALID_PROJECT,
+      csrf: false,
+      headers: { 'X-CSRF-Token': 'wrong-token' },
+    })
+    assert.equal(wrongCsrf.status, 403)
+    assert.equal(wrongCsrf.body.error.code, 'csrf_failed')
+
+    const wrongOrigin = await client.request('/api/projects', {
+      method: 'POST',
+      body: VALID_PROJECT,
+      origin: 'https://attacker.example',
+    })
+    assert.equal(wrongOrigin.status, 403)
+    assert.equal(wrongOrigin.body.error.code, 'origin_rejected')
+
+    const missingOrigin = await client.request('/api/projects', {
+      method: 'POST',
+      body: VALID_PROJECT,
+      origin: null,
+    })
+    assert.equal(missingOrigin.status, 403)
+    assert.equal(missingOrigin.body.error.code, 'origin_rejected')
+
+    const created = await client.request('/api/projects', {
+      method: 'POST',
+      body: VALID_PROJECT,
+    })
+    assert.equal(created.status, 201)
+
+    const oldCookie = client.cookie
+    const logout = await client.request('/api/auth/logout', { method: 'POST' })
+    assert.equal(logout.status, 200)
+    assert.equal(logout.body.ok, true)
+    assert.match(logout.setCookies[0], /Max-Age=0/)
+    assert.equal(client.cookie, '')
+
+    const stale = await fetch(`${server.baseUrl}/api/projects`, {
+      headers: { Cookie: oldCookie },
+    })
+    assert.equal(stale.status, 401)
+  } finally {
+    await server.close()
+  }
+})
+
+test('Worker validates project and task input and enforces the registered project allowlist', async () => {
+  const server = await startWorkerServer()
+  try {
+    const client = await signedInClient(server)
+
+    const invalidProject = await client.request('/api/projects', {
+      method: 'POST',
+      body: {
+        name: 'x',
+        repositoryUrl: 'http://github.com/example/repo',
+        defaultBranch: 'bad branch',
+        checksCommand: 'x'.repeat(501),
+      },
+    })
+    assert.equal(invalidProject.status, 422)
+    assert.equal(invalidProject.body.error.code, 'validation_failed')
+    assert.ok(invalidProject.body.error.fields.name)
+    assert.ok(invalidProject.body.error.fields.repositoryUrl)
+    assert.ok(invalidProject.body.error.fields.defaultBranch)
+    assert.ok(invalidProject.body.error.fields.checksCommand)
+
+    const unexpectedField = await client.request('/api/projects', {
+      method: 'POST',
+      body: { ...VALID_PROJECT, demo: true },
+    })
+    assert.equal(unexpectedField.status, 422)
+    assert.ok(unexpectedField.body.error.fields._form)
+
+    const missingContentType = await client.request('/api/projects', {
+      method: 'POST',
+      rawBody: JSON.stringify(VALID_PROJECT),
+      headers: { 'Content-Type': 'text/plain' },
+    })
+    assert.equal(missingContentType.status, 415)
+
+    const malformedJson = await client.request('/api/projects', {
+      method: 'POST',
+      rawBody: '{"name":',
+      headers: { 'Content-Type': 'application/json' },
+    })
+    assert.equal(malformedJson.status, 400)
+    assert.equal(malformedJson.body.error.code, 'invalid_json')
+
+    const project = await createProject(client, {
+      repositoryUrl: 'https://github.com/Example/Notes-App.git/',
+    })
+    assert.equal(project.repositoryUrl, 'https://github.com/Example/Notes-App')
+
+    const duplicate = await client.request('/api/projects', {
+      method: 'POST',
+      body: {
+        ...VALID_PROJECT,
+        repositoryUrl: 'https://github.com/example/notes-app/',
+      },
+    })
+    assert.equal(duplicate.status, 422)
+    assert.match(duplicate.body.error.fields.repositoryUrl, /already registered/i)
+
+    const unknownProjectTask = await client.request('/api/tasks', {
+      method: 'POST',
+      body: { projectId: 'prj_not_registered', prompt: VALID_TASK.prompt },
+    })
+    assert.equal(unknownProjectTask.status, 422)
+    assert.match(unknownProjectTask.body.error.fields.projectId, /not registered/i)
+
+    const shortPrompt = await client.request('/api/tasks', {
+      method: 'POST',
+      body: { projectId: project.id, prompt: 'too short' },
+    })
+    assert.equal(shortPrompt.status, 422)
+
+    const task = await createTask(client, project.id, `  ${VALID_TASK.prompt}  `)
+    assert.equal(task.status, 'queued')
+    assert.equal(task.prompt, VALID_TASK.prompt)
+    assert.equal(task.logs.length, 1)
+    assert.match(task.logs[0].message, /Waiting for an execution provider/)
+
+    const secondTask = await createTask(
+      client,
+      project.id,
+      'Refactor the export flow and add regression tests.',
+    )
+
+    const tryRunning = await client.request(`/api/tasks/${task.id}`, {
+      method: 'PATCH',
+      body: { status: 'running' },
+    })
+    assert.equal(tryRunning.status, 422)
+    assert.ok(tryRunning.body.error.fields.status)
+
+    const deleteQueued = await client.request(`/api/tasks/${secondTask.id}`, {
+      method: 'DELETE',
+    })
+    assert.equal(deleteQueued.status, 409)
+    assert.equal(deleteQueued.body.error.code, 'invalid_state')
+
+    const deleteProjectInUse = await client.request(`/api/projects/${project.id}`, {
+      method: 'DELETE',
+    })
+    assert.equal(deleteProjectInUse.status, 409)
+    assert.equal(deleteProjectInUse.body.error.code, 'project_in_use')
+
+    const getTask = await client.request(`/api/tasks/${task.id}`)
+    assert.equal(getTask.status, 200)
+    assert.equal(getTask.body.task.id, task.id)
+
+    const cancel = await client.request(`/api/tasks/${task.id}`, {
+      method: 'PATCH',
+      body: { status: 'cancelled' },
+    })
+    assert.equal(cancel.status, 200)
+    assert.equal(cancel.body.task.status, 'cancelled')
+    assert.equal(cancel.body.task.logs.length, 2)
+    assert.equal(cancel.body.task.logs[1].level, 'warning')
+
+    const cancelAgain = await client.request(`/api/tasks/${task.id}`, {
+      method: 'PATCH',
+      body: { status: 'cancelled' },
+    })
+    assert.equal(cancelAgain.status, 409)
+    assert.equal(cancelAgain.body.error.code, 'invalid_state')
+
+    const deleteTask = await client.request(`/api/tasks/${task.id}`, {
+      method: 'DELETE',
+    })
+    assert.equal(deleteTask.status, 200)
+    const deleted = await client.request(`/api/tasks/${task.id}`)
+    assert.equal(deleted.status, 404)
+
+    const racingTask = await createTask(
+      client,
+      project.id,
+      'Handle two cancellation requests without duplicating the cancellation log.',
+    )
+    const [firstCancel, secondCancel] = await Promise.all([
+      client.request(`/api/tasks/${racingTask.id}`, {
+        method: 'PATCH',
+        body: { status: 'cancelled' },
+      }),
+      client.request(`/api/tasks/${racingTask.id}`, {
+        method: 'PATCH',
+        body: { status: 'cancelled' },
+      }),
+    ])
+    for (const response of [firstCancel, secondCancel]) {
+      assert.ok([200, 409].includes(response.status), `unexpected ${response.status}`)
+      if (response.status === 409) {
+        assert.equal(response.body.error.code, 'invalid_state')
+      } else {
+        assert.equal(response.body.task.status, 'cancelled')
+      }
+    }
+    assert.ok(
+      [firstCancel, secondCancel].some((response) => response.status === 200),
+      'one cancellation request must succeed',
+    )
+    const racedTask = await client.request(`/api/tasks/${racingTask.id}`)
+    assert.equal(racedTask.body.task.status, 'cancelled')
+    assert.equal(racedTask.body.task.logs.length, 2)
+    assert.equal(
+      racedTask.body.task.logs.filter(
+        (log) => log.message === 'Task cancelled from the hub.',
+      ).length,
+      1,
+    )
+    const deleteRacedTask = await client.request(`/api/tasks/${racingTask.id}`, {
+      method: 'DELETE',
+    })
+    assert.equal(deleteRacedTask.status, 200)
+
+    const cancelSecond = await client.request(`/api/tasks/${secondTask.id}`, {
+      method: 'PATCH',
+      body: { status: 'cancelled' },
+    })
+    assert.equal(cancelSecond.status, 200)
+    const deleteSecond = await client.request(`/api/tasks/${secondTask.id}`, {
+      method: 'DELETE',
+    })
+    assert.equal(deleteSecond.status, 200)
+
+    const listTasks = await client.request('/api/tasks')
+    assert.equal(listTasks.body.tasks.length, 0)
+    const deleteProject = await client.request(`/api/projects/${project.id}`, {
+      method: 'DELETE',
+    })
+    assert.equal(deleteProject.status, 200)
+    const projects = await client.request('/api/projects')
+    assert.equal(projects.body.projects.length, 0)
+  } finally {
+    await server.close()
+  }
+})
+
+test('Worker imports legacy data atomically, skips demo/invalid records, and deduplicates retries', async () => {
+  const server = await startWorkerServer()
+  try {
+    const client = await signedInClient(server)
+    const existingProject = await createProject(client, {
+      name: 'Existing server project',
+      repositoryUrl: 'https://github.com/acme/existing',
+    })
+
+    const richTask = {
+      id: 'tsk_legacy_rich',
+      projectId: 'prj_legacy_alpha',
+      prompt: 'Add offline draft autosave with conflict handling.',
+      status: 'pr_ready',
+      branchName: 'agent/add-offline-draft-autosave-abc123',
+      createdAt: '2026-01-02T10:00:00.000Z',
+      updatedAt: '2026-01-02T10:05:00.000Z',
+      logs: [
+        {
+          id: 'log_legacy_1',
+          at: '2026-01-02T10:00:00.000Z',
+          level: 'info',
+          message: 'Task queued for Alpha.',
+        },
+        {
+          id: 'log_legacy_2',
+          at: '2026-01-02T10:05:00.000Z',
+          level: 'success',
+          message: 'Checks finished.',
+        },
+      ],
+      tests: [
+        {
+          id: 'test_legacy_1',
+          name: 'autosave suite',
+          outcome: 'passed',
+          durationMs: 1234,
+          details: 'All checks passed',
+        },
+      ],
+      changedFiles: [
+        { path: 'src/editor.ts', change: 'modified', additions: 12, deletions: 3 },
+      ],
+      runUrl: 'https://github.com/acme/alpha/actions/runs/1',
+      pullRequest: {
+        url: 'https://github.com/acme/alpha/pull/7',
+        number: 7,
+        title: 'Add offline autosave',
+      },
+      approvalNote: 'Reviewed in browser before import.',
+    }
+
+    const payload = {
+      version: 1,
+      projects: [
+        {
+          id: 'prj_legacy_alpha',
+          name: 'Alpha',
+          repositoryUrl: 'https://github.com/acme/alpha.git/',
+          defaultBranch: 'main',
+          checksCommand: 'npm test',
+          createdAt: '2026-01-01T09:00:00.000Z',
+        },
+        {
+          id: 'prj_bad_name',
+          name: 'x',
+          repositoryUrl: 'https://github.com/acme/bad',
+          defaultBranch: 'main',
+          checksCommand: '',
+          createdAt: '2026-01-01T09:00:00.000Z',
+        },
+        {
+          id: 'prj_demo',
+          name: 'Demo project',
+          repositoryUrl: 'https://github.com/acme/demo',
+          defaultBranch: 'main',
+          checksCommand: '',
+          createdAt: '2026-01-01T09:00:00.000Z',
+          demo: true,
+        },
+        {
+          id: 'prj_legacy_existing',
+          name: 'Local copy of existing project',
+          repositoryUrl: 'https://github.com/ACME/existing/',
+          defaultBranch: 'main',
+          checksCommand: '',
+          createdAt: '2026-01-01T09:00:00.000Z',
+        },
+        {
+          id: 'prj_legacy_alpha_dup',
+          name: 'Alpha duplicate URL',
+          repositoryUrl: 'https://github.com/acme/alpha/',
+          defaultBranch: 'main',
+          checksCommand: '',
+          createdAt: '2026-01-01T09:00:00.000Z',
+        },
+      ],
+      tasks: [
+        richTask,
+        {
+          id: 'tsk_legacy_existing_link',
+          projectId: 'prj_legacy_existing',
+          prompt: 'Link this task to the project already stored on the server.',
+          status: 'queued',
+          branchName: 'agent/link-existing-xyz789',
+          createdAt: '2026-01-03T08:00:00.000Z',
+          updatedAt: '2026-01-03T08:00:00.000Z',
+          logs: [],
+          tests: [],
+          changedFiles: [],
+        },
+        {
+          id: 'tsk_legacy_dup_project_link',
+          projectId: 'prj_legacy_alpha_dup',
+          prompt: 'Reference the duplicate legacy project record by URL mapping.',
+          status: 'queued',
+          branchName: 'agent/dup-project-link-111111',
+          createdAt: '2026-01-03T09:00:00.000Z',
+          updatedAt: '2026-01-03T09:00:00.000Z',
+          logs: [],
+          tests: [],
+          changedFiles: [],
+        },
+        {
+          id: 'tsk_legacy_orphan',
+          projectId: 'prj_missing',
+          prompt: 'This task references a project that was never valid.',
+          status: 'queued',
+          branchName: 'agent/orphan-000000',
+          createdAt: '2026-01-03T10:00:00.000Z',
+          updatedAt: '2026-01-03T10:00:00.000Z',
+          logs: [],
+          tests: [],
+          changedFiles: [],
+        },
+        {
+          id: 'tsk_legacy_demo',
+          projectId: 'prj_legacy_alpha',
+          prompt: 'Demo task that must never be imported into the real database.',
+          status: 'queued',
+          branchName: 'agent/demo-000000',
+          createdAt: '2026-01-03T11:00:00.000Z',
+          updatedAt: '2026-01-03T11:00:00.000Z',
+          logs: [],
+          tests: [],
+          changedFiles: [],
+          demo: true,
+        },
+        {
+          id: 'tsk_legacy_invalid_prompt',
+          projectId: 'prj_legacy_alpha',
+          prompt: 'short',
+          status: 'queued',
+          branchName: 'agent/invalid-000000',
+          createdAt: '2026-01-03T12:00:00.000Z',
+          updatedAt: '2026-01-03T12:00:00.000Z',
+          logs: [],
+          tests: [],
+          changedFiles: [],
+        },
+      ],
+    }
+
+    const first = await client.request('/api/migration/import', {
+      method: 'POST',
+      body: payload,
+    })
+    assert.equal(first.status, 200, JSON.stringify(first.body))
+    assert.deepEqual(first.body, {
+      projects: { imported: 1, alreadyPresent: 2, invalid: 2 },
+      tasks: { imported: 3, alreadyPresent: 0, invalid: 3 },
+    })
+
+    const projectsAfterFirst = await client.request('/api/projects')
+    assert.equal(projectsAfterFirst.body.projects.length, 2)
+    const alpha = projectsAfterFirst.body.projects.find(
+      (project) => project.id === 'prj_legacy_alpha',
+    )
+    assert.ok(alpha)
+    assert.equal(alpha.repositoryUrl, 'https://github.com/acme/alpha')
+
+    const tasksAfterFirst = await client.request('/api/tasks')
+    assert.equal(tasksAfterFirst.body.tasks.length, 3)
+    const importedRich = tasksAfterFirst.body.tasks.find(
+      (task) => task.id === 'tsk_legacy_rich',
+    )
+    assert.deepEqual(importedRich, richTask)
+    const existingLink = tasksAfterFirst.body.tasks.find(
+      (task) => task.id === 'tsk_legacy_existing_link',
+    )
+    assert.equal(existingLink.projectId, existingProject.id)
+    const dupLink = tasksAfterFirst.body.tasks.find(
+      (task) => task.id === 'tsk_legacy_dup_project_link',
+    )
+    assert.equal(dupLink.projectId, 'prj_legacy_alpha')
+
+    const retry = await client.request('/api/migration/import', {
+      method: 'POST',
+      body: payload,
+    })
+    assert.equal(retry.status, 200)
+    assert.deepEqual(retry.body, {
+      projects: { imported: 0, alreadyPresent: 3, invalid: 2 },
+      tasks: { imported: 0, alreadyPresent: 3, invalid: 3 },
+    })
+
+    const projectsAfterRetry = await client.request('/api/projects')
+    const tasksAfterRetry = await client.request('/api/tasks')
+    assert.equal(projectsAfterRetry.body.projects.length, 2)
+    assert.equal(tasksAfterRetry.body.tasks.length, 3)
+  } finally {
+    await server.close()
+  }
+})
+
+test('Worker rate limits repeated login attempts in D1', async () => {
+  const server = await startWorkerServer()
+  try {
+    const client = createClient(server.baseUrl)
+    for (let attempt = 1; attempt <= 8; attempt += 1) {
+      const response = await client.login(`wrong-password-${attempt}`)
+      assert.equal(response.status, 401, `attempt ${attempt}`)
+    }
+    const blocked = await client.login(server.password)
+    assert.equal(blocked.status, 429)
+    assert.equal(blocked.body.error.code, 'rate_limited')
+    assert.ok(Number(blocked.headers.get('retry-after')) >= 1)
+    assert.equal(client.cookie, '')
+  } finally {
+    await server.close()
+  }
+})
+
+test('Worker persists D1 data and hashed sessions across restarts', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'oah-worker-persist-'))
+  let first
+  let second
+  try {
+    first = await startWorkerServer({ persistTo: stateDir, migrate: true })
+    const client = await signedInClient(first)
+    const project = await createProject(client)
+    const task = await createTask(client, project.id)
+    const savedCookie = client.cookie
+    const savedCsrf = client.csrfToken
+    await first.close()
+    first = null
+
+    second = await startWorkerServer({ persistTo: stateDir, migrate: false })
+    const restarted = createClient(second.baseUrl)
+    restarted.cookie = savedCookie
+    restarted.csrfToken = savedCsrf
+
+    const projects = await restarted.request('/api/projects')
+    assert.equal(projects.status, 200)
+    assert.equal(projects.body.projects.length, 1)
+    assert.equal(projects.body.projects[0].id, project.id)
+
+    const tasks = await restarted.request('/api/tasks')
+    assert.equal(tasks.status, 200)
+    assert.equal(tasks.body.tasks.length, 1)
+    assert.equal(tasks.body.tasks[0].id, task.id)
+
+    const cancel = await restarted.request(`/api/tasks/${task.id}`, {
+      method: 'PATCH',
+      body: { status: 'cancelled' },
+    })
+    assert.equal(cancel.status, 200)
+    assert.equal(cancel.body.task.status, 'cancelled')
+    assert.equal(cancel.body.task.logs.length, 2)
+  } finally {
+    if (first) await first.close()
+    if (second) await second.close()
+    await removeState(stateDir)
+  }
+})
+
+test('Worker reports GitHub as unconfigured when App settings are absent', async () => {
+  const server = await startWorkerServer()
+  try {
+    const client = await signedInClient(server)
+    const status = await client.request('/api/github/status')
+    assert.equal(status.status, 200)
+    assert.deepEqual(status.body, { configured: false, connected: false })
+
+    const start = await client.request('/api/github/connect/start', {
+      method: 'POST',
+    })
+    assert.equal(start.status, 503)
+    assert.equal(start.body.error.code, 'github_not_configured')
+  } finally {
+    await server.close()
+  }
+})
+
+test('Worker connects GitHub, lists repositories, adds selected projects, and stores no credentials', async () => {
+  const keyPair = createTestGitHubKeyPair('pkcs8')
+  const mock = createMockGitHub({ publicKey: keyPair.publicKey })
+  const mockServer = await startMockGitHubHttpServer(mock)
+  let server
+  try {
+    server = await startWorkerServer({
+      vars: {
+        HUB_GITHUB_APP_ID: MOCK_GITHUB_CONFIG.appId,
+        HUB_GITHUB_CLIENT_ID: MOCK_GITHUB_CONFIG.clientId,
+        HUB_GITHUB_CLIENT_SECRET: MOCK_GITHUB_CONFIG.clientSecret,
+        HUB_GITHUB_APP_SLUG: MOCK_GITHUB_CONFIG.slug,
+        HUB_GITHUB_APP_PRIVATE_KEY: keyPair.privateKeyPem.replace(/\r?\n/g, '\\n'),
+        HUB_GITHUB_API_BASE_URL: mockServer.baseUrl,
+        HUB_GITHUB_WEB_BASE_URL: mockServer.baseUrl,
+      },
+    })
+    const client = await signedInClient(server)
+
+    const before = await client.request('/api/github/status')
+    assert.equal(before.status, 200)
+    assert.deepEqual(before.body, { configured: true, connected: false })
+
+    const start = await client.request('/api/github/connect/start', {
+      method: 'POST',
+    })
+    assert.equal(start.status, 200)
+    const installUrl = new URL(start.body.installUrl)
+    assert.equal(installUrl.origin, mockServer.baseUrl)
+    assert.equal(
+      installUrl.pathname,
+      `/apps/${MOCK_GITHUB_CONFIG.slug}/installations/new`,
+    )
+    const installState = installUrl.searchParams.get('state')
+    assert.ok(installState)
+
+    const install = await client.request('/api/github/connect/install', {
+      method: 'POST',
+      body: { installationId: '4242', state: installState },
+    })
+    assert.equal(install.status, 200, JSON.stringify(install.body))
+    const authorizeUrl = new URL(install.body.authorizeUrl)
+    assert.equal(authorizeUrl.origin, mockServer.baseUrl)
+    assert.equal(authorizeUrl.pathname, '/login/oauth/authorize')
+    assert.equal(
+      authorizeUrl.searchParams.get('redirect_uri'),
+      `${server.baseUrl}/github/callback`,
+    )
+    assert.equal(authorizeUrl.searchParams.get('code_challenge_method'), 'S256')
+    const oauthState = authorizeUrl.searchParams.get('state')
+    const challenge = authorizeUrl.searchParams.get('code_challenge')
+    assert.ok(oauthState && challenge)
+
+    const complete = await client.request('/api/github/connect/complete', {
+      method: 'POST',
+      body: { code: mock.state.oauthCode, state: oauthState },
+    })
+    assert.equal(complete.status, 200, JSON.stringify(complete.body))
+    assert.equal(complete.body.connection.accountLogin, 'octocat')
+    assert.equal(complete.body.connection.accountType, 'User')
+
+    const exchange = mock.state.calls.tokenExchange[0]
+    assert.equal(
+      createHash('sha256').update(exchange.codeVerifier).digest('base64url'),
+      challenge,
+    )
+    assert.equal(mock.state.calls.accessTokens.length, 0)
+    assert.equal(mock.state.calls.revocations.length, 1)
+
+    const repositories = await client.request('/api/github/repositories')
+    assert.equal(repositories.status, 200, JSON.stringify(repositories.body))
+    assert.equal(mock.state.calls.accessTokens.length, 1)
+    assert.equal(mock.state.calls.accessTokens[0].installationId, '4242')
+    assert.equal(mock.state.calls.accessTokens[0].decoded.header.alg, 'RS256')
+    assert.equal(
+      mock.state.calls.accessTokens[0].decoded.payload.iss,
+      MOCK_GITHUB_CONFIG.appId,
+    )
+    assert.deepEqual(
+      repositories.body.repositories.map((repository) => ({
+        id: repository.id,
+        fullName: repository.fullName,
+        owner: repository.owner,
+        visibility: repository.visibility,
+        defaultBranch: repository.defaultBranch,
+        registered: repository.registered,
+      })),
+      MOCK_GITHUB_REPOSITORIES.map((repository) => ({
+        id: repository.id,
+        fullName: repository.full_name,
+        owner: repository.owner.login,
+        visibility: repository.visibility,
+        defaultBranch: repository.default_branch,
+        registered: false,
+      })),
+    )
+    assert.equal(
+      JSON.stringify(repositories.body).includes(MOCK_GITHUB_SECRETS.installationToken),
+      false,
+    )
+    assert.equal(
+      JSON.stringify(repositories.body).includes(mock.state.lastJwt),
+      false,
+    )
+
+    const add = await client.request('/api/github/projects', {
+      method: 'POST',
+      body: { repositoryIds: [102] },
+    })
+    assert.equal(add.status, 201, JSON.stringify(add.body))
+    assert.equal(add.body.projects.length, 1)
+    assert.equal(add.body.projects[0].name, 'private-notes')
+    assert.equal(
+      add.body.projects[0].repositoryUrl,
+      'https://github.com/octocat/private-notes',
+    )
+    assert.equal(add.body.projects[0].defaultBranch, 'develop')
+
+    const duplicate = await client.request('/api/github/projects', {
+      method: 'POST',
+      body: { repositoryIds: [102] },
+    })
+    assert.equal(duplicate.status, 409)
+    assert.equal(duplicate.body.error.code, 'project_already_registered')
+
+    const repositoriesAfter = await client.request('/api/github/repositories')
+    assert.equal(repositoriesAfter.status, 200)
+    assert.equal(
+      repositoriesAfter.body.repositories.find((repository) => repository.id === 102)
+        .registered,
+      true,
+    )
+
+    const disconnect = await client.request('/api/github/disconnect', {
+      method: 'POST',
+    })
+    assert.equal(disconnect.status, 200)
+    assert.deepEqual(disconnect.body, { ok: true, connected: false })
+    const after = await client.request('/api/github/status')
+    assert.deepEqual(after.body, { configured: true, connected: false })
+    const projects = await client.request('/api/projects')
+    assert.equal(projects.status, 200)
+    assert.equal(projects.body.projects.length, 1)
+    const listAfter = await client.request('/api/github/repositories')
+    assert.equal(listAfter.status, 409)
+    assert.equal(listAfter.body.error.code, 'github_not_connected')
+
+    const combinedLogs = server.logs.join('')
+    for (const secret of [
+      MOCK_GITHUB_CONFIG.clientSecret,
+      MOCK_GITHUB_SECRETS.userToken,
+      MOCK_GITHUB_SECRETS.installationToken,
+    ]) {
+      assert.equal(combinedLogs.includes(secret), false)
+    }
+  } finally {
+    if (server) await server.close()
+    await mockServer.close()
+  }
+})
+
+test('Worker resumes GitHub OAuth directly when one active installation exists', async () => {
+  const keyPair = createTestGitHubKeyPair('pkcs8')
+  const mock = createMockGitHub({ publicKey: keyPair.publicKey })
+  mock.state.appInstallations = [mock.state.installation]
+  const mockServer = await startMockGitHubHttpServer(mock)
+  let server
+  try {
+    server = await startWorkerServer({
+      vars: {
+        HUB_GITHUB_APP_ID: MOCK_GITHUB_CONFIG.appId,
+        HUB_GITHUB_CLIENT_ID: MOCK_GITHUB_CONFIG.clientId,
+        HUB_GITHUB_CLIENT_SECRET: MOCK_GITHUB_CONFIG.clientSecret,
+        HUB_GITHUB_APP_SLUG: MOCK_GITHUB_CONFIG.slug,
+        HUB_GITHUB_APP_PRIVATE_KEY: keyPair.privateKeyPem.replace(/\r?\n/g, '\\n'),
+        HUB_GITHUB_API_BASE_URL: mockServer.baseUrl,
+        HUB_GITHUB_WEB_BASE_URL: mockServer.baseUrl,
+      },
+    })
+    const client = await signedInClient(server)
+
+    const start = await client.request('/api/github/connect/start', {
+      method: 'POST',
+    })
+    assert.equal(start.status, 200, JSON.stringify(start.body))
+    assert.equal('installUrl' in start.body, false)
+    assert.equal(typeof start.body.authorizeUrl, 'string')
+
+    const authorizeUrl = new URL(start.body.authorizeUrl)
+    assert.equal(authorizeUrl.origin, mockServer.baseUrl)
+    assert.equal(authorizeUrl.pathname, '/login/oauth/authorize')
+    assert.equal(
+      authorizeUrl.searchParams.get('redirect_uri'),
+      `${server.baseUrl}/github/callback`,
+    )
+    assert.equal(authorizeUrl.searchParams.get('code_challenge_method'), 'S256')
+    const oauthState = authorizeUrl.searchParams.get('state')
+    const challenge = authorizeUrl.searchParams.get('code_challenge')
+    assert.ok(oauthState && challenge)
+
+    assert.equal(mock.state.calls.listInstallations.length, 1)
+    assert.equal(mock.state.calls.listInstallations[0].decoded.header.alg, 'RS256')
+    assert.equal(
+      mock.state.calls.listInstallations[0].decoded.payload.iss,
+      MOCK_GITHUB_CONFIG.appId,
+    )
+    assert.equal(JSON.stringify(start.body).includes(mock.state.lastJwt), false)
+
+    const complete = await client.request('/api/github/connect/complete', {
+      method: 'POST',
+      body: { code: mock.state.oauthCode, state: oauthState },
+    })
+    assert.equal(complete.status, 200, JSON.stringify(complete.body))
+    assert.equal(complete.body.connection.accountLogin, 'octocat')
+    assert.equal(complete.body.connection.accountType, 'User')
+
+    const exchange = mock.state.calls.tokenExchange[0]
+    assert.equal(
+      createHash('sha256').update(exchange.codeVerifier).digest('base64url'),
+      challenge,
+    )
+    assert.equal(mock.state.calls.userInstallations.length, 1)
+    assert.equal(mock.state.calls.revocations.length, 1)
+    assert.equal(mock.state.calls.revocations[0].revokedToken, MOCK_GITHUB_SECRETS.userToken)
+
+    const status = await client.request('/api/github/status')
+    assert.equal(status.status, 200)
+    assert.equal(status.body.configured, true)
+    assert.equal(status.body.connected, true)
+    assert.equal(status.body.connection.accountLogin, 'octocat')
+
+    for (const secret of [
+      MOCK_GITHUB_CONFIG.clientSecret,
+      MOCK_GITHUB_SECRETS.userToken,
+      MOCK_GITHUB_SECRETS.installationToken,
+    ]) {
+      assert.equal(JSON.stringify(start.body).includes(secret), false)
+      assert.equal(JSON.stringify(complete.body).includes(secret), false)
+      assert.equal(server.logs.join('').includes(secret), false)
+    }
+  } finally {
+    if (server) await server.close()
+    await mockServer.close()
+  }
+})

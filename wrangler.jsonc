@@ -1,0 +1,36 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "open-agent-hub",
+	"main": "worker/index.mjs",
+	"compatibility_date": "2026-08-06",
+	// Every request goes through the Worker first so /api/* is always guarded
+	// and the SPA shell/asset fallback keeps the Node server's 404 behavior.
+	"assets": {
+		"directory": "./dist",
+		"binding": "ASSETS",
+		"not_found_handling": "none",
+		"run_worker_first": true
+	},
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "open-agent-hub",
+			"database_id": "0961fd2e-84b3-4c37-b9c9-3214d28760dd",
+			"migrations_dir": "migrations"
+		}
+	],
+	// Optional plain (non-secret) Worker variables. Put HUB_PASSWORD_HASH,
+	// HUB_GITHUB_CLIENT_SECRET, and HUB_GITHUB_APP_PRIVATE_KEY in Wrangler
+	// secrets, never here or in VITE_* variables.
+	// The public GitHub App identifiers may be plain vars. GitHub integration
+	// stays off unless all five required HUB_GITHUB_* values are present.
+	"vars": {
+		"HUB_PUBLIC_ORIGIN": "https://open-agent-hub.the-azizanwer.workers.dev",
+		"HUB_GITHUB_APP_ID": "6286941",
+		"HUB_GITHUB_CLIENT_ID": "Iv23liYV2wUwQO9cKS33",
+		"HUB_GITHUB_APP_SLUG": "my-openagenthub"
+	},
+	"observability": {
+		"enabled": true
+	}
+}

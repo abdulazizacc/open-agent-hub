@@ -1,11 +1,42 @@
-/tmp
-/out-tsc
+# Dependencies
+node_modules/
 
-/node_modules
+# Build output
+dist/
+dist-ssr/
+*.local
+
+# Local database files and backups (never commit private server data)
+data/
+backups/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Environment files (never commit real values)
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+
+# Cloudflare Wrangler local state and dry-run output
+.wrangler/
+!.dev.vars.example
+
+# Logs
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
-/.pnp
-.pnp.js
+pnpm-debug.log*
 
-.vscode/*
+# Test / coverage output
+coverage/
+playwright-report/
+test-results/
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

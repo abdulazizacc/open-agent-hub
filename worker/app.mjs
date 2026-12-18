@@ -1,0 +1,1222 @@
+import {
+  GitHubProviderError,
+  createGitHubPkcePair,
+  createGitHubProviderFromEnv,
+  createGitHubStateToken,
+  githubRepositoryToProjectCandidate,
+} from '../server/github-provider.mjs'
+import {
+  cancelTask,
+  clearRateLimit,
+  consumeRateLimit,
+  deleteAllGitHubOAuthStates,
+  deleteExpiredGitHubOAuthStates,
+  deleteExpiredSessions,
+  deleteGitHubConnection,
+  deleteProject,
+  deleteSession,
+  deleteTask,
+  getGitHubConnection,
+  getProject,
+  getSession,
+  getTask,
+  insertGitHubOAuthState,
+  insertProject,
+  insertSession,
+  insertTask,
+  listProjects,
+  listTasks,
+  projectHasTasks,
+  projectInsertStatement,
+  saveGitHubConnection,
+  takeGitHubOAuthState,
+  updateProject,
+} from './db.mjs'
+import { importLegacyData } from './migration.mjs'
+import {
+  SESSION_COOKIE_NAME,
+  assertValidWorkerPasswordHash,
+  clearSessionCookie,
+  createSessionCredentials,
+  hashRateLimitKey,
+  hashSessionToken,
+  parseCookies,
+  safeEqualText,
+  sessionCookie,
+  verifyPassword,
+} from './security.mjs'
+import {
+  hasErrors,
+  hasOnlyKeys,
+  isRecord,
+  validateProjectCreate,
+  validateProjectFields,
+  validateProjectUpdate,
+  validateTaskCreate,
+  validateTaskUpdate,
+} from '../server/validation.mjs'
+
+const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const DEFAULT_LOGIN_RATE_LIMIT = { windowMs: 15 * 60 * 1000, max: 8 }
+const DEFAULT_TASK_RATE_LIMIT = { windowMs: 60 * 1000, max: 30 }
+const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024
+const GITHUB_STATE_TTL_MS = 10 * 60 * 1000
+const MAX_GITHUB_REPO_SELECTION = 50
+const GITHUB_INSTALLATION_ID_PATTERN = /^\d{1,30}$/
+
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "font-src 'self'",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join('; ')
+
+const BASE_SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy': CONTENT_SECURITY_POLICY,
+}
+
+class HttpError extends Error {
+  constructor(status, code, message, fields, headers = {}) {
+    super(message)
+    this.name = 'HttpError'
+    this.status = status
+    this.code = code
+    this.fields = fields
+    this.headers = headers
+  }
+}
+
+class ConfigurationError extends Error {}
+
+function jsonResponse(status, payload, extraHeaders = {}) {
+  const headers = new Headers({
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  })
+  for (const [key, value] of Object.entries(extraHeaders)) {
+    headers.set(key, value)
+  }
+  return new Response(JSON.stringify(payload), { status, headers })
+}
+
+function withSecurityHeaders(response) {
+  const headers = new Headers(response.headers)
+  for (const [key, value] of Object.entries(BASE_SECURITY_HEADERS)) {
+    headers.set(key, value)
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  })
+}
+
+function methodNotAllowed(allowed) {
+  return new HttpError(405, 'method_not_allowed', 'Method not allowed.', undefined, {
+    Allow: allowed.join(', '),
+  })
+}
+
+function createId(prefix) {
+  return `${prefix}_${crypto.randomUUID()}`
+}
+
+function slugifyPrompt(prompt, maxLength = 32) {
+  const firstLine = prompt.split('\n')[0] ?? ''
+  const slug = firstLine
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, maxLength)
+    .replace(/-+$/g, '')
+  return slug || 'task'
+}
+
+function makeBranchName(prompt, suffix) {
+  return `agent/${slugifyPrompt(prompt)}-${suffix}`
+}
+
+function isCancellableStatus(status) {
+  return status === 'queued' || status === 'running' || status === 'needs_approval'
+}
+
+function isTerminalStatus(status) {
+  return status === 'failed' || status === 'completed' || status === 'cancelled'
+}
+
+function decodeSegment(value) {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    throw new HttpError(400, 'invalid_path', 'The request path is invalid.')
+  }
+}
+
+function hasFileExtension(pathname) {
+  const lastSegment = pathname.split('/').pop() ?? ''
+  return lastSegment.includes('.')
+}
+
+function parseSessionTtlMs(env) {
+  const raw = env.HUB_SESSION_TTL_HOURS
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return DEFAULT_SESSION_TTL_MS
+  }
+  const hours = Number(raw)
+  if (!Number.isFinite(hours) || hours <= 0 || hours > 24 * 365) {
+    throw new ConfigurationError(
+      'HUB_SESSION_TTL_HOURS must be a positive number no greater than 8760.',
+    )
+  }
+  return Math.round(hours * 60 * 60 * 1000)
+}
+
+function resolveConfig(env, options) {
+  const passwordHash =
+    typeof env.HUB_PASSWORD_HASH === 'string' ? env.HUB_PASSWORD_HASH.trim() : ''
+  if (!passwordHash) {
+    throw new ConfigurationError(
+      'HUB_PASSWORD_HASH is not set. Run npm run hash-password and store the result with wrangler secret put HUB_PASSWORD_HASH.',
+    )
+  }
+  try {
+    assertValidWorkerPasswordHash(passwordHash)
+  } catch (error) {
+    throw new ConfigurationError(
+      error instanceof Error ? error.message : 'HUB_PASSWORD_HASH is invalid for Cloudflare Workers.',
+    )
+  }
+  if (!env.DB) {
+    throw new ConfigurationError('The Cloudflare D1 binding DB is not configured.')
+  }
+  if (!env.ASSETS) {
+    throw new ConfigurationError('The Cloudflare static assets binding ASSETS is not configured.')
+  }
+
+  const now = options.now ?? (() => Date.now())
+  return {
+    db: env.DB,
+    assets: env.ASSETS,
+    passwordHash,
+    now,
+    sessionTtlMs: options.sessionTtlMs ?? parseSessionTtlMs(env),
+    publicOrigin: (env.HUB_PUBLIC_ORIGIN ?? '').trim().replace(/\/+$/, '') || null,
+    maxBodyBytes: options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES,
+    loginRateLimit: { ...DEFAULT_LOGIN_RATE_LIMIT, ...(options.loginRateLimit ?? {}) },
+    taskRateLimit: { ...DEFAULT_TASK_RATE_LIMIT, ...(options.taskRateLimit ?? {}) },
+    logger: options.logger ?? console,
+    githubProvider:
+      'githubProvider' in options
+        ? options.githubProvider
+        : createGitHubProviderFromEnv(env, {
+            now,
+            fetch: options.githubFetch,
+          }),
+  }
+}
+
+function expectedOrigin(request, config) {
+  if (config.publicOrigin) return config.publicOrigin
+  return new URL(request.url).origin
+}
+
+function clientAddress(request) {
+  const connectingIp = request.headers.get('CF-Connecting-IP')
+  return connectingIp?.trim() || 'unknown'
+}
+
+function assertAllowedOrigin(request, config) {
+  const origin = request.headers.get('Origin')
+  if (typeof origin !== 'string' || !origin || origin !== expectedOrigin(request, config)) {
+    throw new HttpError(403, 'origin_rejected', 'Request origin is not allowed.')
+  }
+}
+
+function assertCsrf(request, session) {
+  const token = request.headers.get('X-CSRF-Token')
+  if (typeof token !== 'string' || !safeEqualText(token, session.csrfToken)) {
+    throw new HttpError(
+      403,
+      'csrf_failed',
+      'Security check failed. Refresh the page and try again.',
+    )
+  }
+}
+
+function assertJsonContentType(request) {
+  const contentType = request.headers.get('Content-Type')
+  const normalized =
+    typeof contentType === 'string' ? contentType.split(';')[0].trim().toLowerCase() : ''
+  if (normalized !== 'application/json') {
+    throw new HttpError(
+      415,
+      'unsupported_media_type',
+      'Requests with a body must use application/json.',
+    )
+  }
+}
+
+async function readJsonBody(request, limit) {
+  const declaredLength = request.headers.get('Content-Length')
+  if (declaredLength && Number(declaredLength) > limit) {
+    throw new HttpError(413, 'payload_too_large', 'Request body is too large.')
+  }
+  if (!request.body) {
+    throw new HttpError(400, 'invalid_json', 'Request body must be valid JSON.')
+  }
+
+  const reader = request.body.getReader()
+  const chunks = []
+  let size = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > limit) {
+        await reader.cancel()
+        throw new HttpError(413, 'payload_too_large', 'Request body is too large.')
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+
+  if (size === 0) {
+    throw new HttpError(400, 'invalid_json', 'Request body must be valid JSON.')
+  }
+  const body = new Uint8Array(size)
+  let offset = 0
+  for (const chunk of chunks) {
+    body.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(body))
+  } catch {
+    throw new HttpError(400, 'invalid_json', 'Request body must be valid JSON.')
+  }
+  return parsed
+}
+
+async function getAuth(request, db, now) {
+  const cookies = parseCookies(request.headers.get('Cookie'))
+  const token = cookies[SESSION_COOKIE_NAME]
+  if (!token) return null
+  const tokenHash = await hashSessionToken(token)
+  const session = await getSession(db, tokenHash)
+  if (!session) return null
+  if (session.expiresAt <= now()) {
+    await deleteSession(db, tokenHash)
+    return null
+  }
+  return session
+}
+
+async function requireAuth(request, db, now) {
+  const session = await getAuth(request, db, now)
+  if (!session) {
+    throw new HttpError(401, 'authentication_required', 'Sign in to continue.')
+  }
+  return session
+}
+
+async function enforceRateLimit(request, db, scope, limit, now) {
+  const key = await hashRateLimitKey(scope, clientAddress(request))
+  const result = await consumeRateLimit(db, {
+    key,
+    windowMs: limit.windowMs,
+    max: limit.max,
+    now: now(),
+  })
+  if (!result.allowed) {
+    throw new HttpError(
+      429,
+      'rate_limited',
+      `Too many attempts. Try again in ${result.retryAfterSeconds} seconds.`,
+      undefined,
+      { 'Retry-After': String(result.retryAfterSeconds) },
+    )
+  }
+  return key
+}
+
+function cookieIsSecure(request) {
+  return new URL(request.url).protocol === 'https:'
+}
+
+async function handleLogin(request, config) {
+  assertAllowedOrigin(request, config)
+  assertJsonContentType(request)
+
+  const rateKey = await enforceRateLimit(
+    request,
+    config.db,
+    'login',
+    config.loginRateLimit,
+    config.now,
+  )
+  const body = await readJsonBody(request, 16 * 1024)
+  if (!isRecord(body) || !hasOnlyKeys(body, ['password'])) {
+    throw new HttpError(422, 'validation_failed', 'Enter your password.', {
+      password: 'Enter your password.',
+    })
+  }
+  if (typeof body.password !== 'string' || body.password.length === 0) {
+    throw new HttpError(422, 'validation_failed', 'Enter your password.', {
+      password: 'Enter your password.',
+    })
+  }
+  if (body.password.length > 1024) {
+    throw new HttpError(422, 'validation_failed', 'Enter your password.', {
+      password: 'Password is too long.',
+    })
+  }
+  if (!(await verifyPassword(body.password, config.passwordHash))) {
+    throw new HttpError(401, 'invalid_credentials', 'Incorrect password.')
+  }
+
+  await clearRateLimit(config.db, rateKey)
+  await deleteExpiredSessions(config.db, config.now())
+
+  const existingSession = await getAuth(request, config.db, config.now)
+  if (existingSession) {
+    await deleteSession(config.db, existingSession.tokenHash)
+  }
+
+  const credentials = await createSessionCredentials()
+  const createdAt = config.now()
+  await insertSession(config.db, {
+    tokenHash: credentials.tokenHash,
+    csrfToken: credentials.csrfToken,
+    createdAt,
+    expiresAt: createdAt + config.sessionTtlMs,
+  })
+
+  return jsonResponse(
+    200,
+    { authenticated: true, csrfToken: credentials.csrfToken },
+    {
+      'Set-Cookie': sessionCookie(
+        credentials.token,
+        Math.floor(config.sessionTtlMs / 1000),
+        cookieIsSecure(request),
+      ),
+    },
+  )
+}
+
+function projectNotFound() {
+  return new HttpError(404, 'project_not_found', 'Project not found.')
+}
+
+function taskNotFound() {
+  return new HttpError(404, 'task_not_found', 'Task not found.')
+}
+
+function githubCallbackUrl(request, config) {
+  return `${expectedOrigin(request, config)}/github/callback`
+}
+
+function publicGitHubConnection(connection) {
+  return {
+    accountLogin: connection.accountLogin,
+    accountType: connection.accountType,
+    connectedAt: connection.connectedAt,
+  }
+}
+
+function throwGitHubError(error, config) {
+  if (!(error instanceof GitHubProviderError)) throw error
+  try {
+    config.logger.error('[open-agent-hub] github request failed', error.code)
+  } catch {
+    // Logging must never expose credentials or crash the request.
+  }
+  if (error.code === 'installation_not_authorized') {
+    throw new HttpError(
+      403,
+      'github_installation_not_authorized',
+      'That GitHub installation is not available to the authorized GitHub account. Choose the installation and try again.',
+    )
+  }
+  if (error.code === 'installation_unavailable') {
+    throw new HttpError(
+      409,
+      'github_installation_unavailable',
+      'The GitHub App installation is no longer available. Disconnect GitHub and connect it again.',
+    )
+  }
+  if (error.code === 'oauth_exchange_failed') {
+    throw new HttpError(
+      400,
+      'github_authorization_failed',
+      'GitHub authorization could not be completed. Start the connection flow again.',
+    )
+  }
+  if (error.code === 'github_too_many_repositories') {
+    throw new HttpError(
+      422,
+      'github_too_many_repositories',
+      'This GitHub App installation has too many repositories to list. Limit the installation to fewer repositories on GitHub.',
+    )
+  }
+  if (error.code === 'github_app_key_invalid') {
+    throw new HttpError(
+      503,
+      'github_not_configured',
+      'GitHub integration is not configured correctly on the server.',
+    )
+  }
+  throw new HttpError(
+    502,
+    'github_unavailable',
+    'GitHub could not complete the request. Try again.',
+  )
+}
+
+async function handleApi(request, url, method, config) {
+  const pathname = url.pathname
+  const db = config.db
+  const now = config.now
+
+  if (pathname === '/api/auth/logout') {
+    if (method !== 'POST') throw methodNotAllowed(['POST'])
+    const session = await requireAuth(request, db, now)
+    assertAllowedOrigin(request, config)
+    assertCsrf(request, session)
+    await deleteSession(db, session.tokenHash)
+    return jsonResponse(
+      200,
+      { ok: true },
+      { 'Set-Cookie': clearSessionCookie(cookieIsSecure(request)) },
+    )
+  }
+
+  const session = await requireAuth(request, db, now)
+  const mutating = method !== 'GET' && method !== 'HEAD'
+  if (mutating) {
+    assertAllowedOrigin(request, config)
+    assertCsrf(request, session)
+  }
+
+  if (pathname === '/api/github/status') {
+    if (method !== 'GET') throw methodNotAllowed(['GET'])
+    if (!config.githubProvider) {
+      return jsonResponse(200, { configured: false, connected: false })
+    }
+    const connection = await getGitHubConnection(db)
+    if (!connection) {
+      return jsonResponse(200, { configured: true, connected: false })
+    }
+    return jsonResponse(200, {
+      configured: true,
+      connected: true,
+      connection: publicGitHubConnection(connection),
+    })
+  }
+
+  if (pathname === '/api/github/connect/start') {
+    if (method !== 'POST') throw methodNotAllowed(['POST'])
+    if (!config.githubProvider) {
+      throw new HttpError(
+        503,
+        'github_not_configured',
+        'GitHub integration is not configured on this server.',
+      )
+    }
+    const currentNow = now()
+    const redirectUri = githubCallbackUrl(request, config)
+    let activeInstallation = null
+    try {
+      const installations = await config.githubProvider.listInstallations()
+      const active = installations.filter(
+        (installation) => installation.suspendedAt == null,
+      )
+      if (active.length === 1) activeInstallation = active[0]
+    } catch {
+      // Fall back to the install flow when GitHub cannot list installations.
+      activeInstallation = null
+    }
+
+    if (activeInstallation) {
+      const pkce = await createGitHubPkcePair()
+      const oauthState = createGitHubStateToken()
+      await insertGitHubOAuthState(db, {
+        stateHash: await hashSessionToken(oauthState),
+        sessionTokenHash: session.tokenHash,
+        purpose: 'oauth',
+        installationId: activeInstallation.installationId,
+        codeVerifier: pkce.verifier,
+        redirectUri,
+        createdAt: currentNow,
+        expiresAt: currentNow + GITHUB_STATE_TTL_MS,
+      })
+      try {
+        const authorizeUrl = config.githubProvider.buildAuthorizeUrl({
+          state: oauthState,
+          codeChallenge: pkce.challenge,
+          redirectUri,
+        })
+        return jsonResponse(200, { authorizeUrl })
+      } catch (error) {
+        throwGitHubError(error, config)
+      }
+    }
+
+    const state = createGitHubStateToken()
+    await insertGitHubOAuthState(db, {
+      stateHash: await hashSessionToken(state),
+      sessionTokenHash: session.tokenHash,
+      purpose: 'install',
+      installationId: null,
+      codeVerifier: null,
+      redirectUri,
+      createdAt: currentNow,
+      expiresAt: currentNow + GITHUB_STATE_TTL_MS,
+    })
+    try {
+      const installUrl = config.githubProvider.buildInstallUrl({ state })
+      return jsonResponse(200, { installUrl })
+    } catch (error) {
+      throwGitHubError(error, config)
+    }
+  }
+
+  if (pathname === '/api/github/connect/install') {
+    if (method !== 'POST') throw methodNotAllowed(['POST'])
+    if (!config.githubProvider) {
+      throw new HttpError(
+        503,
+        'github_not_configured',
+        'GitHub integration is not configured on this server.',
+      )
+    }
+    assertJsonContentType(request)
+    const body = await readJsonBody(request, 16 * 1024)
+    if (
+      !isRecord(body) ||
+      !hasOnlyKeys(body, ['installationId', 'state']) ||
+      typeof body.installationId !== 'string' ||
+      !GITHUB_INSTALLATION_ID_PATTERN.test(body.installationId) ||
+      typeof body.state !== 'string' ||
+      !body.state ||
+      body.state.length > 256
+    ) {
+      throw new HttpError(
+        422,
+        'validation_failed',
+        'The GitHub connection request is invalid.',
+        { installationId: 'The GitHub installation response is invalid.' },
+      )
+    }
+    const currentNow = now()
+    const stored = await takeGitHubOAuthState(
+      db,
+      await hashSessionToken(body.state),
+      currentNow,
+    )
+    const redirectUri = githubCallbackUrl(request, config)
+    if (
+      !stored ||
+      stored.purpose !== 'install' ||
+      !safeEqualText(stored.sessionTokenHash, session.tokenHash) ||
+      !safeEqualText(stored.redirectUri, redirectUri)
+    ) {
+      throw new HttpError(
+        400,
+        'invalid_oauth_state',
+        'The GitHub connection request is invalid or expired. Start again from Projects.',
+      )
+    }
+    const pkce = await createGitHubPkcePair()
+    const oauthState = createGitHubStateToken()
+    await insertGitHubOAuthState(db, {
+      stateHash: await hashSessionToken(oauthState),
+      sessionTokenHash: session.tokenHash,
+      purpose: 'oauth',
+      installationId: body.installationId,
+      codeVerifier: pkce.verifier,
+      redirectUri,
+      createdAt: currentNow,
+      expiresAt: currentNow + GITHUB_STATE_TTL_MS,
+    })
+    try {
+      const authorizeUrl = config.githubProvider.buildAuthorizeUrl({
+        state: oauthState,
+        codeChallenge: pkce.challenge,
+        redirectUri,
+      })
+      return jsonResponse(200, { authorizeUrl })
+    } catch (error) {
+      throwGitHubError(error, config)
+    }
+  }
+
+  if (pathname === '/api/github/connect/complete') {
+    if (method !== 'POST') throw methodNotAllowed(['POST'])
+    if (!config.githubProvider) {
+      throw new HttpError(
+        503,
+        'github_not_configured',
+        'GitHub integration is not configured on this server.',
+      )
+    }
+    assertJsonContentType(request)
+    const body = await readJsonBody(request, 16 * 1024)
+    if (
+      !isRecord(body) ||
+      !hasOnlyKeys(body, ['code', 'state']) ||
+      typeof body.code !== 'string' ||
+      !body.code ||
+      body.code.length > 512 ||
+      typeof body.state !== 'string' ||
+      !body.state ||
+      body.state.length > 256
+    ) {
+      throw new HttpError(
+        422,
+        'validation_failed',
+        'The GitHub authorization response is invalid.',
+        { code: 'The GitHub authorization response is invalid.' },
+      )
+    }
+    const currentNow = now()
+    const stored = await takeGitHubOAuthState(
+      db,
+      await hashSessionToken(body.state),
+      currentNow,
+    )
+    const redirectUri = githubCallbackUrl(request, config)
+    if (
+      !stored ||
+      stored.purpose !== 'oauth' ||
+      !stored.installationId ||
+      !stored.codeVerifier ||
+      !safeEqualText(stored.sessionTokenHash, session.tokenHash) ||
+      !safeEqualText(stored.redirectUri, redirectUri)
+    ) {
+      throw new HttpError(
+        400,
+        'invalid_oauth_state',
+        'The GitHub connection request is invalid or expired. Start again from Projects.',
+      )
+    }
+    let installation
+    try {
+      installation = await config.githubProvider.verifyInstallation({
+        code: body.code,
+        codeVerifier: stored.codeVerifier,
+        redirectUri: stored.redirectUri,
+        installationId: stored.installationId,
+      })
+    } catch (error) {
+      throwGitHubError(error, config)
+    }
+    const connection = {
+      installationId: installation.installationId,
+      accountLogin: installation.accountLogin,
+      accountType: installation.accountType,
+      connectedAt: new Date(now()).toISOString(),
+    }
+    await saveGitHubConnection(db, connection)
+    await deleteAllGitHubOAuthStates(db)
+    return jsonResponse(200, { connection: publicGitHubConnection(connection) })
+  }
+
+  if (pathname === '/api/github/repositories') {
+    if (method !== 'GET') throw methodNotAllowed(['GET'])
+    if (!config.githubProvider) {
+      throw new HttpError(
+        503,
+        'github_not_configured',
+        'GitHub integration is not configured on this server.',
+      )
+    }
+    const connection = await getGitHubConnection(db)
+    if (!connection) {
+      throw new HttpError(
+        409,
+        'github_not_connected',
+        'Connect GitHub before loading repositories.',
+      )
+    }
+    let repositories
+    try {
+      repositories = await config.githubProvider.listRepositories({
+        installationId: connection.installationId,
+      })
+    } catch (error) {
+      throwGitHubError(error, config)
+    }
+    const registeredByUrl = new Map(
+      (await listProjects(db)).map((project) => [
+        project.repositoryUrl.toLowerCase(),
+        project.id,
+      ]),
+    )
+    const enriched = repositories.map((repository) => {
+      const projectId = registeredByUrl.get(repository.htmlUrl.toLowerCase())
+      return projectId
+        ? { ...repository, registered: true, projectId }
+        : { ...repository, registered: false }
+    })
+    return jsonResponse(200, { repositories: enriched })
+  }
+
+  if (pathname === '/api/github/projects') {
+    if (method !== 'POST') throw methodNotAllowed(['POST'])
+    if (!config.githubProvider) {
+      throw new HttpError(
+        503,
+        'github_not_configured',
+        'GitHub integration is not configured on this server.',
+      )
+    }
+    const connection = await getGitHubConnection(db)
+    if (!connection) {
+      throw new HttpError(
+        409,
+        'github_not_connected',
+        'Connect GitHub before adding repositories.',
+      )
+    }
+    assertJsonContentType(request)
+    const body = await readJsonBody(request, 16 * 1024)
+    const rejectSelection = (message) => {
+      throw new HttpError(422, 'validation_failed', message, {
+        repositoryIds: message,
+      })
+    }
+    if (
+      !isRecord(body) ||
+      !hasOnlyKeys(body, ['repositoryIds']) ||
+      !Array.isArray(body.repositoryIds)
+    ) {
+      rejectSelection('Choose one or more GitHub repositories.')
+    }
+    if (body.repositoryIds.length === 0) {
+      rejectSelection('Choose at least one GitHub repository.')
+    }
+    if (body.repositoryIds.length > MAX_GITHUB_REPO_SELECTION) {
+      rejectSelection('Choose no more than 50 repositories at a time.')
+    }
+    const repositoryIds = []
+    const seenIds = new Set()
+    for (const id of body.repositoryIds) {
+      if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) {
+        rejectSelection('Choose valid GitHub repositories.')
+      }
+      if (seenIds.has(id)) {
+        rejectSelection('Choose each repository only once.')
+      }
+      seenIds.add(id)
+      repositoryIds.push(id)
+    }
+    let repositories
+    try {
+      repositories = await config.githubProvider.listRepositories({
+        installationId: connection.installationId,
+      })
+    } catch (error) {
+      throwGitHubError(error, config)
+    }
+    const byId = new Map(repositories.map((repository) => [repository.id, repository]))
+    const selected = []
+    for (const id of repositoryIds) {
+      const repository = byId.get(id)
+      if (!repository) {
+        throw new HttpError(
+          422,
+          'github_repository_unavailable',
+          'One or more selected repositories are not available to the connected GitHub App installation.',
+        )
+      }
+      selected.push(repository)
+    }
+    const existingProjects = await listProjects(db)
+    const existingUrls = new Set(
+      existingProjects.map((project) => project.repositoryUrl.toLowerCase()),
+    )
+    for (const repository of selected) {
+      const candidate = githubRepositoryToProjectCandidate(repository)
+      if (existingUrls.has(candidate.repositoryUrl.toLowerCase())) {
+        throw new HttpError(
+          409,
+          'project_already_registered',
+          'One or more selected repositories are already registered.',
+        )
+      }
+    }
+    const prepared = []
+    const seenProjects = [...existingProjects]
+    const timestamp = new Date(now()).toISOString()
+    for (const repository of selected) {
+      const candidate = githubRepositoryToProjectCandidate(repository)
+      const { values, errors } = validateProjectFields(candidate, seenProjects)
+      if (hasErrors(errors)) {
+        throw new HttpError(
+          422,
+          'validation_failed',
+          'A selected repository has metadata that cannot be registered as a project.',
+          errors,
+        )
+      }
+      const project = {
+        id: createId('prj'),
+        name: values.name,
+        repositoryUrl: values.repositoryUrl,
+        defaultBranch: values.defaultBranch,
+        checksCommand: values.checksCommand,
+        createdAt: timestamp,
+      }
+      prepared.push(project)
+      seenProjects.push(project)
+    }
+    try {
+      await db.batch(prepared.map((project) => projectInsertStatement(db, project)))
+    } catch (error) {
+      if (error instanceof Error && /UNIQUE constraint failed/i.test(error.message)) {
+        throw new HttpError(
+          409,
+          'project_already_registered',
+          'One or more selected repositories are already registered.',
+        )
+      }
+      throw error
+    }
+    return jsonResponse(201, { projects: prepared })
+  }
+
+  if (pathname === '/api/github/disconnect') {
+    if (method !== 'POST') throw methodNotAllowed(['POST'])
+    await deleteGitHubConnection(db)
+    await deleteAllGitHubOAuthStates(db)
+    return jsonResponse(200, { ok: true, connected: false })
+  }
+
+  if (pathname === '/api/projects') {
+    if (method === 'GET') {
+      return jsonResponse(200, { projects: await listProjects(db) })
+    }
+    if (method === 'POST') {
+      assertJsonContentType(request)
+      const body = await readJsonBody(request, 64 * 1024)
+      const projects = await listProjects(db)
+      const { values, errors } = validateProjectCreate(body, projects)
+      if (hasErrors(errors)) {
+        throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', errors)
+      }
+      const project = {
+        id: createId('prj'),
+        name: values.name,
+        repositoryUrl: values.repositoryUrl,
+        defaultBranch: values.defaultBranch,
+        checksCommand: values.checksCommand,
+        createdAt: new Date(now()).toISOString(),
+      }
+      await insertProject(db, project)
+      return jsonResponse(201, { project })
+    }
+    throw methodNotAllowed(['GET', 'POST'])
+  }
+
+  const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)$/)
+  if (projectMatch) {
+    const projectId = decodeSegment(projectMatch[1])
+    if (method === 'GET') {
+      const project = await getProject(db, projectId)
+      if (!project) throw projectNotFound()
+      return jsonResponse(200, { project })
+    }
+    if (method === 'PATCH') {
+      assertJsonContentType(request)
+      const current = await getProject(db, projectId)
+      if (!current) throw projectNotFound()
+      const body = await readJsonBody(request, 64 * 1024)
+      const { values, errors } = validateProjectUpdate(body, current, await listProjects(db))
+      if (hasErrors(errors)) {
+        throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', errors)
+      }
+      await updateProject(db, { ...current, ...values })
+      const updated = await getProject(db, projectId)
+      if (!updated) throw projectNotFound()
+      return jsonResponse(200, { project: updated })
+    }
+    if (method === 'DELETE') {
+      const project = await getProject(db, projectId)
+      if (!project) throw projectNotFound()
+      if (await projectHasTasks(db, projectId)) {
+        throw new HttpError(
+          409,
+          'project_in_use',
+          'This project still has tasks. Delete its finished tasks before removing it.',
+        )
+      }
+      await deleteProject(db, projectId)
+      return jsonResponse(200, { ok: true })
+    }
+    throw methodNotAllowed(['GET', 'PATCH', 'DELETE'])
+  }
+
+  if (pathname === '/api/tasks') {
+    if (method === 'GET') {
+      return jsonResponse(200, { tasks: await listTasks(db) })
+    }
+    if (method === 'POST') {
+      await enforceRateLimit(
+        request,
+        db,
+        'task-create',
+        config.taskRateLimit,
+        now,
+      )
+      assertJsonContentType(request)
+      const body = await readJsonBody(request, 64 * 1024)
+      const projects = await listProjects(db)
+      const { values, errors } = validateTaskCreate(body, projects)
+      if (hasErrors(errors)) {
+        throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', errors)
+      }
+      const project = projects.find((item) => item.id === values.projectId)
+      if (!project) {
+        throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', {
+          projectId: 'That project is not registered. Register it first.',
+        })
+      }
+      const timestamp = new Date(now()).toISOString()
+      const branchSuffix = createId('run').slice(-6)
+      const task = {
+        id: createId('tsk'),
+        projectId: project.id,
+        prompt: values.prompt,
+        status: 'queued',
+        branchName: makeBranchName(values.prompt, branchSuffix),
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        logs: [
+          {
+            id: createId('log'),
+            at: timestamp,
+            level: 'info',
+            message: `Task queued for ${project.name}. Waiting for an execution provider to start it.`,
+          },
+        ],
+        tests: [],
+        changedFiles: [],
+      }
+      await insertTask(db, task)
+      return jsonResponse(201, { task })
+    }
+    throw methodNotAllowed(['GET', 'POST'])
+  }
+
+  const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)$/)
+  if (taskMatch) {
+    const taskId = decodeSegment(taskMatch[1])
+    if (method === 'GET') {
+      const task = await getTask(db, taskId)
+      if (!task) throw taskNotFound()
+      return jsonResponse(200, { task })
+    }
+    if (method === 'PATCH') {
+      assertJsonContentType(request)
+      const current = await getTask(db, taskId)
+      if (!current) throw taskNotFound()
+      const body = await readJsonBody(request, 64 * 1024)
+      const { errors } = validateTaskUpdate(body)
+      if (hasErrors(errors)) {
+        throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', errors)
+      }
+      if (!isCancellableStatus(current.status)) {
+        throw new HttpError(
+          409,
+          'invalid_state',
+          'Only queued, running, or tasks awaiting approval can be cancelled.',
+        )
+      }
+      const timestamp = new Date(now()).toISOString()
+      await cancelTask(db, taskId, timestamp, {
+        id: createId('log'),
+        at: timestamp,
+        level: 'warning',
+        message: 'Task cancelled from the hub.',
+      })
+      const updated = await getTask(db, taskId)
+      if (!updated) throw taskNotFound()
+      return jsonResponse(200, { task: updated })
+    }
+    if (method === 'DELETE') {
+      const task = await getTask(db, taskId)
+      if (!task) throw taskNotFound()
+      if (!isTerminalStatus(task.status)) {
+        throw new HttpError(
+          409,
+          'invalid_state',
+          'Only failed, completed, or cancelled tasks can be deleted.',
+        )
+      }
+      await deleteTask(db, taskId)
+      return jsonResponse(200, { ok: true })
+    }
+    throw methodNotAllowed(['GET', 'PATCH', 'DELETE'])
+  }
+
+  if (pathname === '/api/migration/import') {
+    if (method !== 'POST') throw methodNotAllowed(['POST'])
+    assertJsonContentType(request)
+    const body = await readJsonBody(request, config.maxBodyBytes)
+    if (
+      !isRecord(body) ||
+      !hasOnlyKeys(body, ['version', 'projects', 'tasks']) ||
+      body.version !== 1 ||
+      !Array.isArray(body.projects) ||
+      !Array.isArray(body.tasks)
+    ) {
+      throw new HttpError(
+        400,
+        'invalid_migration_payload',
+        'Migration data must contain version 1 projects and tasks arrays.',
+      )
+    }
+    if (body.projects.length > 2000 || body.tasks.length > 5000) {
+      throw new HttpError(413, 'payload_too_large', 'Migration data is too large.')
+    }
+    const result = await importLegacyData(db, body)
+    return jsonResponse(200, result)
+  }
+
+  throw new HttpError(404, 'not_found', 'API endpoint not found.')
+}
+
+async function handleStatic(request, url, method, config) {
+  if (method !== 'GET' && method !== 'HEAD') throw methodNotAllowed(['GET', 'HEAD'])
+  const assetResponse = await config.assets.fetch(request)
+  if (assetResponse.status !== 404) return assetResponse
+
+  // Keep API-like missing assets as 404s while serving the SPA shell for
+  // client-side routes that have no file extension.
+  if (url.pathname.startsWith('/assets/') || hasFileExtension(url.pathname)) {
+    return assetResponse
+  }
+  const indexUrl = new URL('/index.html', url)
+  const indexRequest = new Request(indexUrl.toString(), {
+    method: request.method,
+    headers: request.headers,
+  })
+  return config.assets.fetch(indexRequest)
+}
+
+export function createWorkerApp(env, options = {}) {
+  const config = resolveConfig(env, options)
+
+  async function fetch(request) {
+    try {
+      const url = new URL(request.url)
+      const method = request.method.toUpperCase()
+
+      if (url.pathname === '/api/health') {
+        if (method !== 'GET') throw methodNotAllowed(['GET'])
+        try {
+          await config.db.prepare('SELECT 1 AS ok').first()
+        } catch (error) {
+          try {
+            config.logger.error('[open-agent-hub] health check failed', error)
+          } catch {
+            // Logging must never crash the request handler.
+          }
+          throw new HttpError(503, 'database_unavailable', 'The database is unavailable.')
+        }
+        const response = jsonResponse(200, { status: 'ok' })
+        return withSecurityHeaders(response)
+      }
+
+      if (url.pathname === '/api/auth/session') {
+        if (method !== 'GET') throw methodNotAllowed(['GET'])
+        const session = await getAuth(request, config.db, config.now)
+        const response = session
+          ? jsonResponse(200, { authenticated: true, csrfToken: session.csrfToken })
+          : jsonResponse(200, { authenticated: false })
+        return withSecurityHeaders(response)
+      }
+
+      if (url.pathname === '/api/auth/login') {
+        if (method !== 'POST') throw methodNotAllowed(['POST'])
+        return withSecurityHeaders(await handleLogin(request, config))
+      }
+
+      if (url.pathname.startsWith('/api/')) {
+        return withSecurityHeaders(await handleApi(request, url, method, config))
+      }
+
+      return withSecurityHeaders(await handleStatic(request, url, method, config))
+    } catch (error) {
+      if (error instanceof HttpError) {
+        return withSecurityHeaders(
+          jsonResponse(
+            error.status,
+            {
+              error: {
+                code: error.code,
+                message: error.message,
+                ...(error.fields ? { fields: error.fields } : {}),
+              },
+            },
+            error.headers,
+          ),
+        )
+      }
+      try {
+        config.logger.error('[open-agent-hub] request failed', error)
+      } catch {
+        // Logging must never crash the request handler.
+      }
+      return withSecurityHeaders(
+        jsonResponse(500, {
+          error: {
+            code: 'internal_error',
+            message: 'The server could not complete the request.',
+          },
+        }),
+      )
+    }
+  }
+
+  return { fetch }
+}
+
+export async function handleRequest(request, env, options = {}) {
+  let app
+  try {
+    app = createWorkerApp(env, options)
+  } catch (error) {
+    try {
+      console.error(
+        '[open-agent-hub] configuration error:',
+        error instanceof Error ? error.message : 'unknown configuration error',
+      )
+    } catch {
+      // Ignore logging failures.
+    }
+    return withSecurityHeaders(
+      jsonResponse(503, {
+        error: {
+          code: 'service_unavailable',
+          message: 'The hub server is not configured correctly.',
+        },
+      }),
+    )
+  }
+  return app.fetch(request)
+}

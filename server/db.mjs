@@ -1,0 +1,492 @@
+import { mkdirSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  repository_url TEXT NOT NULL,
+  default_branch TEXT NOT NULL,
+  checks_command TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_repository_url
+  ON projects (lower(repository_url));
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+  prompt TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN (
+    'queued', 'running', 'needs_approval', 'pr_ready', 'failed', 'completed', 'cancelled'
+  )),
+  branch_name TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  run_url TEXT,
+  pull_request_url TEXT,
+  pull_request_number INTEGER,
+  pull_request_title TEXT,
+  approval_note TEXT,
+  error_message TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks (project_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_updated_at ON tasks (updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS task_logs (
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  id TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  at TEXT NOT NULL,
+  level TEXT NOT NULL CHECK (level IN ('info', 'success', 'warning', 'error')),
+  message TEXT NOT NULL,
+  PRIMARY KEY (task_id, position)
+);
+
+CREATE TABLE IF NOT EXISTS task_tests (
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  id TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  outcome TEXT NOT NULL CHECK (outcome IN ('passed', 'failed', 'skipped')),
+  duration_ms REAL,
+  details TEXT,
+  PRIMARY KEY (task_id, position)
+);
+
+CREATE TABLE IF NOT EXISTS task_changed_files (
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  path TEXT NOT NULL,
+  change TEXT NOT NULL CHECK (change IN ('added', 'modified', 'deleted')),
+  additions INTEGER,
+  deletions INTEGER,
+  PRIMARY KEY (task_id, position)
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  csrf_token TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions (expires_at);
+
+CREATE TABLE IF NOT EXISTS github_connections (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  installation_id TEXT NOT NULL,
+  account_login TEXT NOT NULL,
+  account_type TEXT NOT NULL,
+  connected_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS github_oauth_states (
+  state_hash TEXT PRIMARY KEY,
+  session_token_hash TEXT NOT NULL,
+  purpose TEXT NOT NULL CHECK (purpose IN ('install', 'oauth')),
+  installation_id TEXT,
+  code_verifier TEXT,
+  redirect_uri TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_github_oauth_states_expires_at
+  ON github_oauth_states (expires_at);
+`
+
+export function openDatabase(dbPath) {
+  const isMemory = dbPath === ':memory:'
+  if (!isMemory) {
+    mkdirSync(dirname(resolve(dbPath)), { recursive: true })
+  }
+  const db = new DatabaseSync(dbPath)
+  db.exec('PRAGMA foreign_keys = ON;')
+  db.exec('PRAGMA busy_timeout = 5000;')
+  if (!isMemory) {
+    db.exec('PRAGMA journal_mode = WAL;')
+  }
+  db.exec(SCHEMA)
+  return db
+}
+
+export function withTransaction(db, callback) {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const result = callback()
+    db.exec('COMMIT')
+    return result
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK')
+    } catch {
+      // Ignore rollback failures; the original error is more useful.
+    }
+    throw error
+  }
+}
+
+function toProject(row) {
+  return {
+    id: row.id,
+    name: row.name,
+    repositoryUrl: row.repository_url,
+    defaultBranch: row.default_branch,
+    checksCommand: row.checks_command,
+    createdAt: row.created_at,
+  }
+}
+
+function toTaskBase(row) {
+  const task = {
+    id: row.id,
+    projectId: row.project_id,
+    prompt: row.prompt,
+    status: row.status,
+    branchName: row.branch_name,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    logs: [],
+    tests: [],
+    changedFiles: [],
+  }
+  if (row.run_url) task.runUrl = row.run_url
+  if (row.pull_request_url) {
+    const pullRequest = { url: row.pull_request_url }
+    if (row.pull_request_number !== null && row.pull_request_number !== undefined) {
+      pullRequest.number = row.pull_request_number
+    }
+    if (row.pull_request_title) pullRequest.title = row.pull_request_title
+    task.pullRequest = pullRequest
+  }
+  if (row.approval_note) task.approvalNote = row.approval_note
+  if (row.error_message) task.errorMessage = row.error_message
+  return task
+}
+
+function loadTaskChildren(db, task) {
+  task.logs = db
+    .prepare(
+      'SELECT id, at, level, message FROM task_logs WHERE task_id = ? ORDER BY position ASC',
+    )
+    .all(task.id)
+    .map((row) => ({
+      id: row.id,
+      at: row.at,
+      level: row.level,
+      message: row.message,
+    }))
+
+  task.tests = db
+    .prepare(
+      'SELECT id, name, outcome, duration_ms, details FROM task_tests WHERE task_id = ? ORDER BY position ASC',
+    )
+    .all(task.id)
+    .map((row) => {
+      const test = {
+        id: row.id,
+        name: row.name,
+        outcome: row.outcome,
+      }
+      if (row.duration_ms !== null && row.duration_ms !== undefined) {
+        test.durationMs = row.duration_ms
+      }
+      if (row.details !== null && row.details !== undefined) {
+        test.details = row.details
+      }
+      return test
+    })
+
+  task.changedFiles = db
+    .prepare(
+      'SELECT path, change, additions, deletions FROM task_changed_files WHERE task_id = ? ORDER BY position ASC',
+    )
+    .all(task.id)
+    .map((row) => {
+      const file = { path: row.path, change: row.change }
+      if (row.additions !== null && row.additions !== undefined) {
+        file.additions = row.additions
+      }
+      if (row.deletions !== null && row.deletions !== undefined) {
+        file.deletions = row.deletions
+      }
+      return file
+    })
+
+  return task
+}
+
+export function listProjects(db) {
+  return db
+    .prepare('SELECT * FROM projects ORDER BY created_at DESC, rowid DESC')
+    .all()
+    .map(toProject)
+}
+
+export function getProject(db, id) {
+  const row = db.prepare('SELECT * FROM projects WHERE id = ?').get(id)
+  return row ? toProject(row) : null
+}
+
+export function insertProjectRows(db, project) {
+  db.prepare(
+    `INSERT INTO projects (id, name, repository_url, default_branch, checks_command, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(
+    project.id,
+    project.name,
+    project.repositoryUrl,
+    project.defaultBranch,
+    project.checksCommand,
+    project.createdAt,
+  )
+}
+
+export function updateProjectRows(db, project) {
+  db.prepare(
+    `UPDATE projects
+     SET name = ?, repository_url = ?, default_branch = ?, checks_command = ?
+     WHERE id = ?`,
+  ).run(
+    project.name,
+    project.repositoryUrl,
+    project.defaultBranch,
+    project.checksCommand,
+    project.id,
+  )
+}
+
+export function deleteProjectRows(db, id) {
+  db.prepare('DELETE FROM projects WHERE id = ?').run(id)
+}
+
+export function projectHasTasks(db, projectId) {
+  return Boolean(
+    db.prepare('SELECT 1 AS found FROM tasks WHERE project_id = ? LIMIT 1').get(projectId),
+  )
+}
+
+export function listTasks(db) {
+  return db
+    .prepare('SELECT * FROM tasks ORDER BY updated_at DESC, rowid DESC')
+    .all()
+    .map((row) => loadTaskChildren(db, toTaskBase(row)))
+}
+
+export function getTask(db, id) {
+  const row = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id)
+  return row ? loadTaskChildren(db, toTaskBase(row)) : null
+}
+
+export function taskExists(db, id) {
+  return Boolean(db.prepare('SELECT 1 AS found FROM tasks WHERE id = ?').get(id))
+}
+
+export function insertTaskRows(db, task) {
+  db.prepare(
+    `INSERT INTO tasks (
+       id, project_id, prompt, status, branch_name, created_at, updated_at,
+       run_url, pull_request_url, pull_request_number, pull_request_title,
+       approval_note, error_message
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    task.id,
+    task.projectId,
+    task.prompt,
+    task.status,
+    task.branchName,
+    task.createdAt,
+    task.updatedAt,
+    task.runUrl ?? null,
+    task.pullRequest?.url ?? null,
+    task.pullRequest?.number ?? null,
+    task.pullRequest?.title ?? null,
+    task.approvalNote ?? null,
+    task.errorMessage ?? null,
+  )
+
+  const insertLog = db.prepare(
+    'INSERT INTO task_logs (task_id, id, position, at, level, message) VALUES (?, ?, ?, ?, ?, ?)',
+  )
+  task.logs.forEach((log, index) => {
+    insertLog.run(task.id, log.id, index, log.at, log.level, log.message)
+  })
+
+  const insertTest = db.prepare(
+    `INSERT INTO task_tests (task_id, id, position, name, outcome, duration_ms, details)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  )
+  task.tests.forEach((test, index) => {
+    insertTest.run(
+      task.id,
+      test.id,
+      index,
+      test.name,
+      test.outcome,
+      test.durationMs ?? null,
+      test.details ?? null,
+    )
+  })
+
+  const insertFile = db.prepare(
+    `INSERT INTO task_changed_files (task_id, position, path, change, additions, deletions)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  )
+  task.changedFiles.forEach((file, index) => {
+    insertFile.run(
+      task.id,
+      index,
+      file.path,
+      file.change,
+      file.additions ?? null,
+      file.deletions ?? null,
+    )
+  })
+}
+
+export function appendTaskLog(db, taskId, log) {
+  const row = db
+    .prepare('SELECT COALESCE(MAX(position), -1) + 1 AS next_position FROM task_logs WHERE task_id = ?')
+    .get(taskId)
+  db.prepare(
+    'INSERT INTO task_logs (task_id, id, position, at, level, message) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run(taskId, log.id, row.next_position, log.at, log.level, log.message)
+}
+
+export function cancelTaskRows(db, taskId, updatedAt, log) {
+  withTransaction(db, () => {
+    db.prepare("UPDATE tasks SET status = 'cancelled', updated_at = ? WHERE id = ?").run(
+      updatedAt,
+      taskId,
+    )
+    appendTaskLog(db, taskId, log)
+  })
+}
+
+export function deleteTaskRows(db, id) {
+  db.prepare('DELETE FROM tasks WHERE id = ?').run(id)
+}
+
+export function insertSession(db, session) {
+  db.prepare(
+    `INSERT INTO sessions (token_hash, csrf_token, created_at, expires_at)
+     VALUES (?, ?, ?, ?)`,
+  ).run(session.tokenHash, session.csrfToken, session.createdAt, session.expiresAt)
+}
+
+export function getSession(db, tokenHash) {
+  const row = db
+    .prepare('SELECT token_hash, csrf_token, created_at, expires_at FROM sessions WHERE token_hash = ?')
+    .get(tokenHash)
+  if (!row) return null
+  return {
+    tokenHash: row.token_hash,
+    csrfToken: row.csrf_token,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+  }
+}
+
+export function deleteSession(db, tokenHash) {
+  db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash)
+}
+
+export function deleteExpiredSessions(db, now) {
+  db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now)
+}
+
+export function getGitHubConnection(db) {
+  const row = db
+    .prepare(
+      `SELECT installation_id, account_login, account_type, connected_at
+       FROM github_connections WHERE id = 1`,
+    )
+    .get()
+  if (!row) return null
+  return {
+    installationId: row.installation_id,
+    accountLogin: row.account_login,
+    accountType: row.account_type,
+    connectedAt: row.connected_at,
+  }
+}
+
+export function saveGitHubConnection(db, connection) {
+  db.prepare(
+    `INSERT INTO github_connections (
+       id, installation_id, account_login, account_type, connected_at
+     ) VALUES (1, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       installation_id = excluded.installation_id,
+       account_login = excluded.account_login,
+       account_type = excluded.account_type,
+       connected_at = excluded.connected_at`,
+  ).run(
+    connection.installationId,
+    connection.accountLogin,
+    connection.accountType,
+    connection.connectedAt,
+  )
+}
+
+export function deleteGitHubConnection(db) {
+  db.prepare('DELETE FROM github_connections WHERE id = 1').run()
+}
+
+export function insertGitHubOAuthState(db, state) {
+  db.prepare(
+    `INSERT INTO github_oauth_states (
+       state_hash, session_token_hash, purpose, installation_id, code_verifier,
+       redirect_uri, created_at, expires_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    state.stateHash,
+    state.sessionTokenHash,
+    state.purpose,
+    state.installationId ?? null,
+    state.codeVerifier ?? null,
+    state.redirectUri,
+    state.createdAt,
+    state.expiresAt,
+  )
+}
+
+function toGitHubOAuthState(row) {
+  if (!row) return null
+  return {
+    stateHash: row.state_hash,
+    sessionTokenHash: row.session_token_hash,
+    purpose: row.purpose,
+    installationId: row.installation_id,
+    codeVerifier: row.code_verifier,
+    redirectUri: row.redirect_uri,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+  }
+}
+
+export function takeGitHubOAuthState(db, stateHash, now) {
+  const row = db
+    .prepare(
+      `SELECT state_hash, session_token_hash, purpose, installation_id, code_verifier,
+              redirect_uri, created_at, expires_at
+       FROM github_oauth_states WHERE state_hash = ?`,
+    )
+    .get(stateHash)
+  if (!row) return null
+  db.prepare('DELETE FROM github_oauth_states WHERE state_hash = ?').run(stateHash)
+  if (row.expires_at <= now) return null
+  return toGitHubOAuthState(row)
+}
+
+export function deleteExpiredGitHubOAuthStates(db, now) {
+  db.prepare('DELETE FROM github_oauth_states WHERE expires_at <= ?').run(now)
+}
+
+export function deleteAllGitHubOAuthStates(db) {
+  db.prepare('DELETE FROM github_oauth_states').run()
+}

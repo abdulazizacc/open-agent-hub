@@ -1,0 +1,22 @@
+# Copy this file to .dev.vars for local Cloudflare Worker development.
+# Never commit .dev.vars or real secrets.
+# Generate the hash with: npm run hash-password -- "your long unique password"
+# Workers require the pbkdf2-sha256$... format (scrypt hashes are rejected).
+# Paste only the single hash line; if piping, use npm run --silent hash-password.
+HUB_PASSWORD_HASH=pbkdf2-sha256$100000$replace-with-generated-salt-and-hash
+
+# Optional Worker overrides:
+# HUB_SESSION_TTL_HOURS=168
+# HUB_PUBLIC_ORIGIN=http://127.0.0.1:8787
+
+# Optional GitHub App integration. All five required values must be set to
+# enable "Connect GitHub". Keep the client secret and private key as secrets
+# (in .dev.vars locally or via `wrangler secret put` in production).
+# HUB_GITHUB_APP_ID=123456
+# HUB_GITHUB_CLIENT_ID=Iv1.0123456789abcdef
+# HUB_GITHUB_APP_SLUG=your-app-slug
+# HUB_GITHUB_CLIENT_SECRET=replace-with-github-app-client-secret
+# HUB_GITHUB_APP_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----\n"
+# Optional overrides for automated tests only:
+# HUB_GITHUB_API_BASE_URL=https://api.github.com
+# HUB_GITHUB_WEB_BASE_URL=https://github.com

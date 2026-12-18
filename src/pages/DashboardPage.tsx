@@ -1,0 +1,116 @@
+import { Link } from 'react-router-dom'
+import { LegacyMigrationPanel } from '../components/LegacyMigrationPanel'
+import { TaskCard } from '../components/TaskCard'
+import { EmptyState, Notice } from '../components/StateViews'
+import { agentProvider } from '../providers/AgentProvider'
+import { executionProvider } from '../providers/githubActions'
+import { useTaskStore } from '../store/TaskStore'
+
+export default function DashboardPage() {
+  const { tasks, projects } = useTaskStore()
+  const recentTasks = [...tasks]
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, 5)
+  const projectById = new Map(projects.map((project) => [project.id, project]))
+  const providerConfigured = executionProvider.isConfigured()
+  const agentConfigured = agentProvider.isConfigured()
+
+  return (
+    <div className="page">
+      <header className="page-header">
+        <div>
+          <p className="eyebrow">Private workspace</p>
+          <h1>Dashboard</h1>
+          <p className="page-lede">
+            Queue coding tasks for your own repositories and review them from any signed-in
+            browser. Projects and tasks sync through your private server.
+          </p>
+        </div>
+        <div className="page-actions">
+          <Link className="button primary" to="/tasks/new">
+            New task
+          </Link>
+          <Link className="button secondary" to="/projects">
+            Projects
+          </Link>
+        </div>
+      </header>
+
+      <LegacyMigrationPanel />
+
+      {!providerConfigured ? (
+        <Notice tone="warning" title="Remote execution is not connected">
+          <p>
+            New tasks are saved as <strong>Queued</strong>. Nothing runs until the secure GitHub
+            Actions handoff described in the README is configured.
+          </p>
+        </Notice>
+      ) : null}
+
+      <section className="section" aria-labelledby="connections-heading">
+        <div className="section-header">
+          <h2 id="connections-heading">Connections</h2>
+        </div>
+        <div className="connection-grid">
+          <div className="connection-card">
+            <div>
+              <p className="connection-title">Execution provider</p>
+              <p className="muted small">{executionProvider.label}</p>
+            </div>
+            <span className="badge">{providerConfigured ? 'Connected' : 'Not connected'}</span>
+          </div>
+          <div className="connection-card">
+            <div>
+              <p className="connection-title">Agent provider</p>
+              <p className="muted small">
+                {agentConfigured
+                  ? agentProvider.label
+                  : 'No agent provider connected. Tasks stay queued until one is configured.'}
+              </p>
+            </div>
+            <span className="badge">{agentConfigured ? 'Connected' : 'Not connected'}</span>
+          </div>
+        </div>
+      </section>
+
+      <section className="section" aria-labelledby="recent-tasks-heading">
+        <div className="section-header">
+          <h2 id="recent-tasks-heading">Recent tasks</h2>
+          {tasks.length > 0 ? (
+            <span className="muted small">
+              {tasks.length} saved {tasks.length === 1 ? 'task' : 'tasks'}
+            </span>
+          ) : null}
+        </div>
+
+        {recentTasks.length === 0 ? (
+          <EmptyState
+            title="No tasks yet"
+            description="Create a task for one of your registered projects. It is saved to your private server and stays queued until a runner and agent provider are connected."
+            action={
+              projects.length > 0 ? (
+                <Link className="button primary" to="/tasks/new">
+                  Create your first task
+                </Link>
+              ) : (
+                <Link className="button primary" to="/projects">
+                  Register a project
+                </Link>
+              )
+            }
+          />
+        ) : (
+          <div className="task-list">
+            {recentTasks.map((task) => (
+              <TaskCard
+                key={task.id}
+                task={task}
+                projectName={projectById.get(task.projectId)?.name ?? 'Unknown project'}
+              />
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  )
+}
