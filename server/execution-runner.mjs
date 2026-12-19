@@ -426,6 +426,102 @@ export async function getTaskRun(store, taskId) {
   return { task, run }
 }
 
+const RUN_SYNC_INTERVAL_MS = 8_000
+const runSyncTimes = new Map()
+
+export function parseWorkflowRunId(url) {
+  if (typeof url !== 'string') return null
+  try {
+    const parsed = new URL(url)
+    const match = parsed.pathname.match(/\/actions\/runs\/(\d+)(?:\/|$)/)
+    return match ? match[1] : null
+  } catch {
+    return null
+  }
+}
+
+// Reconciles a running task with the real GitHub Actions run state when the
+// workflow could not call back (for example when the job never started).
+export async function syncTaskRun(store, github, taskId) {
+  const current = await getTaskRun(store, taskId)
+  if (!current || !current.task || !current.run) return current
+  const { task, run } = current
+  if (task.status !== 'running' || run.status !== 'running' || !run.runUrl) return current
+  if (!github || typeof github.getWorkflowRun !== 'function') return current
+
+  const repository = parseRepositoryUrl(run.repositoryUrl)
+  const runId = parseWorkflowRunId(run.runUrl)
+  if (!repository || !runId) return current
+
+  const key = `${run.id}:${runId}`
+  const nowMs = Date.now()
+  const lastCheck = runSyncTimes.get(key) ?? 0
+  if (nowMs - lastCheck < RUN_SYNC_INTERVAL_MS) return current
+  runSyncTimes.set(key, nowMs)
+
+  let state
+  try {
+    state = await github.getWorkflowRun({
+      owner: repository.owner,
+      repo: repository.repo,
+      runId,
+    })
+  } catch {
+    return current
+  }
+  if (!state || state.status !== 'completed') return current
+
+  const now = nowIso()
+  const logs = Array.isArray(task.logs) ? [...task.logs] : []
+  let status = 'failed'
+  let message
+  if (
+    state.conclusion === 'success' ||
+    state.conclusion === 'neutral' ||
+    state.conclusion === 'skipped'
+  ) {
+    status = 'completed'
+    message = 'GitHub Actions reported the workflow completed.'
+  } else if (state.conclusion === 'cancelled') {
+    status = 'cancelled'
+    message = 'The GitHub Actions workflow was cancelled.'
+  } else if (!state.started) {
+    message =
+      'GitHub Actions did not start the workflow job, so no steps ran. Check the repository Actions billing or spending limit, then open the run logs.'
+  } else if (Array.isArray(state.failedSteps) && state.failedSteps.length > 0) {
+    message = `The GitHub Actions workflow failed at step "${state.failedSteps[0]}". Open the run logs for details.`
+  } else {
+    message = 'The GitHub Actions workflow failed. Open the run logs for details.'
+  }
+
+  logs.push({
+    id: createId('log'),
+    at: now,
+    level: status === 'completed' ? 'success' : 'error',
+    message,
+  })
+  const runUrl = typeof state.htmlUrl === 'string' && state.htmlUrl ? state.htmlUrl : run.runUrl ?? task.runUrl ?? null
+  const errorMessage = status === 'completed' ? task.errorMessage ?? null : message
+  await store.setTaskResult(task.id, {
+    status,
+    updatedAt: now,
+    runUrl,
+    pullRequest: task.pullRequest ?? null,
+    errorMessage,
+    logs,
+    tests: task.tests ?? [],
+    changedFiles: task.changedFiles ?? [],
+  })
+  await store.updateExecutionRun(run.id, {
+    status,
+    updatedAt: now,
+    runUrl,
+    pullRequest: run.pullRequest ?? null,
+  })
+  runSyncTimes.delete(key)
+  return getTaskRun(store, taskId)
+}
+
 export function isOpenAgentHubWorkflow(workflow) {
   if (!workflow || typeof workflow.path !== 'string') return false
   return (
@@ -443,6 +539,9 @@ export function createExecutionGithubAdapter(provider) {
     },
     async dispatchWorkflow({ owner, repo, workflowId, ref, inputs }) {
       return provider.dispatchWorkflow({ owner, repo, workflowId, ref, inputs })
+    },
+    async getWorkflowRun({ owner, repo, runId }) {
+      return provider.getWorkflowRun({ owner, repo, runId })
     },
   }
 }

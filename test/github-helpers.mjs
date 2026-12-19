@@ -148,6 +148,9 @@ export function createMockGitHub({ publicKey, actionsKey } = {}) {
     listWorkflowsStatus: null,
     dispatchStatus: null,
     listWorkflowRunsStatus: null,
+    workflowRuns: {},
+    workflowRunJobs: {},
+    getWorkflowRunStatus: null,
     dispatchedRuns: [],
     calls: {
       tokenExchange: [],
@@ -159,6 +162,8 @@ export function createMockGitHub({ publicKey, actionsKey } = {}) {
       listWorkflows: [],
       dispatchWorkflow: [],
       listWorkflowRuns: [],
+      getWorkflowRun: [],
+      getWorkflowRunJobs: [],
       actionsPublicKey: [],
       actionsSecretGet: [],
       actionsSecretPut: [],
@@ -419,6 +424,46 @@ export function createMockGitHub({ publicKey, actionsKey } = {}) {
           html_url: `https://github.com/${owner}/${repo}/actions/runs/${run.id}`,
         }))
       return jsonResult(200, { total_count: runs.length, workflow_runs: runs })
+    }
+
+    const runMatch = pathname.match(/^\/repos\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)$/)
+    if (method === 'GET' && runMatch) {
+      const auth = headerValue(request.headers, 'authorization')
+      const owner = decodeURIComponent(runMatch[1])
+      const repo = decodeURIComponent(runMatch[2])
+      const runId = decodeURIComponent(runMatch[3])
+      state.calls.getWorkflowRun.push({ owner, repo, runId, auth })
+      if (auth !== `Bearer ${MOCK_GITHUB_SECRETS.installationToken}`) {
+        return jsonResult(401, { message: 'Bad credentials' })
+      }
+      if (state.getWorkflowRunStatus) {
+        return jsonResult(state.getWorkflowRunStatus, { message: 'Mock failure' })
+      }
+      const override = state.workflowRuns[runId]
+      const dispatched = state.dispatchedRuns.find((run) => String(run.id) === runId)
+      if (!override && !dispatched) return jsonResult(404, { message: 'Not Found' })
+      return jsonResult(200, {
+        id: Number(runId),
+        status: override?.status ?? 'in_progress',
+        conclusion: override?.conclusion ?? null,
+        html_url: `https://github.com/${owner}/${repo}/actions/runs/${runId}`,
+      })
+    }
+
+    const runJobsMatch = pathname.match(
+      /^\/repos\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)\/jobs$/,
+    )
+    if (method === 'GET' && runJobsMatch) {
+      const auth = headerValue(request.headers, 'authorization')
+      const owner = decodeURIComponent(runJobsMatch[1])
+      const repo = decodeURIComponent(runJobsMatch[2])
+      const runId = decodeURIComponent(runJobsMatch[3])
+      state.calls.getWorkflowRunJobs.push({ owner, repo, runId, auth })
+      if (auth !== `Bearer ${MOCK_GITHUB_SECRETS.installationToken}`) {
+        return jsonResult(401, { message: 'Bad credentials' })
+      }
+      const jobs = state.workflowRunJobs[runId] ?? []
+      return jsonResult(200, { total_count: jobs.length, jobs })
     }
 
     const publicKeyMatch = pathname.match(

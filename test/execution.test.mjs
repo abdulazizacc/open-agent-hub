@@ -5,6 +5,7 @@ import {
   applyExecutionCallback,
   ExecutionRunnerError,
   startTaskRun,
+  syncTaskRun,
 } from '../server/execution-runner.mjs'
 
 function createId(prefix) {
@@ -494,4 +495,93 @@ test('startTaskRun omits a blank checks command from dispatch inputs', async () 
     branch: task.branchName,
     prompt: task.prompt,
   })
+})
+
+test('syncTaskRun marks a task failed when the workflow failed without a callback', async () => {
+  const task = createTask()
+  const store = createFakeStore({ task, project: PROJECT, connection: CONNECTION })
+  const github = createFakeGithub({ workflow: { id: '42', path: 'open-agent-hub.yml' } })
+  const started = await startTaskRun(store, github, task.id)
+
+  github.getWorkflowRun = async () => ({
+    id: '1',
+    status: 'completed',
+    conclusion: 'failure',
+    htmlUrl: started.run.runUrl,
+    started: true,
+    failedSteps: ['Run agent'],
+  })
+  const synced = await syncTaskRun(store, github, task.id)
+
+  assert.equal(synced.task.status, 'failed')
+  assert.match(synced.task.errorMessage, /Run agent/)
+  assert.equal(synced.run.status, 'failed')
+  assert.equal(synced.task.logs.length, 2)
+  assert.equal(synced.task.logs[1].level, 'error')
+})
+
+test('syncTaskRun explains a job that never started', async () => {
+  const task = createTask()
+  const store = createFakeStore({ task, project: PROJECT, connection: CONNECTION })
+  const github = createFakeGithub({ workflow: { id: '42', path: 'open-agent-hub.yml' } })
+  const started = await startTaskRun(store, github, task.id)
+
+  github.getWorkflowRun = async () => ({
+    id: '1',
+    status: 'completed',
+    conclusion: 'failure',
+    htmlUrl: started.run.runUrl,
+    started: false,
+    failedSteps: [],
+  })
+  const synced = await syncTaskRun(store, github, task.id)
+
+  assert.equal(synced.task.status, 'failed')
+  assert.match(synced.task.errorMessage, /did not start/)
+})
+
+test('syncTaskRun leaves the task running while the workflow is still active', async () => {
+  const task = createTask()
+  const store = createFakeStore({ task, project: PROJECT, connection: CONNECTION })
+  const github = createFakeGithub({ workflow: { id: '42', path: 'open-agent-hub.yml' } })
+  const started = await startTaskRun(store, github, task.id)
+
+  let calls = 0
+  github.getWorkflowRun = async () => {
+    calls += 1
+    return {
+      id: '1',
+      status: 'in_progress',
+      conclusion: null,
+      htmlUrl: started.run.runUrl,
+      started: false,
+      failedSteps: [],
+    }
+  }
+  const synced = await syncTaskRun(store, github, task.id)
+
+  assert.equal(calls, 1)
+  assert.equal(synced.task.status, 'running')
+  assert.equal(synced.run.status, 'running')
+})
+
+test('syncTaskRun completes a task when GitHub reports success without a callback', async () => {
+  const task = createTask()
+  const store = createFakeStore({ task, project: PROJECT, connection: CONNECTION })
+  const github = createFakeGithub({ workflow: { id: '42', path: 'open-agent-hub.yml' } })
+  const started = await startTaskRun(store, github, task.id)
+
+  github.getWorkflowRun = async () => ({
+    id: '1',
+    status: 'completed',
+    conclusion: 'success',
+    htmlUrl: started.run.runUrl,
+    started: true,
+    failedSteps: [],
+  })
+  const synced = await syncTaskRun(store, github, task.id)
+
+  assert.equal(synced.task.status, 'completed')
+  assert.equal(synced.run.status, 'completed')
+  assert.equal(synced.task.logs.length, 2)
 })

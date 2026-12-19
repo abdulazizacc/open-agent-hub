@@ -823,6 +823,89 @@ export function createGitHubProvider(config, options = {}) {
     return null
   }
 
+  async function getWorkflowRun({ owner, repo, runId }) {
+    if (
+      typeof owner !== 'string' ||
+      !owner ||
+      typeof repo !== 'string' ||
+      !repo ||
+      typeof runId !== 'string' ||
+      !/^\d{1,20}$/.test(runId)
+    ) {
+      throw new GitHubProviderError(
+        'invalid_github_response',
+        'Workflow run parameters are invalid.',
+      )
+    }
+    const installationId = await requireActiveInstallationId()
+    const installationToken = await createInstallationToken(installationId)
+    const runPath = `${apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${encodeURIComponent(runId)}`
+    const response = await request(runPath, { headers: apiHeaders(installationToken) })
+    if (response.status === 401) {
+      throw new GitHubProviderError(
+        'installation_unavailable',
+        'The GitHub App installation is no longer available.',
+      )
+    }
+    if (response.status === 403) {
+      throw new GitHubProviderError(
+        'github_actions_forbidden',
+        'The GitHub App installation is not allowed to read workflow runs. It needs the Actions read and write permission.',
+      )
+    }
+    if (response.status === 404) {
+      throw new GitHubProviderError(
+        'github_run_not_found',
+        'The GitHub Actions run could not be found.',
+      )
+    }
+    const payload = await readJson(response)
+    if (!response.ok || !isRecord(payload)) {
+      throw new GitHubProviderError(
+        'github_api_failed',
+        'GitHub could not read the workflow run.',
+      )
+    }
+    const result = {
+      id: String(payload.id ?? runId),
+      status: typeof payload.status === 'string' ? payload.status : '',
+      conclusion: typeof payload.conclusion === 'string' ? payload.conclusion : null,
+      htmlUrl: typeof payload.html_url === 'string' ? payload.html_url : null,
+      started: false,
+      failedSteps: [],
+    }
+    if (result.status === 'completed' && result.conclusion && result.conclusion !== 'success') {
+      try {
+        const jobsResponse = await request(
+          `${runPath}/jobs?per_page=100`,
+          { headers: apiHeaders(installationToken) },
+        )
+        if (jobsResponse.ok) {
+          const jobsPayload = await readJson(jobsResponse)
+          if (isRecord(jobsPayload) && Array.isArray(jobsPayload.jobs)) {
+            for (const job of jobsPayload.jobs) {
+              if (!isRecord(job) || !Array.isArray(job.steps)) continue
+              if (job.steps.length > 0) result.started = true
+              for (const step of job.steps) {
+                if (
+                  isRecord(step) &&
+                  typeof step.name === 'string' &&
+                  step.name &&
+                  (step.conclusion === 'failure' || step.conclusion === 'timed_out')
+                ) {
+                  result.failedSteps.push(step.name)
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Job details are best effort; the run state is still reported.
+      }
+    }
+    return result
+  }
+
   function validateSecretRequest(owner, repo, secretName) {
     const validPart = (value) =>
       typeof value === 'string' &&
@@ -981,6 +1064,7 @@ export function createGitHubProvider(config, options = {}) {
     listRepositories,
     listWorkflows,
     dispatchWorkflow,
+    getWorkflowRun,
     getActionsSecret,
     setActionsSecret,
   }

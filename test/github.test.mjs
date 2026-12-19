@@ -940,3 +940,51 @@ test('GitHub provider treats a 204 dispatch as success and resolves the run URL'
     await server.close()
   }
 })
+
+test('GitHub provider reads workflow run state and failed steps', async () => {
+  const { server, mock, provider } = await setupGitHub()
+  try {
+    mock.state.appInstallations = [mock.state.installation]
+    mock.state.workflowRuns['9001'] = { status: 'completed', conclusion: 'failure' }
+    mock.state.workflowRunJobs['9001'] = [
+      {
+        id: 1,
+        steps: [
+          { name: 'Checkout repository default branch', conclusion: 'success' },
+          { name: 'Run agent', conclusion: 'failure' },
+        ],
+      },
+    ]
+
+    const run = await provider.getWorkflowRun({
+      owner: 'octocat',
+      repo: 'private-notes',
+      runId: '9001',
+    })
+    assert.equal(run.status, 'completed')
+    assert.equal(run.conclusion, 'failure')
+    assert.equal(run.started, true)
+    assert.deepEqual(run.failedSteps, ['Run agent'])
+    assert.equal(run.htmlUrl, 'https://github.com/octocat/private-notes/actions/runs/9001')
+
+    mock.state.workflowRuns['9002'] = { status: 'completed', conclusion: 'failure' }
+    mock.state.workflowRunJobs['9002'] = [{ id: 2, steps: [] }]
+    const notStarted = await provider.getWorkflowRun({
+      owner: 'octocat',
+      repo: 'private-notes',
+      runId: '9002',
+    })
+    assert.equal(notStarted.started, false)
+    assert.deepEqual(notStarted.failedSteps, [])
+
+    await assert.rejects(
+      provider.getWorkflowRun({ owner: 'octocat', repo: 'private-notes', runId: '9999' }),
+      (error) => {
+        assert.equal(error.code, 'github_run_not_found')
+        return true
+      },
+    )
+  } finally {
+    await server.close()
+  }
+})

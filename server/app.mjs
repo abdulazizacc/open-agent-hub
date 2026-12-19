@@ -40,8 +40,8 @@ import {
   applyExecutionCallback,
   createExecutionGithubAdapter,
   ExecutionRunnerError,
-  getTaskRun,
   startTaskRun,
+  syncTaskRun,
 } from './execution-runner.mjs'
 import {
   SESSION_COOKIE_NAME,
@@ -1190,7 +1190,7 @@ export function createHubApp(options = {}) {
       }
       let result
       try {
-        result = await getTaskRun(executionStore, taskId)
+        result = await syncTaskRun(executionStore, githubActions, taskId)
       } catch (error) {
         throw runnerErrorToHttpError(error)
       }

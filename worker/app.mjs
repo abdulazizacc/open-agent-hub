@@ -38,8 +38,8 @@ import {
   applyExecutionCallback,
   createExecutionGithubAdapter,
   ExecutionRunnerError,
-  getTaskRun,
   startTaskRun,
+  syncTaskRun,
 } from '../server/execution-runner.mjs'
 import {
   SESSION_COOKIE_NAME,
@@ -617,7 +617,7 @@ async function handleApi(request, url, method, config) {
     }
     let result = null
     try {
-      result = await getTaskRun(config.executionStore, taskRunMatch[1])
+      result = await syncTaskRun(config.executionStore, config.githubActions, taskRunMatch[1])
     } catch (error) {
       throw runnerErrorToHttpError(error)
     }
