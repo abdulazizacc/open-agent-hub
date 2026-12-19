@@ -36,6 +36,9 @@ export default function DashboardPage() {
           <Link className="button secondary" to="/projects">
             Projects
           </Link>
+          <Link className="button secondary" to="/api-keys">
+            API keys
+          </Link>
         </div>
       </header>
 

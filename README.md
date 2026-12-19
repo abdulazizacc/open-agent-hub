@@ -386,7 +386,7 @@ store in `server/db.mjs`.
    written by the hub when present, but can also be set manually:
    - `OPEN_AGENT_HUB_MODEL_KEY` (secret, optional): the agent model credential used by the
      workflow. The default free model needs no key. Non-free models require it; you can paste it in
-     the hub UI (**Projects → Agent model API key**) and the hub encrypts it for GitHub and writes
+     the hub UI (**API keys** page) and the hub encrypts it for GitHub and writes
      this secret for every registered project, or set it manually. Never put it in workflow inputs
      or logs. The workflow maps it to the provider environment variable selected by the model
      prefix (for example `OPENCODE_API_KEY` for `opencode/...`, `OPENAI_API_KEY` for `openai/...`,
@@ -401,7 +401,7 @@ store in `server/db.mjs`.
    - `OPEN_AGENT_HUB_URL` (repository variable): the hub origin without a trailing slash, for
      example `https://hub.example.com`.
    
-   **Model key from the hub UI (optional):** paste a provider API key on the Projects page (or call
+   **Model key from the hub UI (optional):** paste a provider API key on the **API keys** page (or call
    `GET`/`POST /api/github/model-key`). The server fetches each repository's GitHub Actions public
    key with a short-lived installation token, encrypts the key with libsodium sealed-box encryption
    (`server/github-secrets.mjs`), writes `OPEN_AGENT_HUB_MODEL_KEY` via
@@ -597,7 +597,7 @@ Worker bindings in `wrangler.jsonc`:
   repository selection accepts only numeric IDs; names, URLs, branches, and visibility are derived
   from the live GitHub response and re-validated on the server. Provider errors are mapped to safe
   error codes and only the error code is logged.
-- **Agent model key:** keys pasted in the Projects page are held only in memory for that request,
+- **Agent model key:** keys pasted on the **API keys** page are held only in memory for that request,
   validated, encrypted separately for each registered repository with an ephemeral X25519 sealed
   box (`server/github-secrets.mjs`) using GitHub's Actions public key, and written to the
   write-only repository secret `OPEN_AGENT_HUB_MODEL_KEY` with a short-lived installation token.
@@ -680,12 +680,13 @@ responses never include GitHub response bodies, tokens, secrets, API keys, or ke
   not connected / connecting / connected, loading repositories, empty list, errors, refresh,
   disconnect with inline confirmation) where the owner chooses repositories from GitHub; selected
   repositories are added as projects with server-derived name, owner, visibility, and default
-  branch, while already registered ones are disabled. The **Agent model API key** panel below it
-  explains the keyless free default (`opencode/deepseek-v4.1-flash-free`), accepts a password-style
-  key that is sent once to the hub, saves it to every registered project's GitHub Actions secret,
-  clears the input on success, and shows per-project configured/error status without ever showing
-  the key again. Manual registration remains available. Only registered repositories can be
-  targeted by tasks.
+  branch, while already registered ones are disabled. The dedicated **API keys** page (linked from
+  the header and dashboard) has the **Agent model API key** panel, which explains the keyless free
+  default (`opencode/deepseek-v4.1-flash-free`), accepts a password-style key that is sent once to
+  the hub, saves it to every registered project's GitHub Actions secret, clears the input on
+  success, and shows per-project configured/error status without ever showing the key again. The
+  same panel also appears on the Projects page. Manual registration remains available. Only
+  registered repositories can be targeted by tasks.
 - **Create task** form with project allowlist validation, API error handling, pending state, and a
   queued notice explaining that execution is not connected.
 - **Task detail** page with status, progress timeline, logs, test results, changed files, prompt,
@@ -879,7 +880,7 @@ src/
   api/client.ts         credentialed fetch wrapper and API methods
   components/           layout, auth sign-out, migration panel, GitHub projects panel, task card, state views
   lib/                  formatting, status metadata, task helpers, form validation
-  pages/                login, dashboard, new task, projects, GitHub callback, task detail, not found
+  pages/                login, dashboard, new task, projects, API keys, GitHub callback, task detail, not found
   providers/            ExecutionProvider, AgentProvider, unconfigured GitHub Actions stub
   store/                auth context, API-backed task store, legacy localStorage migration helpers
   App.tsx               auth gate and routes

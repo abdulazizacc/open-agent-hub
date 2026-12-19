@@ -9,6 +9,7 @@ import { TaskStoreProvider } from './store/TaskStore'
 const DashboardPage = lazy(() => import('./pages/DashboardPage'))
 const NewTaskPage = lazy(() => import('./pages/NewTaskPage'))
 const ProjectsPage = lazy(() => import('./pages/ProjectsPage'))
+const ApiKeysPage = lazy(() => import('./pages/ApiKeysPage'))
 const TaskDetailPage = lazy(() => import('./pages/TaskDetailPage'))
 const GitHubCallbackPage = lazy(() => import('./pages/GitHubCallbackPage'))
 const NotFoundPage = lazy(() => import('./pages/NotFoundPage'))
@@ -69,6 +70,14 @@ export default function App() {
             element={
               <LazyPage>
                 <ProjectsPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="api-keys"
+            element={
+              <LazyPage>
+                <ApiKeysPage />
               </LazyPage>
             }
           />

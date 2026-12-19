@@ -9,6 +9,7 @@ const NAV_ITEMS = [
   { to: '/', label: 'Dashboard', end: true },
   { to: '/tasks/new', label: 'New task', end: false },
   { to: '/projects', label: 'Projects', end: false },
+  { to: '/api-keys', label: 'API keys', end: false },
 ] as const
 
 export function Layout() {

@@ -199,7 +199,7 @@ code {
 
 .main-nav {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 0.25rem;
   width: 100%;
 }
@@ -209,12 +209,13 @@ code {
   align-items: center;
   justify-content: center;
   min-height: 48px;
-  padding: 0 0.5rem;
+  padding: 0 0.35rem;
   border-radius: 10px;
   color: var(--text-muted);
-  font-size: 0.95rem;
+  font-size: 0.9rem;
   font-weight: 650;
   text-decoration: none;
+  text-align: center;
 }
 
 .nav-link:hover {
