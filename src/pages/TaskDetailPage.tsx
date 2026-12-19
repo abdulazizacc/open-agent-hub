@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { EmptyState, Notice } from '../components/StateViews'
 import { StatusBadge } from '../components/StatusBadge'
@@ -10,13 +10,12 @@ import {
   isTerminalStatus,
 } from '../lib/status'
 import { taskTitle } from '../lib/task'
-import { agentProvider } from '../providers/AgentProvider'
-import { executionProvider } from '../providers/githubActions'
+import { useGitHubActionsConfigured } from '../providers/githubActions'
 import { useTaskStore } from '../store/TaskStore'
 import type { Task, TaskStatus } from '../types'
 
 type ConfirmAction = 'cancel' | 'delete' | null
-type PendingAction = 'cancel' | 'delete' | null
+type PendingAction = 'start' | 'cancel' | 'delete' | null
 
 function TaskProgress({ task }: { task: Task }) {
   const steps: readonly TaskStatus[] =
@@ -56,15 +55,61 @@ function TaskProgress({ task }: { task: Task }) {
 export default function TaskDetailPage() {
   const { taskId = '' } = useParams()
   const navigate = useNavigate()
-  const { tasks, projects, cancelTask, deleteTask } = useTaskStore()
+  const { tasks, projects, startTask, refreshTaskRun, cancelTask, deleteTask } = useTaskStore()
   const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null)
   const [pendingAction, setPendingAction] = useState<PendingAction>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+  const autoStartedTask = useRef<string | null>(null)
+  const startInFlight = useRef(false)
+  const providerConfigured = useGitHubActionsConfigured()
 
   const task = tasks.find((item) => item.id === taskId)
   const project = task
     ? projects.find((item) => item.id === task.projectId)
     : undefined
+  const taskStatus = task?.status
+  const runningTaskId = taskStatus === 'running' ? task?.id ?? '' : ''
+
+  useEffect(() => {
+    if (!taskId || taskStatus !== 'queued' || !providerConfigured) return
+    if (autoStartedTask.current === taskId) return
+    autoStartedTask.current = taskId
+    if (startInFlight.current) return
+    startInFlight.current = true
+    let cancelled = false
+    setPendingAction((current) => current ?? 'start')
+    setActionError(null)
+    startTask(taskId)
+      .catch((caught: unknown) => {
+        if (!cancelled) {
+          setActionError(
+            caught instanceof Error ? caught.message : 'The run could not be started.',
+          )
+        }
+      })
+      .finally(() => {
+        startInFlight.current = false
+        setPendingAction((current) => (current === 'start' ? null : current))
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [taskId, taskStatus, providerConfigured, startTask])
+
+  useEffect(() => {
+    if (!runningTaskId || !providerConfigured) return
+    let cancelled = false
+    const poll = () => {
+      if (cancelled) return
+      void refreshTaskRun(runningTaskId).catch(() => {})
+    }
+    poll()
+    const timer = setInterval(poll, 3000)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [runningTaskId, providerConfigured, refreshTaskRun])
 
   if (!task) {
     return (
@@ -83,9 +128,25 @@ export default function TaskDetailPage() {
   }
 
   const meta = STATUS_META[task.status]
-  const providerConfigured = executionProvider.isConfigured()
-  const agentConfigured = agentProvider.isConfigured()
   const busy = pendingAction !== null
+
+  async function handleStart() {
+    if (!task || startInFlight.current) return
+    startInFlight.current = true
+    autoStartedTask.current = task.id
+    setPendingAction('start')
+    setActionError(null)
+    try {
+      await startTask(task.id)
+    } catch (caught) {
+      setActionError(
+        caught instanceof Error ? caught.message : 'The run could not be started.',
+      )
+    } finally {
+      startInFlight.current = false
+      setPendingAction((current) => (current === 'start' ? null : current))
+    }
+  }
 
   async function handleCancel() {
     if (!task) return
@@ -136,7 +197,7 @@ export default function TaskDetailPage() {
       </header>
 
       {actionError ? (
-        <Notice tone="danger" title="Task was not updated">
+        <Notice tone="danger" title="Action could not be completed">
           <p>{actionError}</p>
         </Notice>
       ) : null}
@@ -196,12 +257,37 @@ export default function TaskDetailPage() {
             Next step
           </h2>
 
-          {task.status === 'queued' && (!providerConfigured || !agentConfigured) ? (
+          {task.status === 'queued' && !providerConfigured ? (
             <p className="muted">
               Waiting for a runner. This task is saved on your private server and has not been sent
-              anywhere.
-              {!providerConfigured ? ' Remote execution is not connected.' : ''}
-              {!agentConfigured ? ' No agent provider connected.' : ''}
+              anywhere. Remote execution is not connected.
+            </p>
+          ) : null}
+
+          {task.status === 'queued' && providerConfigured ? (
+            <div>
+              <p className="muted">
+                {pendingAction === 'start'
+                  ? 'Starting the GitHub Actions workflow…'
+                  : 'This task is queued and ready to run on GitHub Actions.'}
+              </p>
+              {pendingAction !== 'start' ? (
+                <button
+                  type="button"
+                  className="button primary"
+                  onClick={() => void handleStart()}
+                  disabled={busy}
+                >
+                  Start run
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
+          {task.status === 'running' ? (
+            <p className="muted">
+              The GitHub Actions workflow is running. Logs, test results, changed files, and any
+              pull request appear here as the runner reports them.
             </p>
           ) : null}
 

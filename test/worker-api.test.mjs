@@ -28,6 +28,7 @@ import {
   MOCK_GITHUB_REPOSITORIES,
   MOCK_GITHUB_SECRETS,
   createMockGitHub,
+  createTestActionsKeyPair,
   createTestGitHubKeyPair,
   startMockGitHubHttpServer,
 } from './github-helpers.mjs'
@@ -716,6 +717,61 @@ test('Worker persists D1 data and hashed sessions across restarts', async () => 
   }
 })
 
+test('Worker protects execution routes behind session auth and reports missing configuration', async () => {
+  // Ignore any local .dev.vars callback secret so this test always represents
+  // an unconfigured deployment.
+  const server = await startWorkerServer({
+    vars: { HUB_EXECUTION_CALLBACK_SECRET: '' },
+  })
+  try {
+    const anonymous = createClient(server.baseUrl)
+    for (const [method, path, body] of [
+      ['GET', '/api/execution/config'],
+      ['GET', '/api/execution/runs/run_any'],
+      ['GET', '/api/tasks/tsk_any/run'],
+      ['POST', '/api/tasks/tsk_any/runs'],
+    ]) {
+      const response = await anonymous.request(path, { method, body })
+      assert.equal(response.status, 401, `${method} ${path}`)
+      assert.equal(response.body.error.code, 'authentication_required')
+    }
+
+    const client = await signedInClient(server)
+    const project = await createProject(client)
+    const task = await createTask(client, project.id)
+
+    const config = await client.request('/api/execution/config')
+    assert.equal(config.status, 200)
+    assert.deepEqual(config.body, { configured: false })
+
+    const start = await client.request(`/api/tasks/${task.id}/runs`, {
+      method: 'POST',
+    })
+    assert.equal(start.status, 503)
+    assert.equal(start.body.error.code, 'execution_not_configured')
+
+    const callback = await client.request('/api/execution/callback', {
+      method: 'POST',
+      body: {
+        taskId: task.id,
+        runId: 'run_any',
+        status: 'completed',
+        nonce: 'nonce-worker-unconfigured',
+      },
+      csrf: false,
+      headers: { 'x-execution-callback-secret': 'any-secret' },
+    })
+    assert.equal(callback.status, 503)
+    assert.equal(callback.body.error.code, 'execution_not_configured')
+
+    const taskAfter = await client.request(`/api/tasks/${task.id}`)
+    assert.equal(taskAfter.status, 200)
+    assert.equal(taskAfter.body.task.status, 'queued')
+  } finally {
+    await server.close()
+  }
+})
+
 test('Worker reports GitHub as unconfigured when App settings are absent', async () => {
   const server = await startWorkerServer()
   try {
@@ -895,6 +951,141 @@ test('Worker connects GitHub, lists repositories, adds selected projects, and st
   }
 })
 
+test('Worker dispatches a GitHub Actions run, applies an authenticated callback, and rejects replays', async () => {
+  const keyPair = createTestGitHubKeyPair('pkcs8')
+  const mock = createMockGitHub({ publicKey: keyPair.publicKey })
+  mock.state.appInstallations = [mock.state.installation]
+  const mockServer = await startMockGitHubHttpServer(mock)
+  const callbackSecret = 'worker-test-execution-callback-secret'
+  let server
+  try {
+    server = await startWorkerServer({
+      vars: {
+        HUB_GITHUB_APP_ID: MOCK_GITHUB_CONFIG.appId,
+        HUB_GITHUB_CLIENT_ID: MOCK_GITHUB_CONFIG.clientId,
+        HUB_GITHUB_CLIENT_SECRET: MOCK_GITHUB_CONFIG.clientSecret,
+        HUB_GITHUB_APP_SLUG: MOCK_GITHUB_CONFIG.slug,
+        HUB_GITHUB_APP_PRIVATE_KEY: keyPair.privateKeyPem.replace(/\r?\n/g, '\\n'),
+        HUB_GITHUB_API_BASE_URL: mockServer.baseUrl,
+        HUB_GITHUB_WEB_BASE_URL: mockServer.baseUrl,
+        HUB_EXECUTION_CALLBACK_SECRET: callbackSecret,
+      },
+    })
+    const client = await signedInClient(server)
+
+    const start = await client.request('/api/github/connect/start', { method: 'POST' })
+    assert.equal(start.status, 200, JSON.stringify(start.body))
+    const oauthState = new URL(start.body.authorizeUrl).searchParams.get('state')
+    assert.ok(oauthState)
+    const complete = await client.request('/api/github/connect/complete', {
+      method: 'POST',
+      body: { code: mock.state.oauthCode, state: oauthState },
+    })
+    assert.equal(complete.status, 200, JSON.stringify(complete.body))
+
+    const added = await client.request('/api/github/projects', {
+      method: 'POST',
+      body: { repositoryIds: [102] },
+    })
+    assert.equal(added.status, 201, JSON.stringify(added.body))
+    const project = added.body.projects[0]
+    const task = await createTask(client, project.id, 'Add a regression test.')
+
+    const config = await client.request('/api/execution/config')
+    assert.equal(config.status, 200)
+    assert.deepEqual(config.body, { configured: true })
+
+    const startRun = await client.request(`/api/tasks/${task.id}/runs`, { method: 'POST' })
+    assert.equal(startRun.status, 200, JSON.stringify(startRun.body))
+    const run = startRun.body.run
+    assert.ok(run.id.startsWith('run_'))
+    assert.equal(run.status, 'running')
+    assert.equal(startRun.body.task.status, 'running')
+    assert.equal(
+      startRun.body.task.runUrl,
+      'https://github.com/octocat/private-notes/actions/runs/9001',
+    )
+
+    assert.equal(mock.state.calls.dispatchWorkflow.length, 1)
+    const dispatched = mock.state.calls.dispatchWorkflow[0]
+    assert.equal(dispatched.owner, 'octocat')
+    assert.equal(dispatched.repo, 'private-notes')
+    assert.equal(dispatched.workflowId, '42')
+    assert.equal(dispatched.ref, 'develop')
+    assert.deepEqual(dispatched.inputs, {
+      task_id: task.id,
+      run_id: run.id,
+      branch: task.branchName,
+      prompt: task.prompt,
+      checks_command: project.checksCommand,
+    })
+    assert.equal(JSON.stringify(startRun.body).includes(callbackSecret), false)
+    assert.equal(
+      JSON.stringify(startRun.body).includes(MOCK_GITHUB_SECRETS.installationToken),
+      false,
+    )
+
+    const callbackBody = {
+      taskId: task.id,
+      runId: run.id,
+      status: 'completed',
+      nonce: 'worker-nonce-1',
+      logs: [
+        {
+          id: 'log_w1',
+          at: '2026-01-01T00:01:00.000Z',
+          level: 'success',
+          message: 'Workflow completed.',
+        },
+      ],
+      tests: [{ id: 'tst_w1', name: 'checks', outcome: 'passed', durationMs: 12 }],
+      changedFiles: [{ path: 'src/app.ts', change: 'modified', additions: 2, deletions: 1 }],
+      pullRequest: {
+        url: 'https://github.com/octocat/private-notes/pull/3',
+        number: 3,
+        title: 'Add regression test',
+      },
+    }
+    const callback = await client.request('/api/execution/callback', {
+      method: 'POST',
+      body: callbackBody,
+      csrf: false,
+      headers: { 'x-execution-callback-secret': callbackSecret },
+    })
+    assert.equal(callback.status, 200, JSON.stringify(callback.body))
+    assert.equal(callback.body.task.status, 'completed')
+    assert.equal(callback.body.task.logs.length, 1)
+    assert.equal(callback.body.task.tests.length, 1)
+    assert.equal(callback.body.task.changedFiles.length, 1)
+    assert.equal(callback.body.task.pullRequest.number, 3)
+    assert.equal(
+      callback.body.task.runUrl,
+      'https://github.com/octocat/private-notes/actions/runs/9001',
+    )
+
+    const details = await client.request(`/api/execution/runs/${run.id}`)
+    assert.equal(details.status, 200)
+    assert.equal(details.body.run.status, 'completed')
+    assert.equal(
+      details.body.run.runUrl,
+      'https://github.com/octocat/private-notes/actions/runs/9001',
+    )
+
+    const replay = await client.request('/api/execution/callback', {
+      method: 'POST',
+      body: callbackBody,
+      csrf: false,
+      headers: { 'x-execution-callback-secret': callbackSecret },
+    })
+    assert.equal(replay.status, 409)
+    assert.equal(replay.body.error.code, 'callback_replay')
+    assert.equal(server.logs.join('').includes(callbackSecret), false)
+  } finally {
+    if (server) await server.close()
+    await mockServer.close()
+  }
+})
+
 test('Worker resumes GitHub OAuth directly when one active installation exists', async () => {
   const keyPair = createTestGitHubKeyPair('pkcs8')
   const mock = createMockGitHub({ publicKey: keyPair.publicKey })
@@ -973,6 +1164,123 @@ test('Worker resumes GitHub OAuth directly when one active installation exists',
       assert.equal(JSON.stringify(start.body).includes(secret), false)
       assert.equal(JSON.stringify(complete.body).includes(secret), false)
       assert.equal(server.logs.join('').includes(secret), false)
+    }
+  } finally {
+    if (server) await server.close()
+    await mockServer.close()
+  }
+})
+
+test('Worker saves a sealed model key to GitHub Actions without storing or returning it', async () => {
+  const keyPair = createTestGitHubKeyPair('pkcs8')
+  const actionsKey = createTestActionsKeyPair()
+  const mock = createMockGitHub({
+    publicKey: keyPair.publicKey,
+    actionsKey,
+  })
+  const mockServer = await startMockGitHubHttpServer(mock)
+  const modelKey = 'sk-worker-model-key-secret-12345'
+  let server
+  try {
+    server = await startWorkerServer({
+      vars: {
+        HUB_GITHUB_APP_ID: MOCK_GITHUB_CONFIG.appId,
+        HUB_GITHUB_CLIENT_ID: MOCK_GITHUB_CONFIG.clientId,
+        HUB_GITHUB_CLIENT_SECRET: MOCK_GITHUB_CONFIG.clientSecret,
+        HUB_GITHUB_APP_SLUG: MOCK_GITHUB_CONFIG.slug,
+        HUB_GITHUB_APP_PRIVATE_KEY: keyPair.privateKeyPem.replace(/\r?\n/g, '\\n'),
+        HUB_GITHUB_API_BASE_URL: mockServer.baseUrl,
+        HUB_GITHUB_WEB_BASE_URL: mockServer.baseUrl,
+      },
+    })
+
+    const anonymous = createClient(server.baseUrl)
+    assert.equal((await anonymous.request('/api/github/model-key')).status, 401)
+    assert.equal(
+      (
+        await anonymous.request('/api/github/model-key', {
+          method: 'POST',
+          body: { apiKey: modelKey },
+        })
+      ).status,
+      401,
+    )
+
+    const client = await signedInClient(server)
+    const start = await client.request('/api/github/connect/start', { method: 'POST' })
+    assert.equal(start.status, 200, JSON.stringify(start.body))
+    const installState = new URL(start.body.installUrl).searchParams.get('state')
+    assert.ok(installState)
+    const install = await client.request('/api/github/connect/install', {
+      method: 'POST',
+      body: { installationId: '4242', state: installState },
+    })
+    assert.equal(install.status, 200, JSON.stringify(install.body))
+    const oauthState = new URL(install.body.authorizeUrl).searchParams.get('state')
+    const complete = await client.request('/api/github/connect/complete', {
+      method: 'POST',
+      body: { code: mock.state.oauthCode, state: oauthState },
+    })
+    assert.equal(complete.status, 200, JSON.stringify(complete.body))
+    mock.state.appInstallations = [mock.state.installation]
+
+    const project = await createProject(client, {
+      name: 'Worker notes',
+      repositoryUrl: 'https://github.com/octocat/hello-world',
+      defaultBranch: 'main',
+      checksCommand: '',
+    })
+
+    const before = await client.request('/api/github/model-key')
+    assert.equal(before.status, 200, JSON.stringify(before.body))
+    assert.equal(before.body.secretName, 'OPEN_AGENT_HUB_MODEL_KEY')
+    assert.equal(before.body.projects.length, 1)
+    assert.equal(before.body.projects[0].projectId, project.id)
+    assert.equal(before.body.projects[0].configured, false)
+
+    const missingCsrf = await client.request('/api/github/model-key', {
+      method: 'POST',
+      body: { apiKey: modelKey },
+      csrf: false,
+    })
+    assert.equal(missingCsrf.status, 403)
+    assert.equal(missingCsrf.body.error.code, 'csrf_failed')
+
+    const saved = await client.request('/api/github/model-key', {
+      method: 'POST',
+      body: { apiKey: modelKey },
+    })
+    assert.equal(saved.status, 200, JSON.stringify(saved.body))
+    assert.equal(saved.body.results.length, 1)
+    assert.equal(saved.body.results[0].ok, true)
+    assert.equal(saved.body.results[0].projectId, project.id)
+    assert.equal(JSON.stringify(saved.body).includes(modelKey), false)
+    assert.equal(JSON.stringify(saved.body).includes(actionsKey.publicKeyBase64), false)
+
+    const put = mock.state.calls.actionsSecretPut[0]
+    assert.equal(put.owner, 'octocat')
+    assert.equal(put.repo, 'hello-world')
+    assert.equal(put.secretName, 'OPEN_AGENT_HUB_MODEL_KEY')
+    assert.equal(put.auth, `Bearer ${MOCK_GITHUB_SECRETS.installationToken}`)
+    assert.equal(put.payload.key_id, actionsKey.keyId)
+    assert.equal(actionsKey.decrypt(put.payload.encrypted_value), modelKey)
+    assert.equal(put.payload.encrypted_value.includes(modelKey), false)
+
+    const after = await client.request('/api/github/model-key')
+    assert.equal(after.status, 200)
+    assert.equal(after.body.projects[0].configured, true)
+    assert.equal(JSON.stringify(after.body).includes(modelKey), false)
+
+    const combinedLogs = server.logs.join('')
+    for (const secret of [
+      modelKey,
+      MOCK_GITHUB_CONFIG.clientSecret,
+      MOCK_GITHUB_SECRETS.userToken,
+      MOCK_GITHUB_SECRETS.installationToken,
+      actionsKey.publicKeyBase64,
+    ]) {
+      assert.equal(combinedLogs.includes(secret), false)
+      assert.equal(JSON.stringify(saved.body).includes(secret), false)
     }
   } finally {
     if (server) await server.close()

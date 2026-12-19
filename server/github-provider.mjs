@@ -1,3 +1,9 @@
+import {
+  decodeActionsPublicKey,
+  encryptActionsSecret,
+  isValidActionsSecretValue,
+} from './github-secrets.mjs'
+
 const DEFAULT_API_BASE_URL = 'https://api.github.com'
 const DEFAULT_WEB_BASE_URL = 'https://github.com'
 const GITHUB_API_VERSION = '2026-03-10'
@@ -638,6 +644,240 @@ export function createGitHubProvider(config, options = {}) {
     )
   }
 
+  async function requireActiveInstallationId() {
+    const installations = await listInstallations()
+    const active = installations.filter((installation) => installation.suspendedAt == null)
+    if (active.length !== 1) {
+      throw new GitHubProviderError(
+        'installation_unavailable',
+        'The GitHub App installation is no longer available.',
+      )
+    }
+    return active[0].installationId
+  }
+
+  async function listWorkflows({ owner, repo }) {
+    if (typeof owner !== 'string' || !owner || typeof repo !== 'string' || !repo) {
+      throw new GitHubProviderError(
+        'invalid_github_response',
+        'Repository coordinates are invalid.',
+      )
+    }
+    const installationId = await requireActiveInstallationId()
+    const installationToken = await createInstallationToken(installationId)
+    const response = await request(
+      `${apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows?per_page=100`,
+      { headers: apiHeaders(installationToken) },
+    )
+    if (response.status === 404 || response.status === 401) {
+      throw new GitHubProviderError(
+        'installation_unavailable',
+        'The GitHub App installation is no longer available.',
+      )
+    }
+    const payload = await readJson(response)
+    if (!response.ok || !isRecord(payload) || !Array.isArray(payload.workflows)) {
+      throw new GitHubProviderError(
+        'github_api_failed',
+        'GitHub could not list repository workflows.',
+      )
+    }
+    return payload.workflows.map((workflow) => ({
+      id: String(workflow.id),
+      name: typeof workflow.name === 'string' ? workflow.name : '',
+      path: typeof workflow.path === 'string' ? workflow.path : '',
+    }))
+  }
+
+  async function dispatchWorkflow({ owner, repo, workflowId, ref, inputs }) {
+    if (
+      typeof owner !== 'string' ||
+      !owner ||
+      typeof repo !== 'string' ||
+      !repo ||
+      typeof workflowId !== 'string' ||
+      !workflowId ||
+      typeof ref !== 'string' ||
+      !ref ||
+      !isRecord(inputs)
+    ) {
+      throw new GitHubProviderError(
+        'invalid_github_response',
+        'Workflow dispatch parameters are invalid.',
+      )
+    }
+    const installationId = await requireActiveInstallationId()
+    const installationToken = await createInstallationToken(installationId)
+    const response = await request(
+      `${apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(workflowId)}/dispatches`,
+      {
+        method: 'POST',
+        headers: apiHeaders(installationToken, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ ref, inputs }),
+      },
+    )
+    if (response.status === 404 || response.status === 401) {
+      throw new GitHubProviderError(
+        'installation_unavailable',
+        'The GitHub App installation is no longer available.',
+      )
+    }
+    const payload = await readJson(response)
+    if (!response.ok || !isRecord(payload)) {
+      throw new GitHubProviderError(
+        'github_api_failed',
+        'GitHub could not dispatch the workflow.',
+      )
+    }
+    // Current GitHub API returns flat workflow_run_id/html_url/run_url fields,
+    // while older responses and some mocks nest the run under workflow_run.
+    let runId = null
+    let htmlUrl = null
+    let runUrl = null
+    if (isRecord(payload.workflow_run)) {
+      runId = payload.workflow_run.id ?? null
+      if (typeof payload.workflow_run.html_url === 'string') {
+        htmlUrl = payload.workflow_run.html_url
+      }
+      if (typeof payload.workflow_run.url === 'string') {
+        runUrl = payload.workflow_run.url
+      }
+    } else {
+      runId = payload.workflow_run_id ?? null
+      if (typeof payload.html_url === 'string') htmlUrl = payload.html_url
+      if (typeof payload.run_url === 'string') runUrl = payload.run_url
+    }
+    if (runId === null || runId === undefined || runId === '') {
+      throw new GitHubProviderError(
+        'github_api_failed',
+        'GitHub could not dispatch the workflow.',
+      )
+    }
+    return {
+      id: String(runId),
+      htmlUrl: htmlUrl ?? runUrl,
+    }
+  }
+
+  function validateSecretRequest(owner, repo, secretName) {
+    const validPart = (value) =>
+      typeof value === 'string' &&
+      REPOSITORY_PART_PATTERN.test(value) &&
+      value !== '.' &&
+      value !== '..'
+    if (!validPart(owner) || !validPart(repo)) {
+      throw new GitHubProviderError(
+        'invalid_github_response',
+        'Repository coordinates are invalid.',
+      )
+    }
+    if (typeof secretName !== 'string' || !/^[A-Z][A-Z0-9_]{0,254}$/.test(secretName)) {
+      throw new GitHubProviderError(
+        'invalid_github_response',
+        'The GitHub Actions secret name is invalid.',
+      )
+    }
+  }
+
+  function throwSecretPermissionError(status) {
+    if (status === 403) {
+      throw new GitHubProviderError(
+        'github_secrets_permission_denied',
+        'The GitHub App does not have permission to manage repository Actions secrets.',
+      )
+    }
+    if (status === 401 || status === 404) {
+      throw new GitHubProviderError(
+        'installation_unavailable',
+        'The GitHub App installation or repository is no longer available.',
+      )
+    }
+    throw new GitHubProviderError(
+      'github_api_failed',
+      'GitHub could not update repository Actions secrets.',
+    )
+  }
+
+  async function getActionsSecret({ owner, repo, secretName }) {
+    validateSecretRequest(owner, repo, secretName)
+    const installationId = await requireActiveInstallationId()
+    const installationToken = await createInstallationToken(installationId)
+    const response = await request(
+      `${apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/secrets/${encodeURIComponent(secretName)}`,
+      { headers: apiHeaders(installationToken) },
+    )
+    if (response.status === 404) return { configured: false }
+    if (!response.ok) throwSecretPermissionError(response.status)
+    const payload = await readJson(response)
+    if (!isRecord(payload)) {
+      throw new GitHubProviderError(
+        'github_api_failed',
+        'GitHub returned invalid repository secret metadata.',
+      )
+    }
+    const updatedAt =
+      typeof payload.updated_at === 'string' && payload.updated_at
+        ? payload.updated_at
+        : undefined
+    return updatedAt ? { configured: true, updatedAt } : { configured: true }
+  }
+
+  async function setActionsSecret({ owner, repo, secretName, value }) {
+    validateSecretRequest(owner, repo, secretName)
+    if (!isValidActionsSecretValue(value)) {
+      throw new GitHubProviderError(
+        'invalid_secret_value',
+        'The model key is invalid.',
+      )
+    }
+    const installationId = await requireActiveInstallationId()
+    const installationToken = await createInstallationToken(installationId)
+    const publicKeyResponse = await request(
+      `${apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/secrets/public-key`,
+      { headers: apiHeaders(installationToken) },
+    )
+    if (!publicKeyResponse.ok) throwSecretPermissionError(publicKeyResponse.status)
+    const publicKeyPayload = await readJson(publicKeyResponse)
+    if (!isRecord(publicKeyPayload)) {
+      throw new GitHubProviderError(
+        'github_api_failed',
+        'GitHub returned an invalid Actions public key.',
+      )
+    }
+    const keyId =
+      typeof publicKeyPayload.key_id === 'string' && publicKeyPayload.key_id.length <= 256
+        ? publicKeyPayload.key_id
+        : ''
+    const publicKey = decodeActionsPublicKey(publicKeyPayload.key)
+    if (!keyId || !publicKey) {
+      throw new GitHubProviderError(
+        'github_api_failed',
+        'GitHub returned an invalid Actions public key.',
+      )
+    }
+    let encryptedValue
+    try {
+      encryptedValue = encryptActionsSecret(value, publicKeyPayload.key)
+    } catch {
+      throw new GitHubProviderError(
+        'github_api_failed',
+        'The repository secret could not be encrypted.',
+      )
+    }
+    const response = await request(
+      `${apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/secrets/${encodeURIComponent(secretName)}`,
+      {
+        method: 'PUT',
+        headers: apiHeaders(installationToken, {
+          'Content-Type': 'application/json',
+        }),
+        body: JSON.stringify({ encrypted_value: encryptedValue, key_id: keyId }),
+      },
+    )
+    if (!response.ok) throwSecretPermissionError(response.status)
+    return { configured: true }
+  }
+
   function buildInstallUrl({ state }) {
     if (typeof state !== 'string' || !state) {
       throw new GitHubProviderError('invalid_state', 'GitHub connection state is invalid.')
@@ -675,6 +915,10 @@ export function createGitHubProvider(config, options = {}) {
     listInstallations,
     verifyInstallation,
     listRepositories,
+    listWorkflows,
+    dispatchWorkflow,
+    getActionsSecret,
+    setActionsSecret,
   }
 }
 

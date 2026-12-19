@@ -15,6 +15,10 @@ import {
   setApiCsrfToken,
   setApiUnauthorizedHandler,
 } from '../api/client'
+import {
+  refreshGitHubActionsConfiguration,
+  resetGitHubActionsConfiguration,
+} from '../providers/githubActions'
 
 type AuthStatus = 'checking' | 'signed_in' | 'signed_out'
 
@@ -39,12 +43,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setNotice(null)
 
     fetchSession()
-      .then((session) => {
+      .then(async (session) => {
         if (!active) return
+        if (session.authenticated) {
+          await refreshGitHubActionsConfiguration()
+          if (!active) return
+        } else {
+          resetGitHubActionsConfiguration()
+        }
         setStatus(session.authenticated ? 'signed_in' : 'signed_out')
       })
       .catch((error: unknown) => {
         if (!active) return
+        resetGitHubActionsConfiguration()
         setNotice(
           error instanceof Error
             ? error.message
@@ -61,6 +72,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     setApiUnauthorizedHandler(() => {
       setApiCsrfToken(null)
+      resetGitHubActionsConfiguration()
       setNotice('Your session ended. Sign in again to continue.')
       setStatus('signed_out')
     })
@@ -69,6 +81,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signIn = useCallback(async (password: string) => {
     await loginRequest(password)
+    await refreshGitHubActionsConfiguration()
     setNotice(null)
     setStatus('signed_in')
   }, [])
@@ -79,12 +92,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
         setApiCsrfToken(null)
+        resetGitHubActionsConfiguration()
         setNotice(null)
         setStatus('signed_out')
         return
       }
       throw error
     }
+    resetGitHubActionsConfiguration()
     setNotice(null)
     setStatus('signed_out')
   }, [])

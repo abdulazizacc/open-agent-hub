@@ -20,3 +20,10 @@ HUB_PASSWORD_HASH=pbkdf2-sha256$100000$replace-with-generated-salt-and-hash
 # Optional overrides for automated tests only:
 # HUB_GITHUB_API_BASE_URL=https://api.github.com
 # HUB_GITHUB_WEB_BASE_URL=https://github.com
+
+# Optional GitHub Actions execution provider. Set a long random secret here
+# locally (or `wrangler secret put HUB_EXECUTION_CALLBACK_SECRET` remotely) and
+# configure the same value as OPEN_AGENT_HUB_CALLBACK_SECRET in each target
+# repository's GitHub Actions secrets. GitHub App needs Actions read/write to
+# list and dispatch workflows.
+# HUB_EXECUTION_CALLBACK_SECRET=replace-with-long-random-secret

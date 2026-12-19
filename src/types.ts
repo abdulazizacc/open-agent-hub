@@ -112,3 +112,35 @@ export interface GitHubRepository {
   registered: boolean
   projectId?: string
 }
+
+export interface ModelKeyProjectError {
+  code: string
+  message: string
+}
+
+export interface ModelKeyProjectStatus {
+  projectId: string
+  projectName: string
+  repositoryUrl: string
+  configured: boolean
+  updatedAt?: string
+  error?: ModelKeyProjectError
+}
+
+export interface ModelKeyStatusResponse {
+  secretName: string
+  projects: ModelKeyProjectStatus[]
+}
+
+export interface ModelKeySaveProjectResult {
+  projectId: string
+  projectName: string
+  repositoryUrl: string
+  ok: boolean
+  error?: ModelKeyProjectError
+}
+
+export interface ModelKeySaveResponse {
+  secretName: string
+  results: ModelKeySaveProjectResult[]
+}

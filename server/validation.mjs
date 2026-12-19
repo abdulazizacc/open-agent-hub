@@ -225,6 +225,33 @@ export function hasErrors(errors) {
   return Object.values(errors).some(Boolean)
 }
 
+export function validateModelKeyBody(body) {
+  if (!isRecord(body)) {
+    return { errors: { _form: 'Request body must be a JSON object.' } }
+  }
+  if (!hasOnlyKeys(body, ['apiKey'])) {
+    return { errors: { _form: 'Request body contains an unsupported field.' } }
+  }
+  if (typeof body.apiKey !== 'string' || !body.apiKey.trim()) {
+    return { errors: { apiKey: 'Paste an agent model API key.' } }
+  }
+  const apiKey = body.apiKey.trim()
+  if (apiKey.length < 8) {
+    return { errors: { apiKey: 'The model API key looks too short.' } }
+  }
+  if (apiKey.length > 4096) {
+    return { errors: { apiKey: 'Keep the model API key under 4,096 characters.' } }
+  }
+  if (/[\s\u0000-\u001f\u007f]/.test(apiKey)) {
+    return {
+      errors: {
+        apiKey: 'The model API key must be a single line without spaces or control characters.',
+      },
+    }
+  }
+  return { values: { apiKey }, errors: {} }
+}
+
 export function isLegacyDemoRecord(value) {
   return isRecord(value) && Boolean(value.demo)
 }

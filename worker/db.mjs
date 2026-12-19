@@ -485,3 +485,190 @@ export async function deleteExpiredGitHubOAuthStates(db, now) {
 export async function deleteAllGitHubOAuthStates(db) {
   await db.prepare('DELETE FROM github_oauth_states').run()
 }
+
+function toExecutionRun(row) {
+  const run = {
+    id: row.id,
+    taskId: row.task_id,
+    repositoryUrl: row.repository_url,
+    branchName: row.branch_name,
+    status: row.status,
+    workflowId: row.workflow_id,
+    workflowName: row.workflow_name,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    runUrl: row.run_url,
+  }
+  if (row.pull_request_url) {
+    run.pullRequest = { url: row.pull_request_url }
+    if (row.pull_request_number !== null && row.pull_request_number !== undefined) {
+      run.pullRequest.number = row.pull_request_number
+    }
+    if (row.pull_request_title) run.pullRequest.title = row.pull_request_title
+  }
+  return run
+}
+
+export async function insertExecutionRun(db, run) {
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO execution_runs (
+           id, task_id, repository_url, branch_name, status, workflow_id, workflow_name,
+           created_at, updated_at, run_url, pull_request_url, pull_request_number, pull_request_title
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        run.id,
+        run.taskId,
+        run.repositoryUrl,
+        run.branchName,
+        run.status,
+        run.workflowId ?? null,
+        run.workflowName ?? null,
+        run.createdAt,
+        run.updatedAt,
+        run.runUrl ?? null,
+        run.pullRequest?.url ?? null,
+        run.pullRequest?.number ?? null,
+        run.pullRequest?.title ?? null,
+      ),
+  ])
+}
+
+export async function getExecutionRun(db, id) {
+  const { results } = await db
+    .prepare('SELECT * FROM execution_runs WHERE id = ?')
+    .bind(id)
+    .all()
+  return results && results.length > 0 ? toExecutionRun(results[0]) : null
+}
+
+export async function listExecutionRuns(db, taskId) {
+  const { results } = await db
+    .prepare('SELECT * FROM execution_runs WHERE task_id = ? ORDER BY created_at ASC, rowid ASC')
+    .bind(taskId)
+    .all()
+  return (results ?? []).map(toExecutionRun)
+}
+
+export async function updateExecutionRun(db, id, patch) {
+  await db.batch([
+    db
+      .prepare(
+        `UPDATE execution_runs
+         SET status = ?, updated_at = ?, run_url = ?, pull_request_url = ?,
+             pull_request_number = ?, pull_request_title = ?
+         WHERE id = ?`,
+      )
+      .bind(
+        patch.status,
+        patch.updatedAt,
+        patch.runUrl ?? null,
+        patch.pullRequest?.url ?? null,
+        patch.pullRequest?.number ?? null,
+        patch.pullRequest?.title ?? null,
+        id,
+      ),
+  ])
+}
+
+export async function claimExecutionCallbackNonce(db, nonce) {
+  const result = await db
+    .prepare('INSERT OR IGNORE INTO execution_callback_nonces (nonce, created_at) VALUES (?, ?)')
+    .bind(nonce, new Date().toISOString())
+    .run()
+  const changes = result && result.meta ? result.meta.changes : 0
+  return changes > 0
+}
+
+export async function setTaskResult(db, taskId, data) {
+  const task = await getTask(db, taskId)
+  if (!task) throw new Error(`Task ${taskId} not found.`)
+
+  const statements = [
+    db
+      .prepare(
+        `UPDATE tasks
+         SET status = ?, updated_at = ?, run_url = ?, pull_request_url = ?,
+             pull_request_number = ?, pull_request_title = ?, error_message = ?
+         WHERE id = ?`,
+      )
+      .bind(
+        data.status ?? task.status,
+        data.updatedAt ?? task.updatedAt,
+        data.runUrl !== undefined ? data.runUrl : task.runUrl ?? null,
+        data.pullRequest ? data.pullRequest.url : task.pullRequest?.url ?? null,
+        data.pullRequest ? (data.pullRequest.number ?? null) : task.pullRequest?.number ?? null,
+        data.pullRequest ? (data.pullRequest.title ?? null) : task.pullRequest?.title ?? null,
+        data.errorMessage !== undefined ? data.errorMessage : task.errorMessage ?? null,
+        taskId,
+      ),
+  ]
+
+  if (data.logs !== undefined) {
+    statements.push(db.prepare('DELETE FROM task_logs WHERE task_id = ?').bind(taskId))
+    const insertLog = db.prepare(
+      'INSERT INTO task_logs (task_id, id, position, at, level, message) VALUES (?, ?, ?, ?, ?, ?)',
+    )
+    data.logs.forEach((log, index) => {
+      statements.push(insertLog.bind(taskId, log.id, index, log.at, log.level, log.message))
+    })
+  }
+  if (data.tests !== undefined) {
+    statements.push(db.prepare('DELETE FROM task_tests WHERE task_id = ?').bind(taskId))
+    const insertTest = db.prepare(
+      `INSERT INTO task_tests (task_id, id, position, name, outcome, duration_ms, details)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    )
+    data.tests.forEach((test, index) => {
+      statements.push(
+        insertTest.bind(taskId, test.id, index, test.name, test.outcome, test.durationMs ?? null, test.details ?? null),
+      )
+    })
+  }
+  if (data.changedFiles !== undefined) {
+    statements.push(db.prepare('DELETE FROM task_changed_files WHERE task_id = ?').bind(taskId))
+    const insertFile = db.prepare(
+      `INSERT INTO task_changed_files (task_id, position, path, change, additions, deletions)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    )
+    data.changedFiles.forEach((file, index) => {
+      statements.push(insertFile.bind(taskId, index, file.path, file.change, file.additions ?? null, file.deletions ?? null))
+    })
+  }
+
+  await db.batch(statements)
+}
+
+export function createExecutionStore(db) {
+  return {
+    async getTask(id) {
+      return getTask(db, id)
+    },
+    async getProject(id) {
+      return getProject(db, id)
+    },
+    async getGitHubConnection() {
+      return getGitHubConnection(db)
+    },
+    async insertExecutionRun(run) {
+      await insertExecutionRun(db, run)
+    },
+    async getExecutionRun(id) {
+      return getExecutionRun(db, id)
+    },
+    async listExecutionRuns(taskId) {
+      return listExecutionRuns(db, taskId)
+    },
+    async updateExecutionRun(id, patch) {
+      await updateExecutionRun(db, id, patch)
+    },
+    async claimExecutionCallbackNonce(nonce) {
+      return claimExecutionCallbackNonce(db, nonce)
+    },
+    async setTaskResult(taskId, data) {
+      await setTaskResult(db, taskId, data)
+    },
+  }
+}

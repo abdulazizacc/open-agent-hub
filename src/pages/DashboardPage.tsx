@@ -3,7 +3,10 @@ import { LegacyMigrationPanel } from '../components/LegacyMigrationPanel'
 import { TaskCard } from '../components/TaskCard'
 import { EmptyState, Notice } from '../components/StateViews'
 import { agentProvider } from '../providers/AgentProvider'
-import { executionProvider } from '../providers/githubActions'
+import {
+  executionProvider,
+  useGitHubActionsConfigured,
+} from '../providers/githubActions'
 import { useTaskStore } from '../store/TaskStore'
 
 export default function DashboardPage() {
@@ -12,7 +15,7 @@ export default function DashboardPage() {
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, 5)
   const projectById = new Map(projects.map((project) => [project.id, project]))
-  const providerConfigured = executionProvider.isConfigured()
+  const providerConfigured = useGitHubActionsConfigured()
   const agentConfigured = agentProvider.isConfigured()
 
   return (
@@ -41,8 +44,8 @@ export default function DashboardPage() {
       {!providerConfigured ? (
         <Notice tone="warning" title="Remote execution is not connected">
           <p>
-            New tasks are saved as <strong>Queued</strong>. Nothing runs until the secure GitHub
-            Actions handoff described in the README is configured.
+            New tasks are saved as <strong>Queued</strong> instead of being dispatched to GitHub
+            Actions. Configure the execution provider as described in the README to enable runs.
           </p>
         </Notice>
       ) : null}
@@ -65,7 +68,7 @@ export default function DashboardPage() {
               <p className="muted small">
                 {agentConfigured
                   ? agentProvider.label
-                  : 'No agent provider connected. Tasks stay queued until one is configured.'}
+                  : 'Configured inside the GitHub Actions workflow through repository secrets.'}
               </p>
             </div>
             <span className="badge">{agentConfigured ? 'Connected' : 'Not connected'}</span>

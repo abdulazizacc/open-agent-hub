@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import { ApiError } from '../api/client'
 import { GitHubProjectsPanel } from '../components/GitHubProjectsPanel'
+import { ModelKeyPanel } from '../components/ModelKeyPanel'
 import { EmptyState, Notice } from '../components/StateViews'
 import { formatDateTime } from '../lib/format'
 import {
@@ -101,6 +102,7 @@ export default function ProjectsPage() {
       </header>
 
       <GitHubProjectsPanel />
+      <ModelKeyPanel />
 
       <section className="section" aria-labelledby="register-project-heading">
         <h2 id="register-project-heading">Register a project manually</h2>

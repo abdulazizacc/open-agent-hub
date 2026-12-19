@@ -97,6 +97,30 @@ CREATE TABLE IF NOT EXISTS github_oauth_states (
 
 CREATE INDEX IF NOT EXISTS idx_github_oauth_states_expires_at
   ON github_oauth_states (expires_at);
+
+CREATE TABLE IF NOT EXISTS execution_runs (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  repository_url TEXT NOT NULL,
+  branch_name TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
+  workflow_id TEXT,
+  workflow_name TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  run_url TEXT,
+  pull_request_url TEXT,
+  pull_request_number INTEGER,
+  pull_request_title TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_execution_runs_task_id ON execution_runs(task_id);
+CREATE INDEX IF NOT EXISTS idx_execution_runs_status ON execution_runs(status);
+
+CREATE TABLE IF NOT EXISTS execution_callback_nonces (
+  nonce TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL
+);
 `
 
 export function openDatabase(dbPath) {
@@ -369,6 +393,185 @@ export function cancelTaskRows(db, taskId, updatedAt, log) {
 
 export function deleteTaskRows(db, id) {
   db.prepare('DELETE FROM tasks WHERE id = ?').run(id)
+}
+
+export function insertExecutionRunRows(db, run) {
+  db.prepare(
+    `INSERT INTO execution_runs (
+       id, task_id, repository_url, branch_name, status, workflow_id, workflow_name,
+       created_at, updated_at, run_url, pull_request_url, pull_request_number, pull_request_title
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    run.id,
+    run.taskId,
+    run.repositoryUrl,
+    run.branchName,
+    run.status,
+    run.workflowId ?? null,
+    run.workflowName ?? null,
+    run.createdAt,
+    run.updatedAt,
+    run.runUrl ?? null,
+    run.pullRequest?.url ?? null,
+    run.pullRequest?.number ?? null,
+    run.pullRequest?.title ?? null,
+  )
+}
+
+function toExecutionRun(row) {
+  const run = {
+    id: row.id,
+    taskId: row.task_id,
+    repositoryUrl: row.repository_url,
+    branchName: row.branch_name,
+    status: row.status,
+    workflowId: row.workflow_id,
+    workflowName: row.workflow_name,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    runUrl: row.run_url,
+  }
+  if (row.pull_request_url) {
+    run.pullRequest = { url: row.pull_request_url }
+    if (row.pull_request_number !== null && row.pull_request_number !== undefined) {
+      run.pullRequest.number = row.pull_request_number
+    }
+    if (row.pull_request_title) run.pullRequest.title = row.pull_request_title
+  }
+  return run
+}
+
+export function getExecutionRun(db, id) {
+  const row = db.prepare('SELECT * FROM execution_runs WHERE id = ?').get(id)
+  return row ? toExecutionRun(row) : null
+}
+
+export function listExecutionRuns(db, taskId) {
+  return db
+    .prepare('SELECT * FROM execution_runs WHERE task_id = ? ORDER BY created_at ASC, rowid ASC')
+    .all(taskId)
+    .map(toExecutionRun)
+}
+
+export function updateExecutionRunRows(db, id, patch) {
+  db.prepare(
+    `UPDATE execution_runs
+     SET status = ?, updated_at = ?, run_url = ?, pull_request_url = ?,
+         pull_request_number = ?, pull_request_title = ?
+     WHERE id = ?`,
+  ).run(
+    patch.status,
+    patch.updatedAt,
+    patch.runUrl ?? null,
+    patch.pullRequest?.url ?? null,
+    patch.pullRequest?.number ?? null,
+    patch.pullRequest?.title ?? null,
+    id,
+  )
+}
+
+export function claimExecutionCallbackNonce(db, nonce) {
+  const result = db
+    .prepare('INSERT OR IGNORE INTO execution_callback_nonces (nonce, created_at) VALUES (?, ?)')
+    .run(nonce, new Date().toISOString())
+  return result.changes > 0
+}
+
+function replaceTaskLogs(db, taskId, logs) {
+  db.prepare('DELETE FROM task_logs WHERE task_id = ?').run(taskId)
+  const insertLog = db.prepare(
+    'INSERT INTO task_logs (task_id, id, position, at, level, message) VALUES (?, ?, ?, ?, ?, ?)',
+  )
+  logs.forEach((log, index) => {
+    insertLog.run(taskId, log.id, index, log.at, log.level, log.message)
+  })
+}
+
+function replaceTaskTests(db, taskId, tests) {
+  db.prepare('DELETE FROM task_tests WHERE task_id = ?').run(taskId)
+  const insertTest = db.prepare(
+    `INSERT INTO task_tests (task_id, id, position, name, outcome, duration_ms, details)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  )
+  tests.forEach((test, index) => {
+    insertTest.run(
+      taskId,
+      test.id,
+      index,
+      test.name,
+      test.outcome,
+      test.durationMs ?? null,
+      test.details ?? null,
+    )
+  })
+}
+
+function replaceTaskChangedFiles(db, taskId, files) {
+  db.prepare('DELETE FROM task_changed_files WHERE task_id = ?').run(taskId)
+  const insertFile = db.prepare(
+    `INSERT INTO task_changed_files (task_id, position, path, change, additions, deletions)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  )
+  files.forEach((file, index) => {
+    insertFile.run(taskId, index, file.path, file.change, file.additions ?? null, file.deletions ?? null)
+  })
+}
+
+export function setTaskResultRows(db, taskId, data) {
+  const task = getTask(db, taskId)
+  if (!task) throw new Error(`Task ${taskId} not found.`)
+  withTransaction(db, () => {
+    db.prepare(
+      `UPDATE tasks
+       SET status = ?, updated_at = ?, run_url = ?, pull_request_url = ?,
+           pull_request_number = ?, pull_request_title = ?, error_message = ?
+       WHERE id = ?`,
+    ).run(
+      data.status ?? task.status,
+      data.updatedAt ?? task.updatedAt,
+      data.runUrl !== undefined ? data.runUrl : task.runUrl ?? null,
+      data.pullRequest ? data.pullRequest.url : task.pullRequest?.url ?? null,
+      data.pullRequest ? (data.pullRequest.number ?? null) : task.pullRequest?.number ?? null,
+      data.pullRequest ? (data.pullRequest.title ?? null) : task.pullRequest?.title ?? null,
+      data.errorMessage !== undefined ? data.errorMessage : task.errorMessage ?? null,
+      taskId,
+    )
+    if (data.logs) replaceTaskLogs(db, taskId, data.logs)
+    if (data.tests) replaceTaskTests(db, taskId, data.tests)
+    if (data.changedFiles) replaceTaskChangedFiles(db, taskId, data.changedFiles)
+  })
+}
+
+export function createExecutionStore(db) {
+  return {
+    async getTask(id) {
+      return getTask(db, id)
+    },
+    async getProject(id) {
+      return getProject(db, id)
+    },
+    async getGitHubConnection() {
+      return getGitHubConnection(db)
+    },
+    async insertExecutionRun(run) {
+      insertExecutionRunRows(db, run)
+    },
+    async getExecutionRun(id) {
+      return getExecutionRun(db, id)
+    },
+    async listExecutionRuns(taskId) {
+      return listExecutionRuns(db, taskId)
+    },
+    async updateExecutionRun(id, patch) {
+      updateExecutionRunRows(db, id, patch)
+    },
+    async claimExecutionCallbackNonce(nonce) {
+      return claimExecutionCallbackNonce(db, nonce)
+    },
+    async setTaskResult(taskId, data) {
+      setTaskResultRows(db, taskId, data)
+    },
+  }
 }
 
 export function insertSession(db, session) {

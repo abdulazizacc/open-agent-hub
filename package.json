@@ -10,7 +10,7 @@
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
-    "test": "node --test test/api.test.mjs test/github.test.mjs test/execution-callback.test.mjs",
+    "test": "node --test test/api.test.mjs test/github.test.mjs test/execution-callback.test.mjs test/execution.test.mjs test/execution-routes.test.mjs test/model-key-routes.test.mjs",
     "test:worker": "npm run build && node --test test/worker-api.test.mjs",
     "hash-password": "node server/hash-password.mjs",
     "backup": "node server/backup.mjs",
@@ -21,9 +21,11 @@
     "db:migrate:remote": "wrangler d1 migrations apply open-agent-hub --remote"
   },
   "dependencies": {
+    "blakejs": "^1.2.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "react-router-dom": "^7.0.0"
+    "react-router-dom": "^7.0.0",
+    "tweetnacl": "^1.0.3"
   },
   "devDependencies": {
     "@types/react": "^19.0.0",

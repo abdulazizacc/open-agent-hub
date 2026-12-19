@@ -47,6 +47,8 @@ const cookieSecure = parseBoolean(
 )
 const publicOrigin = process.env.HUB_PUBLIC_ORIGIN?.trim() || null
 const trustProxy = parseBoolean(process.env.HUB_TRUST_PROXY, false)
+const executionCallbackSecret =
+  process.env.HUB_EXECUTION_CALLBACK_SECRET?.trim() || null
 const staticDir = process.env.HUB_STATIC_DIR?.trim()
   ? resolve(process.env.HUB_STATIC_DIR.trim())
   : resolve('dist')
@@ -61,6 +63,7 @@ try {
     publicOrigin,
     trustProxy,
     staticDir,
+    executionCallbackSecret,
     githubProvider: createGitHubProviderFromEnv(process.env),
   })
 } catch (error) {

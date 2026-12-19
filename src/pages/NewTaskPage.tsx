@@ -3,8 +3,7 @@ import { Link, useNavigate } from 'react-router-dom'
 import { ApiError } from '../api/client'
 import { EmptyState, Notice } from '../components/StateViews'
 import { hasErrors, validateTaskInput, type TaskErrors } from '../lib/validation'
-import { agentProvider } from '../providers/AgentProvider'
-import { executionProvider } from '../providers/githubActions'
+import { useGitHubActionsConfigured } from '../providers/githubActions'
 import { useTaskStore } from '../store/TaskStore'
 
 export default function NewTaskPage() {
@@ -17,8 +16,7 @@ export default function NewTaskPage() {
   const [errors, setErrors] = useState<TaskErrors>({})
   const [formError, setFormError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
-  const providerConfigured = executionProvider.isConfigured()
-  const agentConfigured = agentProvider.isConfigured()
+  const providerConfigured = useGitHubActionsConfigured()
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -74,19 +72,11 @@ export default function NewTaskPage() {
         />
       ) : (
         <>
-          {!providerConfigured || !agentConfigured ? (
+          {!providerConfigured ? (
             <Notice tone="warning" title="This task will be queued, not started">
-              {!agentConfigured ? (
-                <p>
-                  <strong>No agent provider connected.</strong>
-                </p>
-              ) : null}
               <p>
-                {!providerConfigured
-                  ? 'Remote execution is not connected.'
-                  : 'The execution provider cannot start tasks without a configured agent.'}{' '}
-                The task is saved to your private server and stays <strong>Queued</strong> until the
-                missing providers are configured.
+                Remote execution is not connected. The task is saved to your private server and
+                stays <strong>Queued</strong> until the execution provider is configured.
               </p>
             </Notice>
           ) : null}

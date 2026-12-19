@@ -1,6 +1,7 @@
 import type {
   ChangedFile,
   PullRequestInfo,
+  Task,
   TaskLogEntry,
   TaskStatus,
   TestResult,
@@ -25,6 +26,7 @@ export interface StartTaskRequest {
 export interface StartTaskResult {
   runId: string
   runUrl?: string
+  task?: Task
 }
 
 export interface TaskRunSnapshot {
@@ -45,6 +47,8 @@ export interface ExecutionProvider {
   isConfigured(): boolean
   startTask(request: StartTaskRequest): Promise<StartTaskResult>
   getTaskRun(runId: string): Promise<TaskRunSnapshot>
+  /** The most recent run for a task, or null if the task has never run. */
+  getLatestTaskRun(taskId: string): Promise<TaskRunSnapshot | null>
   cancelTaskRun(runId: string): Promise<void>
 }
 

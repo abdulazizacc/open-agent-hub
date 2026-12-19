@@ -1,5 +1,36 @@
+import blake from 'blakejs/blake2b.js'
 import { generateKeyPairSync, verify as verifySignature } from 'node:crypto'
 import { createServer } from 'node:http'
+import nacl from 'tweetnacl'
+
+export function createTestActionsKeyPair(keyId = 'mock-actions-key-1') {
+  const { publicKey, privateKey } = generateKeyPairSync('x25519')
+  const publicJwk = publicKey.export({ format: 'jwk' })
+  const privateJwk = privateKey.export({ format: 'jwk' })
+  const publicKeyRaw = Buffer.from(publicJwk.x, 'base64url')
+  const privateKeyRaw = new Uint8Array(Buffer.from(privateJwk.d, 'base64url'))
+  return {
+    keyId,
+    publicKeyBase64: publicKeyRaw.toString('base64'),
+    decrypt(encryptedBase64) {
+      const sealed = new Uint8Array(Buffer.from(encryptedBase64, 'base64'))
+      if (sealed.length <= nacl.box.publicKeyLength) return null
+      const ephemeralPublicKey = sealed.subarray(0, nacl.box.publicKeyLength)
+      const boxed = sealed.subarray(nacl.box.publicKeyLength)
+      const nonceState = blake.blake2bInit(nacl.box.nonceLength, null)
+      blake.blake2bUpdate(nonceState, ephemeralPublicKey)
+      blake.blake2bUpdate(nonceState, publicKeyRaw)
+      const nonce = blake.blake2bFinal(nonceState)
+      const opened = nacl.box.open(
+        boxed,
+        nonce,
+        ephemeralPublicKey,
+        privateKeyRaw,
+      )
+      return opened ? Buffer.from(opened).toString('utf8') : null
+    },
+  }
+}
 
 export function createTestGitHubKeyPair(format = 'pkcs1') {
   const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
@@ -84,8 +115,16 @@ function parseJwt(token, publicKey) {
   return { header, payload }
 }
 
-export function createMockGitHub({ publicKey } = {}) {
+export function createMockGitHub({ publicKey, actionsKey } = {}) {
   const state = {
+    actionsPublicKey: actionsKey
+      ? { key_id: actionsKey.keyId, key: actionsKey.publicKeyBase64 }
+      : null,
+    actionsSecrets: {},
+    actionsPublicKeyStatus: null,
+    actionsPublicKeyStatusByRepo: {},
+    actionsSecretStatus: null,
+    actionsSecretStatusByRepo: {},
     installation: {
       id: 4242,
       account: { login: 'octocat', type: 'User' },
@@ -99,6 +138,16 @@ export function createMockGitHub({ publicKey } = {}) {
     userInstallationsFail: false,
     accessTokenStatus: null,
     listRepositoriesStatus: null,
+    workflows: [
+      {
+        id: 42,
+        name: 'Open Agent Hub task runner',
+        path: '.github/workflows/open-agent-hub.yml',
+      },
+    ],
+    listWorkflowsStatus: null,
+    dispatchStatus: null,
+    dispatchedRuns: [],
     calls: {
       tokenExchange: [],
       userInstallations: [],
@@ -106,6 +155,11 @@ export function createMockGitHub({ publicKey } = {}) {
       accessTokens: [],
       listInstallations: [],
       listRepositories: [],
+      listWorkflows: [],
+      dispatchWorkflow: [],
+      actionsPublicKey: [],
+      actionsSecretGet: [],
+      actionsSecretPut: [],
     },
     lastJwt: null,
     lastJwtPayload: null,
@@ -261,6 +315,144 @@ export function createMockGitHub({ publicKey } = {}) {
         total_count: state.repositories.length,
         repositories,
       })
+    }
+
+    const listWorkflowsMatch = pathname.match(
+      /^\/repos\/([^/]+)\/([^/]+)\/actions\/workflows$/,
+    )
+    if (method === 'GET' && listWorkflowsMatch) {
+      const auth = headerValue(request.headers, 'authorization')
+      const owner = decodeURIComponent(listWorkflowsMatch[1])
+      const repo = decodeURIComponent(listWorkflowsMatch[2])
+      state.calls.listWorkflows.push({ owner, repo, auth })
+      if (auth !== `Bearer ${MOCK_GITHUB_SECRETS.installationToken}`) {
+        return jsonResult(401, { message: 'Bad credentials' })
+      }
+      if (state.listWorkflowsStatus) {
+        return jsonResult(state.listWorkflowsStatus, { message: 'Mock failure' })
+      }
+      return jsonResult(200, {
+        total_count: state.workflows.length,
+        workflows: state.workflows,
+      })
+    }
+
+    const dispatchMatch = pathname.match(
+      /^\/repos\/([^/]+)\/([^/]+)\/actions\/workflows\/([^/]+)\/dispatches$/,
+    )
+    if (method === 'POST' && dispatchMatch) {
+      const auth = headerValue(request.headers, 'authorization')
+      const owner = decodeURIComponent(dispatchMatch[1])
+      const repo = decodeURIComponent(dispatchMatch[2])
+      const workflowId = decodeURIComponent(dispatchMatch[3])
+      let parsedBody = null
+      try {
+        parsedBody = JSON.parse(body)
+      } catch {
+        parsedBody = null
+      }
+      state.calls.dispatchWorkflow.push({
+        owner,
+        repo,
+        workflowId,
+        auth,
+        ref: parsedBody?.ref,
+        inputs: parsedBody?.inputs,
+      })
+      if (auth !== `Bearer ${MOCK_GITHUB_SECRETS.installationToken}`) {
+        return jsonResult(401, { message: 'Bad credentials' })
+      }
+      if (state.dispatchStatus) {
+        return jsonResult(state.dispatchStatus, { message: 'Mock failure' })
+      }
+      if (!state.workflows.some((workflow) => String(workflow.id) === workflowId)) {
+        return jsonResult(404, { message: 'Not Found' })
+      }
+      const runNumber = 9001 + state.dispatchedRuns.length
+      state.dispatchedRuns.push({ owner, repo, workflowId, ref: parsedBody?.ref })
+      return jsonResult(200, {
+        workflow_run_id: runNumber,
+        run_url: `https://api.github.com/repos/${owner}/${repo}/actions/runs/${runNumber}`,
+        html_url: `https://github.com/${owner}/${repo}/actions/runs/${runNumber}`,
+      })
+    }
+
+    const publicKeyMatch = pathname.match(
+      /^\/repos\/([^/]+)\/([^/]+)\/actions\/secrets\/public-key$/,
+    )
+    if (method === 'GET' && publicKeyMatch) {
+      const auth = headerValue(request.headers, 'authorization')
+      const owner = decodeURIComponent(publicKeyMatch[1])
+      const repo = decodeURIComponent(publicKeyMatch[2])
+      state.calls.actionsPublicKey.push({ owner, repo, auth })
+      if (auth !== `Bearer ${MOCK_GITHUB_SECRETS.installationToken}`) {
+        return jsonResult(401, { message: 'Bad credentials' })
+      }
+      const status =
+        state.actionsPublicKeyStatusByRepo[`${owner}/${repo}`] ??
+        state.actionsPublicKeyStatus
+      if (status) return jsonResult(status, { message: 'Mock failure' })
+      if (!state.actionsPublicKey) {
+        return jsonResult(404, { message: 'Not Found' })
+      }
+      return jsonResult(200, state.actionsPublicKey)
+    }
+
+    const actionsSecretMatch = pathname.match(
+      /^\/repos\/([^/]+)\/([^/]+)\/actions\/secrets\/([A-Z][A-Z0-9_]{0,254})$/,
+    )
+    if ((method === 'GET' || method === 'PUT') && actionsSecretMatch) {
+      const auth = headerValue(request.headers, 'authorization')
+      const owner = decodeURIComponent(actionsSecretMatch[1])
+      const repo = decodeURIComponent(actionsSecretMatch[2])
+      const secretName = actionsSecretMatch[3]
+      if (auth !== `Bearer ${MOCK_GITHUB_SECRETS.installationToken}`) {
+        return jsonResult(401, { message: 'Bad credentials' })
+      }
+      const status =
+        state.actionsSecretStatusByRepo[`${owner}/${repo}`] ??
+        state.actionsSecretStatus
+      if (status) return jsonResult(status, { message: 'Mock failure' })
+      const key = `${owner}/${repo}/${secretName}`
+      if (method === 'GET') {
+        state.calls.actionsSecretGet.push({ owner, repo, secretName, auth })
+        const saved = state.actionsSecrets[key]
+        if (!saved) return jsonResult(404, { message: 'Not Found' })
+        return jsonResult(200, {
+          name: secretName,
+          created_at: saved.created_at,
+          updated_at: saved.updated_at,
+        })
+      }
+      let payload = null
+      try {
+        payload = JSON.parse(body)
+      } catch {
+        payload = null
+      }
+      state.calls.actionsSecretPut.push({
+        owner,
+        repo,
+        secretName,
+        auth,
+        payload,
+      })
+      if (
+        !payload ||
+        typeof payload.encrypted_value !== 'string' ||
+        !state.actionsPublicKey ||
+        payload.key_id !== state.actionsPublicKey.key_id
+      ) {
+        return jsonResult(422, { message: 'Invalid secret payload' })
+      }
+      const timestamp = new Date().toISOString()
+      state.actionsSecrets[key] = {
+        encrypted_value: payload.encrypted_value,
+        key_id: payload.key_id,
+        created_at: timestamp,
+        updated_at: timestamp,
+      }
+      return jsonResult(201, {})
     }
 
     return jsonResult(404, { message: 'Mock endpoint not found' })

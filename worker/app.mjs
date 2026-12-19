@@ -31,8 +31,16 @@ import {
   saveGitHubConnection,
   takeGitHubOAuthState,
   updateProject,
+  createExecutionStore,
 } from './db.mjs'
 import { importLegacyData } from './migration.mjs'
+import {
+  applyExecutionCallback,
+  createExecutionGithubAdapter,
+  ExecutionRunnerError,
+  getTaskRun,
+  startTaskRun,
+} from '../server/execution-runner.mjs'
 import {
   SESSION_COOKIE_NAME,
   assertValidWorkerPasswordHash,
@@ -49,12 +57,14 @@ import {
   hasErrors,
   hasOnlyKeys,
   isRecord,
+  validateModelKeyBody,
   validateProjectCreate,
   validateProjectFields,
   validateProjectUpdate,
   validateTaskCreate,
   validateTaskUpdate,
 } from '../server/validation.mjs'
+import { listModelKeyStatuses, saveModelKey } from '../server/model-key.mjs'
 
 const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const DEFAULT_LOGIN_RATE_LIMIT = { windowMs: 15 * 60 * 1000, max: 8 }
@@ -203,6 +213,13 @@ function resolveConfig(env, options) {
   }
 
   const now = options.now ?? (() => Date.now())
+  const githubProvider =
+    'githubProvider' in options
+      ? options.githubProvider
+      : createGitHubProviderFromEnv(env, {
+          now,
+          fetch: options.githubFetch,
+        })
   return {
     db: env.DB,
     assets: env.ASSETS,
@@ -214,13 +231,15 @@ function resolveConfig(env, options) {
     loginRateLimit: { ...DEFAULT_LOGIN_RATE_LIMIT, ...(options.loginRateLimit ?? {}) },
     taskRateLimit: { ...DEFAULT_TASK_RATE_LIMIT, ...(options.taskRateLimit ?? {}) },
     logger: options.logger ?? console,
-    githubProvider:
-      'githubProvider' in options
-        ? options.githubProvider
-        : createGitHubProviderFromEnv(env, {
-            now,
-            fetch: options.githubFetch,
-          }),
+    githubProvider,
+    executionStore: options.executionStore ?? createExecutionStore(env.DB),
+    executionCallbackSecret:
+      options.executionCallbackSecret ??
+      (typeof env.HUB_EXECUTION_CALLBACK_SECRET === 'string' &&
+      env.HUB_EXECUTION_CALLBACK_SECRET.trim()
+        ? env.HUB_EXECUTION_CALLBACK_SECRET.trim()
+        : null),
+    githubActions: options.githubActions ?? (githubProvider ? createExecutionGithubAdapter(githubProvider) : null),
   }
 }
 
@@ -486,6 +505,13 @@ function throwGitHubError(error, config) {
   )
 }
 
+function runnerErrorToHttpError(error) {
+  if (error instanceof ExecutionRunnerError) {
+    return new HttpError(error.status, error.code, error.message)
+  }
+  throw error
+}
+
 async function handleApi(request, url, method, config) {
   const pathname = url.pathname
   const db = config.db
@@ -504,11 +530,99 @@ async function handleApi(request, url, method, config) {
     )
   }
 
+  if (pathname === '/api/execution/callback') {
+    if (method !== 'POST') throw methodNotAllowed(['POST'])
+    if (!config.executionStore) {
+      throw new HttpError(503, 'execution_not_configured', 'Execution provider is not configured on this server.')
+    }
+    if (!config.executionCallbackSecret) {
+      throw new HttpError(503, 'execution_not_configured', 'Execution callback secret is not configured on this server.')
+    }
+    const providedSecret = request.headers.get('x-execution-callback-secret')
+    if (typeof providedSecret !== 'string' || !safeEqualText(providedSecret, config.executionCallbackSecret)) {
+      throw new HttpError(401, 'invalid_execution_secret', 'Invalid execution callback secret.')
+    }
+    const body = await readJsonBody(request, 64 * 1024)
+    let result
+    try {
+      result = await applyExecutionCallback(config.executionStore, body)
+    } catch (error) {
+      throw runnerErrorToHttpError(error)
+    }
+    return jsonResponse(200, { task: result.task })
+  }
+
   const session = await requireAuth(request, db, now)
   const mutating = method !== 'GET' && method !== 'HEAD'
   if (mutating) {
     assertAllowedOrigin(request, config)
     assertCsrf(request, session)
+  }
+
+  if (pathname === '/api/execution/config') {
+    if (method !== 'GET') throw methodNotAllowed(['GET'])
+    if (!config.executionStore) {
+      throw new HttpError(503, 'execution_not_configured', 'Execution provider is not configured on this server.')
+    }
+    const configured = Boolean(config.githubActions && config.executionCallbackSecret)
+    return jsonResponse(200, { configured })
+  }
+
+  const executionRunMatch = pathname.match(/^\/api\/execution\/runs\/([^/]+)$/)
+  if (executionRunMatch) {
+    if (method !== 'GET') throw methodNotAllowed(['GET'])
+    if (!config.executionStore) {
+      throw new HttpError(503, 'execution_not_configured', 'Execution provider is not configured on this server.')
+    }
+    const runId = executionRunMatch[1]
+    let run = null
+    try {
+      run = await config.executionStore.getExecutionRun(runId)
+    } catch (error) {
+      throw runnerErrorToHttpError(error)
+    }
+    if (!run) {
+      throw new HttpError(404, 'run_not_found', 'Execution run not found.')
+    }
+    const task = await config.executionStore.getTask(run.taskId)
+    if (!task) throw taskNotFound()
+    return jsonResponse(200, { task, run })
+  }
+
+  const taskRunsMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/runs$/)
+  if (taskRunsMatch) {
+    if (method !== 'POST') throw methodNotAllowed(['POST'])
+    if (!config.executionStore) {
+      throw new HttpError(503, 'execution_not_configured', 'Execution provider is not configured on this server.')
+    }
+    if (!config.executionCallbackSecret) {
+      throw new HttpError(503, 'execution_not_configured', 'Execution callback secret is not configured on this server.')
+    }
+    const taskId = taskRunsMatch[1]
+    if (!await getTask(config.db, taskId)) throw taskNotFound()
+    let result
+    try {
+      result = await startTaskRun(config.executionStore, config.githubActions, taskId)
+    } catch (error) {
+      throw runnerErrorToHttpError(error)
+    }
+    return jsonResponse(200, { run: result.run, task: result.task })
+  }
+
+  const taskRunMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/run$/)
+  if (taskRunMatch) {
+    if (method !== 'GET') throw methodNotAllowed(['GET'])
+    if (!config.executionStore) {
+      throw new HttpError(503, 'execution_not_configured', 'Execution provider is not configured on this server.')
+    }
+    let result = null
+    try {
+      result = await getTaskRun(config.executionStore, taskRunMatch[1])
+    } catch (error) {
+      throw runnerErrorToHttpError(error)
+    }
+    if (!result) throw taskNotFound()
+    return jsonResponse(200, { task: result.task, run: result.run })
   }
 
   if (pathname === '/api/github/status') {
@@ -904,6 +1018,48 @@ async function handleApi(request, url, method, config) {
     await deleteGitHubConnection(db)
     await deleteAllGitHubOAuthStates(db)
     return jsonResponse(200, { ok: true, connected: false })
+  }
+
+  if (pathname === '/api/github/model-key') {
+    if (method !== 'GET' && method !== 'POST') {
+      throw methodNotAllowed(['GET', 'POST'])
+    }
+    if (!config.githubProvider) {
+      throw new HttpError(
+        503,
+        'github_not_configured',
+        'GitHub integration is not configured on this server.',
+      )
+    }
+    const connection = await getGitHubConnection(db)
+    if (!connection) {
+      throw new HttpError(
+        409,
+        'github_not_connected',
+        'Connect GitHub before managing the agent model key.',
+      )
+    }
+    if (method === 'GET') {
+      const status = await listModelKeyStatuses({
+        githubProvider: config.githubProvider,
+        projects: await listProjects(db),
+        logger: config.logger,
+      })
+      return jsonResponse(200, status)
+    }
+    assertJsonContentType(request)
+    const body = await readJsonBody(request, 64 * 1024)
+    const { values, errors } = validateModelKeyBody(body)
+    if (hasErrors(errors)) {
+      throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', errors)
+    }
+    const saved = await saveModelKey({
+      githubProvider: config.githubProvider,
+      projects: await listProjects(db),
+      apiKey: values.apiKey,
+      logger: config.logger,
+    })
+    return jsonResponse(200, saved)
   }
 
   if (pathname === '/api/projects') {

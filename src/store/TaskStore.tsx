@@ -10,8 +10,24 @@ import {
 } from 'react'
 import { ApiError, api } from '../api/client'
 import { Notice, PageLoading } from '../components/StateViews'
+import type { TaskRunSnapshot } from '../providers/ExecutionProvider'
+import { executionProvider } from '../providers/githubActions'
 import type { NewProjectInput, NewTaskInput, Project, Task } from '../types'
 import { useAuth } from './AuthContext'
+
+function mergeTaskSnapshot(task: Task, snapshot: TaskRunSnapshot): Task {
+  return {
+    ...task,
+    status: snapshot.status,
+    logs: snapshot.logs,
+    tests: snapshot.tests,
+    changedFiles: snapshot.changedFiles,
+    runUrl: snapshot.runUrl,
+    pullRequest: snapshot.pullRequest,
+    approvalNote: snapshot.approvalNote,
+    errorMessage: snapshot.errorMessage,
+  }
+}
 
 interface RemoveProjectResult {
   ok: boolean
@@ -27,6 +43,8 @@ interface TaskStoreValue {
   addGitHubProjects(repositoryIds: number[]): Promise<Project[]>
   removeProject(projectId: string): Promise<RemoveProjectResult>
   createTask(input: NewTaskInput): Promise<Task>
+  startTask(taskId: string): Promise<Task>
+  refreshTaskRun(taskId: string): Promise<Task | null>
   cancelTask(taskId: string): Promise<void>
   deleteTask(taskId: string): Promise<boolean>
   refresh(): Promise<void>
@@ -102,6 +120,10 @@ export function TaskStoreProvider({ children }: { children: ReactNode }) {
   const [hasLoaded, setHasLoaded] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
   const loadSequence = useRef(0)
+  const tasksRef = useRef<Task[]>([])
+  const projectsRef = useRef<Project[]>([])
+  tasksRef.current = tasks
+  projectsRef.current = projects
 
   const load = useCallback(async () => {
     const requestId = ++loadSequence.current
@@ -172,6 +194,49 @@ export function TaskStoreProvider({ children }: { children: ReactNode }) {
     return task
   }, [])
 
+  const startTask = useCallback(async (taskId: string): Promise<Task> => {
+    const task = tasksRef.current.find((item) => item.id === taskId)
+    if (!task) throw new Error('Task not found.')
+    const project = projectsRef.current.find((item) => item.id === task.projectId)
+    if (!project) throw new Error('The task project is not registered.')
+    const result = await executionProvider.startTask({
+      taskId: task.id,
+      repositoryUrl: project.repositoryUrl,
+      defaultBranch: project.defaultBranch,
+      branchName: task.branchName,
+      prompt: task.prompt,
+      checksCommand: project.checksCommand,
+    })
+    let updated: Task | null = result.task ?? null
+    if (!updated) {
+      const snapshot = await executionProvider.getLatestTaskRun(taskId)
+      if (!snapshot) {
+        throw new Error('The run started but its status could not be read back.')
+      }
+      updated = mergeTaskSnapshot(task, snapshot)
+    }
+    const next = updated
+    setTasks((current) => {
+      const exists = current.some((item) => item.id === next.id)
+      return exists
+        ? current.map((item) => (item.id === next.id ? next : item))
+        : [next, ...current]
+    })
+    return next
+  }, [])
+
+  const refreshTaskRun = useCallback(async (taskId: string): Promise<Task | null> => {
+    const snapshot = await executionProvider.getLatestTaskRun(taskId)
+    if (!snapshot) return null
+    const currentTask = tasksRef.current.find((item) => item.id === taskId)
+    if (!currentTask) return null
+    const updated = mergeTaskSnapshot(currentTask, snapshot)
+    setTasks((current) =>
+      current.map((item) => (item.id === taskId ? mergeTaskSnapshot(item, snapshot) : item)),
+    )
+    return updated
+  }, [])
+
   const cancelTask = useCallback(async (taskId: string): Promise<void> => {
     const task = await api.updateTask(taskId, { status: 'cancelled' })
     setTasks((current) => current.map((item) => (item.id === taskId ? task : item)))
@@ -195,6 +260,8 @@ export function TaskStoreProvider({ children }: { children: ReactNode }) {
       addGitHubProjects,
       removeProject,
       createTask,
+      startTask,
+      refreshTaskRun,
       cancelTask,
       deleteTask,
       refresh: load,
@@ -209,6 +276,8 @@ export function TaskStoreProvider({ children }: { children: ReactNode }) {
       addGitHubProjects,
       removeProject,
       createTask,
+      startTask,
+      refreshTaskRun,
       cancelTask,
       deleteTask,
       load,

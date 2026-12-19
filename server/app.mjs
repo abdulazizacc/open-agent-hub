@@ -33,8 +33,16 @@ import {
   takeGitHubOAuthState,
   updateProjectRows,
   withTransaction,
+  createExecutionStore,
 } from './db.mjs'
 import { importLegacyData } from './migration.mjs'
+import {
+  applyExecutionCallback,
+  createExecutionGithubAdapter,
+  ExecutionRunnerError,
+  getTaskRun,
+  startTaskRun,
+} from './execution-runner.mjs'
 import {
   SESSION_COOKIE_NAME,
   assertValidPasswordHash,
@@ -49,12 +57,14 @@ import {
   hasErrors,
   hasOnlyKeys,
   isRecord,
+  validateModelKeyBody,
   validateProjectCreate,
   validateProjectFields,
   validateProjectUpdate,
   validateTaskCreate,
   validateTaskUpdate,
 } from './validation.mjs'
+import { listModelKeyStatuses, saveModelKey } from './model-key.mjs'
 
 const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const DEFAULT_LOGIN_RATE_LIMIT = { windowMs: 15 * 60 * 1000, max: 8 }
@@ -149,6 +159,11 @@ export function createHubApp(options = {}) {
   const logger = options.logger ?? console
   const passwordHash = options.passwordHash
   const githubProvider = options.githubProvider ?? null
+  const executionStore = options.executionStore ?? createExecutionStore(db)
+  const executionCallbackSecret = options.executionCallbackSecret ?? null
+  const githubActions =
+    options.githubActions ??
+    (githubProvider ? createExecutionGithubAdapter(githubProvider) : null)
 
   const loginLimiter = createRateLimiter({
     ...DEFAULT_LOGIN_RATE_LIMIT,
@@ -344,6 +359,13 @@ export function createHubApp(options = {}) {
     return new HttpError(404, 'task_not_found', 'Task not found.')
   }
 
+  function runnerErrorToHttpError(error) {
+    if (error instanceof ExecutionRunnerError) {
+      return new HttpError(error.status, error.code, error.message)
+    }
+    throw error
+  }
+
   function githubCallbackUrl(req) {
     return `${expectedOrigin(req)}/github/callback`
   }
@@ -468,11 +490,75 @@ export function createHubApp(options = {}) {
       return
     }
 
+    if (pathname === '/api/execution/callback') {
+      if (method !== 'POST') {
+        methodNotAllowed(res, ['POST'])
+        return
+      }
+      if (!executionStore) {
+        throw new HttpError(503, 'execution_not_configured', 'Execution provider is not configured on this server.')
+      }
+      if (!executionCallbackSecret) {
+        throw new HttpError(503, 'execution_not_configured', 'Execution callback secret is not configured on this server.')
+      }
+      const providedSecret = req.headers['x-execution-callback-secret']
+      if (typeof providedSecret !== 'string' || !safeEqualText(providedSecret, executionCallbackSecret)) {
+        throw new HttpError(401, 'invalid_execution_secret', 'Invalid execution callback secret.')
+      }
+      const body = await readJsonBody(req, 64 * 1024)
+      let result
+      try {
+        result = await applyExecutionCallback(executionStore, body)
+      } catch (error) {
+        throw runnerErrorToHttpError(error)
+      }
+      sendJson(res, 200, { task: result.task })
+      return
+    }
+
     const session = requireAuth(req)
     const mutating = method !== 'GET' && method !== 'HEAD'
     if (mutating) {
       assertAllowedOrigin(req)
       assertCsrf(req, session)
+    }
+
+    if (pathname === '/api/execution/config') {
+      if (method !== 'GET') {
+        methodNotAllowed(res, ['GET'])
+        return
+      }
+      if (!executionStore) {
+        throw new HttpError(503, 'execution_not_configured', 'Execution provider is not configured on this server.')
+      }
+      const configured = Boolean(githubActions && executionCallbackSecret)
+      sendJson(res, 200, { configured })
+      return
+    }
+
+    const executionRunMatch = pathname.match(/^\/api\/execution\/runs\/([^/]+)$/)
+    if (executionRunMatch) {
+      if (method !== 'GET') {
+        methodNotAllowed(res, ['GET'])
+        return
+      }
+      if (!executionStore) {
+        throw new HttpError(503, 'execution_not_configured', 'Execution provider is not configured on this server.')
+      }
+      const runId = decodeSegment(executionRunMatch[1])
+      let run = null
+      try {
+        run = await executionStore.getExecutionRun(runId)
+      } catch (error) {
+        throw runnerErrorToHttpError(error)
+      }
+      if (!run) {
+        throw new HttpError(404, 'run_not_found', 'Execution run not found.')
+      }
+      const task = await executionStore.getTask(run.taskId)
+      if (!task) throw taskNotFound()
+      sendJson(res, 200, { task, run })
+      return
     }
 
     if (pathname === '/api/github/status') {
@@ -904,6 +990,51 @@ export function createHubApp(options = {}) {
       return
     }
 
+    if (pathname === '/api/github/model-key') {
+      if (method !== 'GET' && method !== 'POST') {
+        methodNotAllowed(res, ['GET', 'POST'])
+        return
+      }
+      if (!githubProvider) {
+        throw new HttpError(
+          503,
+          'github_not_configured',
+          'GitHub integration is not configured on this server.',
+        )
+      }
+      const connection = getGitHubConnection(db)
+      if (!connection) {
+        throw new HttpError(
+          409,
+          'github_not_connected',
+          'Connect GitHub before managing the agent model key.',
+        )
+      }
+      if (method === 'GET') {
+        const status = await listModelKeyStatuses({
+          githubProvider,
+          projects: listProjects(db),
+          logger,
+        })
+        sendJson(res, 200, status)
+        return
+      }
+      assertJsonContentType(req)
+      const body = await readJsonBody(req, 64 * 1024)
+      const { values, errors } = validateModelKeyBody(body)
+      if (hasErrors(errors)) {
+        throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', errors)
+      }
+      const saved = await saveModelKey({
+        githubProvider,
+        projects: listProjects(db),
+        apiKey: values.apiKey,
+        logger,
+      })
+      sendJson(res, 200, saved)
+      return
+    }
+
     if (pathname === '/api/projects') {
       if (method === 'GET') {
         sendJson(res, 200, { projects: listProjects(db) })
@@ -1019,6 +1150,52 @@ export function createHubApp(options = {}) {
         return
       }
       methodNotAllowed(res, ['GET', 'POST'])
+      return
+    }
+
+    const taskRunsMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/runs$/)
+    if (taskRunsMatch) {
+      const taskId = decodeSegment(taskRunsMatch[1])
+      if (method !== 'POST') {
+        methodNotAllowed(res, ['POST'])
+        return
+      }
+      if (!executionStore) {
+        throw new HttpError(503, 'execution_not_configured', 'Execution provider is not configured on this server.')
+      }
+      if (!executionCallbackSecret) {
+        throw new HttpError(503, 'execution_not_configured', 'Execution callback secret is not configured on this server.')
+      }
+      const task = getTask(db, taskId)
+      if (!task) throw taskNotFound()
+      let result
+      try {
+        result = await startTaskRun(executionStore, githubActions, taskId)
+      } catch (error) {
+        throw runnerErrorToHttpError(error)
+      }
+      sendJson(res, 200, { run: result.run, task: result.task })
+      return
+    }
+
+    const taskRunMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/run$/)
+    if (taskRunMatch) {
+      const taskId = decodeSegment(taskRunMatch[1])
+      if (method !== 'GET') {
+        methodNotAllowed(res, ['GET'])
+        return
+      }
+      if (!executionStore) {
+        throw new HttpError(503, 'execution_not_configured', 'Execution provider is not configured on this server.')
+      }
+      let result
+      try {
+        result = await getTaskRun(executionStore, taskId)
+      } catch (error) {
+        throw runnerErrorToHttpError(error)
+      }
+      if (!result) throw taskNotFound()
+      sendJson(res, 200, { task: result.task, run: result.run })
       return
     }
 

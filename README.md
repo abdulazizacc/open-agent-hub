@@ -5,17 +5,19 @@ phone-first and works comfortably in desktop browsers.
 
 **Current status:** authenticated single-user workspace with a local Node.js + SQLite backend and a
 Cloudflare Workers + D1 implementation. The Worker app is deployed behind Cloudflare Access, the
-GitHub schema migration is applied to the remote D1 database, the GitHub client secret/private key
+GitHub schema migrations are applied to the remote D1 database, the GitHub client secret/private key
 are stored as Worker secrets, and the GitHub App's public identifiers are configured as Worker
-`vars`. The updated Projects UI and Worker API are live. **Connect GitHub works only after the
-GitHub App's Callback and Setup URLs are set to
-`https://open-agent-hub.the-azizanwer.workers.dev/github/callback`**, and the live OAuth/installation
-flow has not yet been verified end to end. **Remote execution, the GitHub Actions execution
-provider, and the agent provider are still not connected.** Creating a task only saves it as
-`Queued`; the app does not dispatch workflows, run an agent, create branches, run tests, open a pull
-request, or fabricate logs, tests, files, or progress. The optional GitHub integration only lets the
-owner connect a GitHub App, list repositories it can access, and register explicitly selected
-repositories as projects. There is no demo or seeded data.
+`vars`. GitHub App connection, repository listing, and project registration work end to end. The
+GitHub Actions execution provider is implemented server-side: starting a queued task validates the
+registered project and GitHub installation, dispatches the `open-agent-hub.yml` workflow with
+non-secret inputs, records an `execution_runs` row, and accepts secret-authenticated, replay-safe
+callbacks that update task status, logs, tests, changed files, PR details, and run URL. The workflow
+template runs the OpenCode CLI agent, executes the project checks command, pushes an isolated task
+branch, opens a pull request, and reports real results back to the hub. It defaults to the keyless
+`opencode/deepseek-v4.1-flash-free` model; other models use `OPEN_AGENT_HUB_MODEL_KEY`, which can
+be saved from the hub UI as a write-only GitHub Actions secret. **The workflow requires the
+callback configuration and workflow variables described below; missing non-free configuration
+fails clearly instead of pretending to work.** No demo or seeded data.
 
 ## Stack
 
@@ -286,7 +288,7 @@ Create the app in GitHub under **Settings → Developer settings → GitHub Apps
 | Request user authorization (OAuth) during installation | **Unchecked**. The app starts user authorization itself after installation setup redirects back. |
 | Expire user authorization tokens | Keep enabled (recommended); tokens are discarded/revoked immediately anyway |
 | Webhook | **Inactive**. No webhook URL, secret, or events are needed. |
-| Repository permissions | **Metadata: Read-only** only. No Contents, Actions, Workflows, Pull requests, Issues, or other permissions. |
+| Repository permissions | **Metadata: Read-only**, **Actions: Read and write**, and **Secrets: Read and write**. The hub uses Actions to list/dispatch workflows and Secrets only to write `OPEN_AGENT_HUB_MODEL_KEY` when you save a model key from the Projects page. No Contents, Pull requests, Issues, or other permissions are needed by the hub. |
 | Organization / account permissions | No access needed. |
 | Where can this GitHub App be installed? | **Only on this account** is the tightest option for a personal app. For organization repositories, install it on the organization and choose repositories explicitly. |
 
@@ -363,6 +365,89 @@ GitHub Worker secrets, and public GitHub App identifiers are already applied for
 deployment; confirm the GitHub App's Callback and Setup URLs match the deployed origin before testing
 Connect GitHub.
 
+### GitHub Actions execution provider
+
+The execution backend is wired in shared `server/execution-runner.mjs` and used by both the Node
+server and the Worker; the D1 store is in `worker/db.mjs` (`createExecutionStore`) and the SQLite
+store in `server/db.mjs`.
+
+1. **Configure the callback secret.** Set a long random value as `HUB_EXECUTION_CALLBACK_SECRET`
+   in `.env`/`.dev.vars` locally or with `wrangler secret put HUB_EXECUTION_CALLBACK_SECRET` for the
+   Worker. Without it the API reports `configured: false` at `GET /api/execution/config` and refuses
+   both run starts (`POST /api/tasks/:id/runs`) and callbacks (`POST /api/execution/callback`).
+2. **Apply migrations `0003_execution_runs.sql` and `0004_execution_callback_nonces.sql`** (local
+   Node creates the tables on startup; D1 uses `npm run db:migrate:remote`).
+3. **Install the workflow in each registered repository.** Copy `workflows/open-agent-hub.yml` to
+   `.github/workflows/open-agent-hub.yml` on the project's default branch (the branch the hub's
+   GitHub App sees when listing workflows). The hub dispatches that workflow by matching the path
+   `.github/workflows/open-agent-hub.yml` (or `open-agent-hub.yml` in older mocks); the workflow
+   checks out the default branch and creates the task branch itself before pushing changes.
+4. **Configure GitHub Actions secrets/variables in each target repository:** these are already
+   written by the hub when present, but can also be set manually:
+   - `OPEN_AGENT_HUB_MODEL_KEY` (secret, optional): the agent model credential used by the
+     workflow. The default free model needs no key. Non-free models require it; you can paste it in
+     the hub UI (**Projects → Agent model API key**) and the hub encrypts it for GitHub and writes
+     this secret for every registered project, or set it manually. Never put it in workflow inputs
+     or logs. The workflow maps it to the provider environment variable selected by the model
+     prefix (for example `OPENCODE_API_KEY` for `opencode/...`, `OPENAI_API_KEY` for `openai/...`,
+     or `ANTHROPIC_API_KEY` for `anthropic/...`).
+   - `OPEN_AGENT_HUB_MODEL` (repository variable, optional): provider/model passed to
+     `opencode run --model`, for example `opencode/deepseek-v4.1-flash-free`, `openai/...`,
+     `anthropic/...`, `openrouter/...`, `google/...`, `deepseek/...`, `xai/...`, `groq/...`, or
+     `mistral/...`. When unset, the workflow defaults to the keyless
+     `opencode/deepseek-v4.1-flash-free` model.
+   - `OPEN_AGENT_HUB_CALLBACK_SECRET` (secret): the same value configured on the hub as
+     `HUB_EXECUTION_CALLBACK_SECRET`. It authenticates callback requests.
+   - `OPEN_AGENT_HUB_URL` (repository variable): the hub origin without a trailing slash, for
+     example `https://hub.example.com`.
+   
+   **Model key from the hub UI (optional):** paste a provider API key on the Projects page (or call
+   `GET`/`POST /api/github/model-key`). The server fetches each repository's GitHub Actions public
+   key with a short-lived installation token, encrypts the key with libsodium sealed-box encryption
+   (`server/github-secrets.mjs`), writes `OPEN_AGENT_HUB_MODEL_KEY` via
+   `PUT /repos/{owner}/{repo}/actions/secrets/{name}`, and discards the plaintext. The hub never
+   stores, logs, or returns the key; GitHub Actions secrets are write-only. Per-project results are
+   returned so one repository failing (for example missing `Secrets: Read and write` permission)
+   does not hide success or failure on the others.
+5. **Start a run.** `POST /api/tasks/:id/runs` (authenticated + Origin + CSRF) validates that the
+   task is `queued`, that its project is registered, and that the GitHub App connection exists,
+   resolves the workflow with an installation token, inserts an `execution_runs` row, dispatches
+   `workflow_dispatch` on the project's default branch with non-secret inputs (`task_id`, `run_id`,
+   `branch`, `prompt`, `checks_command`), stores the Actions run URL on the run and task, and moves
+   the task to `running`. If dispatch fails, the run is marked `failed` and the task stays `queued`
+   with no run URL so it can be retried.
+6. **Receive callbacks.** `POST /api/execution/callback` requires the
+   `x-execution-callback-secret` header (timing-safe compare), a valid JSON payload
+   (`taskId`, `runId`, `status`, `nonce`, optional `logs`, `tests`, `changedFiles`, `pullRequest`,
+   `error`), a non-replayed nonce stored in `execution_callback_nonces`, and a run whose task and
+   repository match the registered project. Allowed states move from `running` to
+   `completed`/`failed`/`cancelled`; terminal runs reject further callbacks. Logs, tests, changed
+   files, PR details, error messages, and run URLs are persisted on the task/run and returned by
+   `GET /api/tasks/:id/run` and `GET /api/execution/runs/:runId`. No callback or token secret is
+   returned to the browser.
+7. **Frontend:** `src/providers/githubActions.ts` reads `GET /api/execution/config` after sign-in
+   and calls the authenticated hub endpoints above. When the provider is configured, opening a
+   queued task starts its run and the task detail page polls `GET /api/tasks/:id/run` every few
+   seconds to show real status, logs, tests, changed files, run URL, and pull request data. The
+   browser never talks to the GitHub API or holds GitHub credentials.
+8. **GitHub App permissions:** the app needs **Actions: Read and write** so it can list and dispatch
+   workflows and **Secrets: Read and write** so it can encrypt and write
+   `OPEN_AGENT_HUB_MODEL_KEY` when saving a key from the hub, in addition to repository metadata
+   access used for project registration. After changing permissions on GitHub, approve the updated
+   installation. Without the Secrets permission, the free keyless default still works and saving a
+   key reports a clear per-project permission error.
+
+**Agent execution inside the workflow:** the template installs `@opencode/cli@2.0.32`, runs
+`opencode run --standalone --auto --model "$model"`, executes the project checks command, commits
+and pushes the isolated task branch, opens a pull request, and reports real step outcomes, checks
+results, changed files, and PR details over the authenticated callback. When
+`OPEN_AGENT_HUB_MODEL` is unset it defaults to `opencode/deepseek-v4.1-flash-free`, which needs no
+`OPEN_AGENT_HUB_MODEL_KEY`; the workflow fails clearly for any non-free/non-OpenCode model whose key
+is missing. If a key is present it maps it to the provider environment variable selected by the
+`OPEN_AGENT_HUB_MODEL` prefix. Repository code run inside the workflow could read the callback
+secret if it is exposed to the job; keep the callback step isolated and scope the secret to the
+callback step only if you change the template.
+
 ### How the connection flow works
 
 1. **Start installation or resume:** the Projects panel calls authenticated
@@ -434,9 +519,12 @@ missing parameters, and API errors with a link back to Projects.
 - No webhooks or background sync. If the App installation is removed on GitHub, the next refresh
   returns a clear error; disconnect and reconnect. Project fields copied at add time are not
   automatically updated if the repository is renamed or its default branch changes.
-- GitHub App setup, private key, and client secret are operator responsibilities. The app requests
-  only Metadata: Read-only; it does not read file contents, dispatch workflows, create branches, run
-  tests, or open pull requests, and tasks remain queued.
+- GitHub App setup, private key, and client secret are operator responsibilities. The hub uses
+  repository Metadata: Read-only, Actions: Read and write, and Secrets: Read and write; it does not
+  read file contents, create branches, or open pull requests itself (the dispatched workflow does
+  that with the repository's `GITHUB_TOKEN`, requested as `contents: write` and
+  `pull-requests: write`). Tasks remain queued until a queued task's run is started in the UI or via
+  `POST /api/tasks/:id/runs`.
 
 ## Environment variables
 
@@ -463,6 +551,7 @@ file.
 | `HUB_GITHUB_CLIENT_SECRET` | Node + Worker | unset | **Secret.** GitHub App client secret; server-side only (`.env`/`.dev.vars` or Wrangler secret). |
 | `HUB_GITHUB_APP_PRIVATE_KEY` | Node + Worker | unset | **Secret.** RSA private key PEM for signing App JWTs; server-side only. PKCS#1 and PKCS#8 accepted; literal `\n` escapes are normalized. |
 | `HUB_GITHUB_API_BASE_URL`, `HUB_GITHUB_WEB_BASE_URL` | Node + Worker | GitHub defaults | Test-only overrides for GitHub API/web origins. Leave unset in production. |
+| `HUB_EXECUTION_CALLBACK_SECRET` | Node + Worker | unset | **Secret.** Shared secret that authenticates GitHub Actions workflow callbacks (`x-execution-callback-secret` header). Required to start runs and to accept callbacks. Use a long random value; never put it in `VITE_*`, the frontend, workflow inputs, logs, or the database. |
 
 Worker bindings in `wrangler.jsonc`:
 
@@ -475,6 +564,9 @@ Worker bindings in `wrangler.jsonc`:
   `wrangler secret put`, never plain `vars`.
 - `HUB_GITHUB_APP_ID`, `HUB_GITHUB_CLIENT_ID`, `HUB_GITHUB_APP_SLUG`: optional public GitHub App
   identifiers that can be plain `vars` when the secrets are configured.
+- **Agent model keys are not Worker vars or secrets.** No new `wrangler.jsonc` variable or D1 table
+  is needed: a key pasted in the hub is encrypted per repository and written only to GitHub Actions
+  secret `OPEN_AGENT_HUB_MODEL_KEY`. The keyless default model needs no key at all.
 
 ## Authentication and security behavior
 
@@ -505,6 +597,15 @@ Worker bindings in `wrangler.jsonc`:
   repository selection accepts only numeric IDs; names, URLs, branches, and visibility are derived
   from the live GitHub response and re-validated on the server. Provider errors are mapped to safe
   error codes and only the error code is logged.
+- **Agent model key:** keys pasted in the Projects page are held only in memory for that request,
+  validated, encrypted separately for each registered repository with an ephemeral X25519 sealed
+  box (`server/github-secrets.mjs`) using GitHub's Actions public key, and written to the
+  write-only repository secret `OPEN_AGENT_HUB_MODEL_KEY` with a short-lived installation token.
+  The plaintext key is never stored in SQLite/D1, Worker vars/secrets, browser storage, logs,
+  responses, or repository files. Routine status checks read only secret metadata (`name`,
+  `updated_at`), never secret values. GitHub permission failures map to
+  `github_secrets_permission_denied` with instructions to grant **Secrets: Read and write** and
+  approve the installation.
 - **Task transitions are intentionally limited:** creating a task only creates a `queued` task.
   `PATCH /api/tasks/:id` only accepts `{ "status": "cancelled" }` for queued, running, or
   needs-approval tasks, and the Worker's D1 batch only appends the cancellation log when the update
@@ -554,6 +655,8 @@ JSON errors use:
 | `GET /api/github/repositories` | session | Fetches live repositories for the connected installation with `registered`/`projectId` flags. Returns `503 github_not_configured` or `409 github_not_connected` when applicable. |
 | `POST /api/github/projects` | session + CSRF + Origin | Body `{ "repositoryIds": [101, 102] }` (unique positive safe integers, max 50). Re-fetches live repositories, derives project fields server-side, rejects unknown/duplicate/already-registered selections, inserts all atomically, returns `201 { "projects": [...] }`. |
 | `POST /api/github/disconnect` | session + CSRF + Origin | Deletes the GitHub connection and pending OAuth states; keeps registered projects. Returns `{ "ok": true, "connected": false }`. |
+| `GET /api/github/model-key` | session | Returns `{ "secretName": "OPEN_AGENT_HUB_MODEL_KEY", "projects": [{ projectId, projectName, repositoryUrl, configured, updatedAt?, error? }] }` for each registered project. Reads only GitHub secret metadata and never returns a key or token. Per-project failures appear as `error: { code, message }`. |
+| `POST /api/github/model-key` | session + CSRF + Origin | Body `{ "apiKey": "..." }` (only this field; single-line, 8–4096 characters). Validates, encrypts with each repository public key, writes `OPEN_AGENT_HUB_MODEL_KEY`, discards the plaintext, and returns `{ "secretName": "OPEN_AGENT_HUB_MODEL_KEY", "results": [{ projectId, projectName, repositoryUrl, ok, error? }] }`. `503 github_not_configured` or `409 github_not_connected` when applicable. The key is never echoed, stored, or logged. |
 
 All private endpoints return `401` without a valid session. An unauthenticated request can never
 create a task or trigger work.
@@ -562,8 +665,9 @@ GitHub-specific error codes include `github_not_configured` (503), `github_not_c
 `github_installation_not_authorized` (403), `github_installation_unavailable` (409),
 `github_authorization_failed` (400), `invalid_oauth_state` (400), `project_already_registered`
 (409), `github_repository_unavailable` (422), `github_too_many_repositories` (422), and safe
-upstream failures `github_unavailable` (502). Error responses never include GitHub response bodies,
-tokens, secrets, or keys.
+upstream failures `github_unavailable` (502). Model-key per-project errors include
+`github_secrets_permission_denied`, `installation_unavailable`, and `github_unavailable`. Error
+responses never include GitHub response bodies, tokens, secrets, API keys, or keys.
 
 ## What works now
 
@@ -576,8 +680,12 @@ tokens, secrets, or keys.
   not connected / connecting / connected, loading repositories, empty list, errors, refresh,
   disconnect with inline confirmation) where the owner chooses repositories from GitHub; selected
   repositories are added as projects with server-derived name, owner, visibility, and default
-  branch, while already registered ones are disabled. Manual registration remains available. Only
-  registered repositories can be targeted by tasks.
+  branch, while already registered ones are disabled. The **Agent model API key** panel below it
+  explains the keyless free default (`opencode/deepseek-v4.1-flash-free`), accepts a password-style
+  key that is sent once to the hub, saves it to every registered project's GitHub Actions secret,
+  clears the input on success, and shows per-project configured/error status without ever showing
+  the key again. Manual registration remains available. Only registered repositories can be
+  targeted by tasks.
 - **Create task** form with project allowlist validation, API error handling, pending state, and a
   queued notice explaining that execution is not connected.
 - **Task detail** page with status, progress timeline, logs, test results, changed files, prompt,
@@ -698,31 +806,39 @@ matter:
 
 ## What still does not work
 
-- **GitHub Actions execution provider:** not connected. `executionProvider.isConfigured()` is
-  always `false`; no workflow dispatch, run polling, branch creation, test execution, PR creation,
-  or task-triggered GitHub API calls exist. The optional GitHub App connection only lists
-  repositories and registers explicitly selected repositories as projects.
-  Phase 1 scaffolding is present: `workflows/open-agent-hub.yml`,
-  `migrations/0003_execution_runs.sql`, and `server/execution-callback.mjs`
-  provide the workflow, run table, and callback token format, but execution remains disabled
-  until configuration and real dispatch are implemented.
-- **Agent provider:** not connected. `agentProvider.isConfigured()` is `false`; no agent runs.
-- **Tasks stay queued.** The only server-created log entry is the honest queue message (plus a
-  cancellation entry if you cancel). Test results and changed files remain empty until a real
-  runner reports them; no simulated progress or logs are generated.
+- **GitHub Actions execution provider (hub side):** implemented. `POST /api/tasks/:id/runs`
+  validates the allowlisted project and installation, dispatches the `open-agent-hub.yml` workflow
+  through a short-lived installation token, records `execution_runs`, and updates task/run state
+  from secret-authenticated callbacks. It still requires `HUB_EXECUTION_CALLBACK_SECRET`, the
+  workflow file in each target repository, and the callback/URL GitHub Actions configuration listed
+  above. The keyless free default model needs no model key; non-free models use
+  `OPEN_AGENT_HUB_MODEL_KEY` from the repository secret or the hub UI. Until required configuration
+  is present, `executionProvider.isConfigured()` is `false` and starting a run returns a clear
+  configuration error.
+- **Agent provider inside the workflow:** wired to the OpenCode CLI inside
+  `workflows/open-agent-hub.yml`; the default `opencode/deepseek-v4.1-flash-free` model runs with
+  no API key when `OPEN_AGENT_HUB_MODEL` is unset or set to a `*-free` OpenCode model. Other models
+  require `OPEN_AGENT_HUB_MODEL_KEY`, which can be saved from the hub UI (written to the GitHub
+  Actions secret by the server) or set manually in each repository; without it the workflow fails
+  clearly. `agentProvider.isConfigured()` in the browser remains `false` until an agent is connected
+  on the frontend, but GitHub Actions runs select the agent inside the workflow from the repository
+  variables and optional secret above.
+- **Task runs require configuration.** Without `HUB_EXECUTION_CALLBACK_SECRET` or GitHub App
+  settings, `executionProvider.isConfigured()` is `false` and tasks stay queued. When configured,
+  creating a task still saves it first; the task detail page starts a queued task on GitHub Actions
+  and shows real status/logs/tests/files/PR data reported by the workflow. No simulated progress or
+  logs are generated.
 - **No task prompt editing, reordering, attachments, scheduling, or skill marketplace.**
 - **No teams, sharing, billing, public signup, or multi-user permissions.**
 - **GitHub caveats:** one connection per hub, no webhooks/background sync, no automatic project
   metadata refresh after registration, and installations above 5,000 repositories cannot be listed
   in one request (the API returns a clear error instead of truncating).
 
-The provider interfaces in `src/providers/` remain the extension boundary for a future backend
-worker: a secure execution handoff should hold execution credentials server-side, verify the project
-allowlist again, dispatch one bounded workflow per task, and report real logs/tests/PR data back.
-GitHub repository selection is already behind the server-side provider contract in
-`server/github-provider.mjs` (`buildInstallUrl`, `buildAuthorizeUrl`, `verifyInstallation`,
-`listRepositories`), so the route handlers do not depend on GitHub-specific HTTP details and the
-provider can be replaced without changing the API or UI. None of the execution runner exists yet.
+The provider interfaces in `src/providers/` remain the extension boundary: GitHub credentials stay
+server-side, the project allowlist is re-validated on start, each task dispatches one bounded
+workflow, and callbacks are authenticated, replay-protected, and state-checked. `server/execution-runner.mjs`
+holds the shared dispatch/callback logic; `server/execution-callback.mjs` retains signed, expiring
+callback-token helpers for future runner variants.
 
 ## Project structure
 
@@ -735,7 +851,9 @@ server/
   password-hash.mjs     shared portable PBKDF2-SHA256 hash generator/verifier
   validation.mjs        shared server-side validation and legacy record checks
   migration.mjs         local transactional legacy import with deduplication
-  github-provider.mjs   shared GitHub App provider (JWT, PKCE, OAuth exchange, repo listing)
+  github-provider.mjs   shared GitHub App provider (JWT, PKCE, OAuth exchange, repo listing, workflow dispatch, Actions secrets)
+  github-secrets.mjs    libsodium sealed-box encryption helpers for GitHub Actions secret values
+  model-key.mjs         per-project model key status/save orchestration with safe error mapping
   hash-password.mjs     password hash helper (emits PBKDF2-SHA256)
   backup.mjs            consistent local SQLite backup helper
 worker/
@@ -752,9 +870,10 @@ wrangler.jsonc          Worker, D1, and Workers Assets configuration
 test/
   api.test.mjs          Node auth guards, validation, CRUD, allowlist, migration, rate limits, persistence
   github.test.mjs       Node GitHub flow, repository listing/selection/duplicates, auth/CSRF, state expiry, credential handling
-  github-helpers.mjs    generated RSA keys and mock GitHub API for tests
+  github-helpers.mjs    generated RSA/X25519 keys and mock GitHub API for tests
   helpers.mjs           Node test server/client utilities
-  worker-api.test.mjs   Worker/D1 auth, SPA, CRUD, concurrency, migration, rate limits, persistence, GitHub flow
+  model-key-routes.test.mjs  Node model key auth/CSRF/validation, sealed encryption, per-project failures, non-disclosure
+  worker-api.test.mjs   Worker/D1 auth, SPA, CRUD, concurrency, migration, rate limits, persistence, GitHub flow, model key sealing
   worker-helpers.mjs    Wrangler local server and isolated D1 state utilities
 src/
   api/client.ts         credentialed fetch wrapper and API methods

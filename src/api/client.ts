@@ -3,6 +3,8 @@ import type {
   GitHubRepository,
   GitHubStatus,
   HubData,
+  ModelKeySaveResponse,
+  ModelKeyStatusResponse,
   NewProjectInput,
   NewTaskInput,
   Project,
@@ -57,6 +59,10 @@ let unauthorizedHandler: (() => void) | null = null
 
 export function setApiCsrfToken(token: string | null) {
   csrfToken = token
+}
+
+export function getApiCsrfToken(): string | null {
+  return csrfToken
 }
 
 export function setApiUnauthorizedHandler(handler: (() => void) | null) {
@@ -283,6 +289,15 @@ export const api = {
   async disconnectGitHub(): Promise<void> {
     await request<{ ok: boolean; connected: boolean }>('/api/github/disconnect', {
       method: 'POST',
+    })
+  },
+  async getModelKeyStatus(): Promise<ModelKeyStatusResponse> {
+    return request<ModelKeyStatusResponse>('/api/github/model-key')
+  },
+  async saveModelKey(apiKey: string): Promise<ModelKeySaveResponse> {
+    return request<ModelKeySaveResponse>('/api/github/model-key', {
+      method: 'POST',
+      body: { apiKey },
     })
   },
 }
