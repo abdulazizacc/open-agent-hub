@@ -260,12 +260,34 @@ export async function startTaskRun(store, github, taskId) {
         checks_command: project.checksCommand,
       },
     })
-  } catch {
+  } catch (error) {
     await store.updateExecutionRun(run.id, {
       status: 'failed',
       updatedAt: nowIso(),
       runUrl: null,
     })
+    const code = typeof error?.code === 'string' ? error.code : ''
+    if (code === 'github_actions_forbidden') {
+      throw new ExecutionRunnerError(
+        'workflow_dispatch_forbidden',
+        'GitHub rejected the workflow dispatch. The GitHub App installation needs the Actions read and write permission.',
+        502,
+      )
+    }
+    if (code === 'github_actions_workflow_missing') {
+      throw new ExecutionRunnerError(
+        'github_actions_workflow_missing',
+        'The workflow or default branch could not be found in the project repository.',
+        404,
+      )
+    }
+    if (code === 'github_actions_dispatch_rejected') {
+      throw new ExecutionRunnerError(
+        'workflow_dispatch_rejected',
+        'GitHub rejected the workflow dispatch. Check the workflow inputs and project default branch.',
+        502,
+      )
+    }
     throw new ExecutionRunnerError(
       'workflow_dispatch_failed',
       'Could not dispatch the GitHub Actions workflow.',

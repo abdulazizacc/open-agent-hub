@@ -449,3 +449,30 @@ test('the workflow requires a model key for every provider and model', () => {
   assert.match(workflow, /Every provider and model needs an API key/)
   assert.match(workflow, /runUrl: `https:\/\/github\.com\/\$\{process\.env\.GITHUB_REPOSITORY\}/)
 })
+
+test('startTaskRun reports a missing Actions permission clearly', async () => {
+  const task = createTask()
+  const store = createFakeStore({ task, project: PROJECT, connection: CONNECTION })
+  const github = {
+    async findWorkflow() {
+      return { id: '42', path: 'open-agent-hub.yml' }
+    },
+    async dispatchWorkflow() {
+      const error = new Error('forbidden')
+      error.code = 'github_actions_forbidden'
+      throw error
+    },
+  }
+
+  await assert.rejects(
+    startTaskRun(store, github, task.id),
+    (error) => {
+      assert.ok(error instanceof ExecutionRunnerError)
+      assert.equal(error.code, 'workflow_dispatch_forbidden')
+      assert.match(error.message, /Actions read and write/)
+      return true
+    },
+  )
+  const runs = await store.listExecutionRuns(task.id)
+  assert.equal(runs[0].status, 'failed')
+})
