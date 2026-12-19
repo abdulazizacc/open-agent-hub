@@ -1017,8 +1017,9 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
       run_id: run.id,
       branch: task.branchName,
       prompt: task.prompt,
-      checks_command: project.checksCommand,
     })
+    // Blank checks commands are omitted so GitHub accepts the dispatch.
+    assert.equal('checks_command' in dispatched.inputs, false)
     assert.equal(JSON.stringify(startRun.body).includes(callbackSecret), false)
     assert.equal(
       JSON.stringify(startRun.body).includes(MOCK_GITHUB_SECRETS.installationToken),
