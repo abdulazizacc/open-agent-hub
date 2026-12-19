@@ -59,6 +59,15 @@ export function isTerminalStatus(status) {
   return status === 'completed' || status === 'failed' || status === 'cancelled'
 }
 
+function isHttpsUrl(value) {
+  if (typeof value !== 'string') return false
+  try {
+    return new URL(value).protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
 function validateLogEntry(log, index) {
   if (!isRecord(log)) {
     throw new ExecutionRunnerError('invalid_callback', `Log entry ${index} must be an object.`)
@@ -120,6 +129,7 @@ export function validateExecutionCallbackPayload(payload) {
     'pullRequest',
     'error',
     'nonce',
+    'runUrl',
   ]
   for (const key of Object.keys(payload)) {
     if (!allowed.includes(key)) {
@@ -171,6 +181,12 @@ export function validateExecutionCallbackPayload(payload) {
   }
   if (payload.error !== undefined && typeof payload.error !== 'string') {
     throw new ExecutionRunnerError('invalid_callback', 'error must be a string.')
+  }
+  if (payload.runUrl !== undefined && !isHttpsUrl(payload.runUrl)) {
+    throw new ExecutionRunnerError(
+      'invalid_callback',
+      'runUrl must be an https URL.',
+    )
   }
 }
 
@@ -256,7 +272,7 @@ export async function startTaskRun(store, github, taskId) {
       502,
     )
   }
-  if (!dispatch || typeof dispatch.htmlUrl !== 'string') {
+  if (!dispatch) {
     await store.updateExecutionRun(run.id, {
       status: 'failed',
       updatedAt: nowIso(),
@@ -264,13 +280,13 @@ export async function startTaskRun(store, github, taskId) {
     })
     throw new ExecutionRunnerError(
       'workflow_dispatch_failed',
-      'GitHub did not return a workflow run URL.',
+      'Could not dispatch the GitHub Actions workflow.',
       502,
     )
   }
 
-  run.runUrl = dispatch.htmlUrl
-  run.updatedAt = now
+  run.runUrl = typeof dispatch.htmlUrl === 'string' && dispatch.htmlUrl ? dispatch.htmlUrl : null
+  run.updatedAt = nowIso()
   await store.updateExecutionRun(run.id, {
     status: run.status,
     updatedAt: run.updatedAt,
@@ -285,7 +301,9 @@ export async function startTaskRun(store, github, taskId) {
         id: createId('log'),
         at: now,
         level: 'info',
-        message: `Task started for ${project.name}. Waiting for the GitHub Actions workflow.`,
+        message: run.runUrl
+          ? `Task started for ${project.name}. Waiting for the GitHub Actions workflow.`
+          : `Task dispatched for ${project.name}. The workflow run link appears when GitHub reports it.`,
       },
     ],
   })
@@ -349,10 +367,12 @@ export async function applyExecutionCallback(store, payload) {
   }
 
   const now = nowIso()
+  const callbackRunUrl = typeof payload.runUrl === 'string' ? payload.runUrl : null
+  const runUrl = callbackRunUrl ?? run.runUrl ?? task.runUrl ?? null
   await store.setTaskResult(task.id, {
     status: payload.status,
     updatedAt: now,
-    runUrl: run.runUrl ?? task.runUrl ?? null,
+    runUrl,
     pullRequest,
     errorMessage,
     logs,
@@ -363,7 +383,7 @@ export async function applyExecutionCallback(store, payload) {
   const runPatch = {
     status: payload.status,
     updatedAt: now,
-    runUrl: run.runUrl ?? null,
+    runUrl,
     pullRequest: payload.pullRequest !== undefined ? payload.pullRequest : run.pullRequest,
   }
   await store.updateExecutionRun(run.id, runPatch)

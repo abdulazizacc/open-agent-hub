@@ -13,11 +13,11 @@ registered project and GitHub installation, dispatches the `open-agent-hub.yml` 
 non-secret inputs, records an `execution_runs` row, and accepts secret-authenticated, replay-safe
 callbacks that update task status, logs, tests, changed files, PR details, and run URL. The workflow
 template runs the OpenCode CLI agent, executes the project checks command, pushes an isolated task
-branch, opens a pull request, and reports real results back to the hub. It defaults to the keyless
-`opencode/deepseek-v4.1-flash-free` model; other models use `OPEN_AGENT_HUB_MODEL_KEY`, which can
-be saved from the hub UI as a write-only GitHub Actions secret. **The workflow requires the
-callback configuration and workflow variables described below; missing non-free configuration
-fails clearly instead of pretending to work.** No demo or seeded data.
+branch, opens a pull request, and reports real results back to the hub. Every provider and model
+requires an API key, saved from the hub UI as the write-only GitHub Actions secret
+`OPEN_AGENT_HUB_MODEL_KEY`. **The workflow requires the callback configuration, model key, and
+workflow variables described below; missing configuration fails clearly instead of pretending to
+work.** No demo or seeded data.
 
 ## Stack
 
@@ -384,24 +384,24 @@ store in `server/db.mjs`.
    checks out the default branch and creates the task branch itself before pushing changes.
 4. **Configure GitHub Actions secrets/variables in each target repository:** these are already
    written by the hub when present, but can also be set manually:
-   - `OPEN_AGENT_HUB_MODEL_KEY` (secret, optional): the agent model credential used by the
-     workflow. The default free model needs no key. Non-free models require it; you can paste it in
-     the hub UI (**API keys** page) and the hub encrypts it for GitHub and writes
-     this secret for every registered project, or set it manually. Never put it in workflow inputs
-     or logs. The workflow maps it to the provider environment variable selected by the model
-     prefix (for example `OPENCODE_API_KEY` for `opencode/...`, `OPENAI_API_KEY` for `openai/...`,
-     or `ANTHROPIC_API_KEY` for `anthropic/...`).
+   - `OPEN_AGENT_HUB_MODEL_KEY` (secret, required): the agent model credential used by the
+     workflow. Every provider and model needs one; there is no keyless path. Paste it in the hub UI
+     (**API keys** page) and the hub encrypts it for GitHub and writes this secret for every
+     registered project, or set it manually. Never put it in workflow inputs or logs. The workflow
+     maps it to the provider environment variable selected by the model prefix (for example
+     `OPENCODE_API_KEY` for `opencode/...`, `OPENAI_API_KEY` for `openai/...`, or
+     `ANTHROPIC_API_KEY` for `anthropic/...`).
    - `OPEN_AGENT_HUB_MODEL` (repository variable, optional): provider/model passed to
      `opencode run --model`, for example `opencode/deepseek-v4.1-flash-free`, `openai/...`,
      `anthropic/...`, `openrouter/...`, `google/...`, `deepseek/...`, `xai/...`, `groq/...`, or
-     `mistral/...`. When unset, the workflow defaults to the keyless
-     `opencode/deepseek-v4.1-flash-free` model.
+     `mistral/...`. When unset, the workflow falls back to
+     `opencode/deepseek-v4.1-flash-free`, which still requires a saved key.
    - `OPEN_AGENT_HUB_CALLBACK_SECRET` (secret): the same value configured on the hub as
      `HUB_EXECUTION_CALLBACK_SECRET`. It authenticates callback requests.
    - `OPEN_AGENT_HUB_URL` (repository variable): the hub origin without a trailing slash, for
      example `https://hub.example.com`.
    
-   **Model key from the hub UI (optional):** paste a provider API key on the **API keys** page (or call
+   **Model key from the hub UI:** paste a provider API key on the **API keys** page (or call
    `GET`/`POST /api/github/model-key`). The server fetches each repository's GitHub Actions public
    key with a short-lived installation token, encrypts the key with libsodium sealed-box encryption
    (`server/github-secrets.mjs`), writes `OPEN_AGENT_HUB_MODEL_KEY` via
@@ -434,16 +434,15 @@ store in `server/db.mjs`.
    workflows and **Secrets: Read and write** so it can encrypt and write
    `OPEN_AGENT_HUB_MODEL_KEY` when saving a key from the hub, in addition to repository metadata
    access used for project registration. After changing permissions on GitHub, approve the updated
-   installation. Without the Secrets permission, the free keyless default still works and saving a
-   key reports a clear per-project permission error.
+   installation. Dispatch fails with a clear permission message until Actions write is granted, and
+   saving a key reports a clear per-project permission error until Secrets write is granted.
 
 **Agent execution inside the workflow:** the template installs `@opencode/cli@2.0.32`, runs
 `opencode run --standalone --auto --model "$model"`, executes the project checks command, commits
 and pushes the isolated task branch, opens a pull request, and reports real step outcomes, checks
-results, changed files, and PR details over the authenticated callback. When
-`OPEN_AGENT_HUB_MODEL` is unset it defaults to `opencode/deepseek-v4.1-flash-free`, which needs no
-`OPEN_AGENT_HUB_MODEL_KEY`; the workflow fails clearly for any non-free/non-OpenCode model whose key
-is missing. If a key is present it maps it to the provider environment variable selected by the
+results, changed files, PR details, and the Actions run URL over the authenticated callback. Every
+provider and model requires `OPEN_AGENT_HUB_MODEL_KEY`; the workflow fails clearly when it is
+missing. The key is mapped to the provider environment variable selected by the
 `OPEN_AGENT_HUB_MODEL` prefix. Repository code run inside the workflow could read the callback
 secret if it is exposed to the job; keep the callback step isolated and scope the secret to the
 callback step only if you change the template.
@@ -566,7 +565,7 @@ Worker bindings in `wrangler.jsonc`:
   identifiers that can be plain `vars` when the secrets are configured.
 - **Agent model keys are not Worker vars or secrets.** No new `wrangler.jsonc` variable or D1 table
   is needed: a key pasted in the hub is encrypted per repository and written only to GitHub Actions
-  secret `OPEN_AGENT_HUB_MODEL_KEY`. The keyless default model needs no key at all.
+  secret `OPEN_AGENT_HUB_MODEL_KEY`. A saved key is required for every provider and model.
 
 ## Authentication and security behavior
 
@@ -681,8 +680,8 @@ responses never include GitHub response bodies, tokens, secrets, API keys, or ke
   disconnect with inline confirmation) where the owner chooses repositories from GitHub; selected
   repositories are added as projects with server-derived name, owner, visibility, and default
   branch, while already registered ones are disabled. The dedicated **API keys** page (linked from
-  the header and dashboard) has the **Agent model API key** panel, which explains the keyless free
-  default (`opencode/deepseek-v4.1-flash-free`), accepts a password-style key that is sent once to
+  the header and dashboard) has the **Agent model API key** panel, which explains that every provider and model requires a key
+  and accepts a password-style key that is sent once to
   the hub, saves it to every registered project's GitHub Actions secret, clears the input on
   success, and shows per-project configured/error status without ever showing the key again. The
   same panel also appears on the Projects page. Manual registration remains available. Only
@@ -812,15 +811,15 @@ matter:
   through a short-lived installation token, records `execution_runs`, and updates task/run state
   from secret-authenticated callbacks. It still requires `HUB_EXECUTION_CALLBACK_SECRET`, the
   workflow file in each target repository, and the callback/URL GitHub Actions configuration listed
-  above. The keyless free default model needs no model key; non-free models use
-  `OPEN_AGENT_HUB_MODEL_KEY` from the repository secret or the hub UI. Until required configuration
+  above. Every provider and model uses
+  `OPEN_AGENT_HUB_MODEL_KEY` from the repository secret or the hub UI; a run without a saved key fails clearly. Until required configuration
   is present, `executionProvider.isConfigured()` is `false` and starting a run returns a clear
   configuration error.
 - **Agent provider inside the workflow:** wired to the OpenCode CLI inside
-  `workflows/open-agent-hub.yml`; the default `opencode/deepseek-v4.1-flash-free` model runs with
-  no API key when `OPEN_AGENT_HUB_MODEL` is unset or set to a `*-free` OpenCode model. Other models
-  require `OPEN_AGENT_HUB_MODEL_KEY`, which can be saved from the hub UI (written to the GitHub
-  Actions secret by the server) or set manually in each repository; without it the workflow fails
+  `workflows/open-agent-hub.yml`; every model, including the default
+  `opencode/deepseek-v4.1-flash-free`, requires `OPEN_AGENT_HUB_MODEL_KEY`, which can be saved from
+  the hub UI (written to the GitHub Actions secret by the server) or set manually in each repository;
+  without it the workflow fails
   clearly. `agentProvider.isConfigured()` in the browser remains `false` until an agent is connected
   on the frontend, but GitHub Actions runs select the agent inside the workflow from the repository
   variables and optional secret above.

@@ -708,6 +708,7 @@ export function createGitHubProvider(config, options = {}) {
     }
     const installationId = await requireActiveInstallationId()
     const installationToken = await createInstallationToken(installationId)
+    const dispatchedAt = now()
     const response = await request(
       `${apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(workflowId)}/dispatches`,
       {
@@ -716,47 +717,110 @@ export function createGitHubProvider(config, options = {}) {
         body: JSON.stringify({ ref, inputs }),
       },
     )
-    if (response.status === 404 || response.status === 401) {
+    if (response.status === 401) {
       throw new GitHubProviderError(
         'installation_unavailable',
         'The GitHub App installation is no longer available.',
       )
     }
-    const payload = await readJson(response)
-    if (!response.ok || !isRecord(payload)) {
+    if (response.status === 403) {
       throw new GitHubProviderError(
-        'github_api_failed',
-        'GitHub could not dispatch the workflow.',
+        'github_actions_forbidden',
+        'The GitHub App installation is not allowed to dispatch workflows. It needs the Actions read and write permission.',
       )
     }
-    // Current GitHub API returns flat workflow_run_id/html_url/run_url fields,
-    // while older responses and some mocks nest the run under workflow_run.
+    if (response.status === 404) {
+      throw new GitHubProviderError(
+        'github_actions_workflow_missing',
+        'The workflow or branch could not be found in the repository.',
+      )
+    }
+    if (response.status === 422) {
+      throw new GitHubProviderError(
+        'github_actions_dispatch_rejected',
+        'GitHub rejected the workflow dispatch. Check the workflow inputs and branch.',
+      )
+    }
+    // The documented success response is 204 No Content. Some GitHub versions
+    // and test doubles return the run identifiers as JSON instead.
+    if (!response.ok && response.status !== 204) {
+      throw new GitHubProviderError(
+        'github_api_failed',
+        `GitHub could not dispatch the workflow (status ${response.status}).`,
+      )
+    }
+    const payload = await readJson(response)
     let runId = null
     let htmlUrl = null
-    let runUrl = null
-    if (isRecord(payload.workflow_run)) {
-      runId = payload.workflow_run.id ?? null
-      if (typeof payload.workflow_run.html_url === 'string') {
-        htmlUrl = payload.workflow_run.html_url
+    if (isRecord(payload)) {
+      if (isRecord(payload.workflow_run)) {
+        runId = payload.workflow_run.id ?? null
+        if (typeof payload.workflow_run.html_url === 'string') {
+          htmlUrl = payload.workflow_run.html_url
+        }
+      } else {
+        runId = payload.workflow_run_id ?? null
+        if (typeof payload.html_url === 'string') htmlUrl = payload.html_url
       }
-      if (typeof payload.workflow_run.url === 'string') {
-        runUrl = payload.workflow_run.url
-      }
-    } else {
-      runId = payload.workflow_run_id ?? null
-      if (typeof payload.html_url === 'string') htmlUrl = payload.html_url
-      if (typeof payload.run_url === 'string') runUrl = payload.run_url
     }
-    if (runId === null || runId === undefined || runId === '') {
-      throw new GitHubProviderError(
-        'github_api_failed',
-        'GitHub could not dispatch the workflow.',
-      )
+    if (!htmlUrl) {
+      // A dispatch response carries no run identifiers, so resolve the newest
+      // matching workflow_dispatch run. This is best effort: the workflow also
+      // reports its own run URL through the callback.
+      const resolved = await findDispatchedRunUrl({
+        owner,
+        repo,
+        workflowId,
+        installationToken,
+        ref,
+        since: dispatchedAt,
+      })
+      if (resolved) {
+        if (runId === null || runId === undefined || runId === '') runId = resolved.id
+        htmlUrl = resolved.htmlUrl
+      }
     }
     return {
-      id: String(runId),
-      htmlUrl: htmlUrl ?? runUrl,
+      id: runId === null || runId === undefined || runId === '' ? null : String(runId),
+      htmlUrl: typeof htmlUrl === 'string' && htmlUrl ? htmlUrl : null,
     }
+  }
+
+  async function findDispatchedRunUrl({ owner, repo, workflowId, installationToken, ref, since }) {
+    const attempts = 3
+    const delayMs = 800
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      if (attempt > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs))
+      }
+      let response
+      try {
+        response = await request(
+          `${apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(workflowId)}/runs?event=workflow_dispatch&per_page=20`,
+          { headers: apiHeaders(installationToken) },
+        )
+      } catch {
+        return null
+      }
+      if (!response.ok) return null
+      const payload = await readJson(response)
+      if (!isRecord(payload) || !Array.isArray(payload.workflow_runs)) return null
+      let best = null
+      for (const run of payload.workflow_runs) {
+        if (!isRecord(run)) continue
+        if (typeof run.head_branch === 'string' && run.head_branch && run.head_branch !== ref) {
+          continue
+        }
+        const createdAt = typeof run.created_at === 'string' ? Date.parse(run.created_at) : NaN
+        if (Number.isFinite(createdAt) && createdAt < since - 10_000) continue
+        if (typeof run.html_url !== 'string' || !run.html_url) continue
+        if (!best || !Number.isFinite(best.createdAt) || createdAt > best.createdAt) {
+          best = { id: run.id ?? null, htmlUrl: run.html_url, createdAt }
+        }
+      }
+      if (best) return best
+    }
+    return null
   }
 
   function validateSecretRequest(owner, repo, secretName) {

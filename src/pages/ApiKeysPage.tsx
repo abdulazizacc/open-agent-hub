@@ -8,8 +8,8 @@ export default function ApiKeysPage() {
           <p className="eyebrow">Settings</p>
           <h1>API keys</h1>
           <p className="page-lede">
-            The default free model runs without a key. Paste a provider API key here to run tasks
-            with a model that requires one.
+            Every provider and model needs an API key. Save the key here; the hub writes it to
+            the repository Actions secret without storing it.
           </p>
         </div>
       </header>

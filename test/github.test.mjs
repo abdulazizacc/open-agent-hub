@@ -895,3 +895,48 @@ test('GitHub repository listing handles empty, unavailable, and malformed upstre
     await server.close()
   }
 })
+
+test('GitHub provider treats a 204 dispatch as success and resolves the run URL', async () => {
+  const { server, mock, provider } = await setupGitHub()
+  try {
+    mock.state.appInstallations = [mock.state.installation]
+    const params = {
+      owner: 'octocat',
+      repo: 'private-notes',
+      workflowId: '42',
+      ref: 'develop',
+      inputs: {
+        task_id: 'tsk_1',
+        run_id: 'run_1',
+        branch: 'agent/branch',
+        prompt: 'Add a feature',
+        checks_command: '',
+      },
+    }
+
+    const dispatch = await provider.dispatchWorkflow(params)
+    assert.equal(dispatch.id, '9001')
+    assert.equal(
+      dispatch.htmlUrl,
+      'https://github.com/octocat/private-notes/actions/runs/9001',
+    )
+    assert.equal(mock.state.calls.dispatchWorkflow.length, 1)
+    assert.ok(mock.state.calls.listWorkflowRuns.length >= 1)
+    assert.equal(mock.state.calls.listWorkflowRuns[0].event, 'workflow_dispatch')
+
+    mock.state.dispatchStatus = 403
+    await assert.rejects(provider.dispatchWorkflow(params), (error) => {
+      assert.equal(error.code, 'github_actions_forbidden')
+      assert.match(error.message, /Actions read and write/)
+      return true
+    })
+
+    mock.state.dispatchStatus = 404
+    await assert.rejects(provider.dispatchWorkflow(params), (error) => {
+      assert.equal(error.code, 'github_actions_workflow_missing')
+      return true
+    })
+  } finally {
+    await server.close()
+  }
+})

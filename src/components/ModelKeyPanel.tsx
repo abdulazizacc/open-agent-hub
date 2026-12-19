@@ -79,9 +79,8 @@ export function ModelKeyPanel() {
         <div>
           <h2 id="model-key-heading">Agent model API key</h2>
           <p className="hint">
-            The workflow uses <code>opencode/deepseek-v4.1-flash-free</code> by default and needs
-            no API key. Paste a key only when the repository model variable points to a provider
-            that requires one.
+            Every provider and model needs an API key. Save the key for the provider used by{' '}
+            <code>OPEN_AGENT_HUB_MODEL</code>; the workflow stops when no key is saved.
           </p>
         </div>
       </div>
@@ -199,8 +198,8 @@ export function ModelKeyPanel() {
                   <p className="hint">Updated {project.updatedAt}</p>
                 ) : !project.configured ? (
                   <p className="hint">
-                    The free default model works without a key. Save a key to use a paid or
-                    non-free provider.
+                    No API key is saved. Tasks cannot run until a key for the configured provider
+                    is saved.
                   </p>
                 ) : null}
               </article>

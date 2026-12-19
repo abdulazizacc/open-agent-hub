@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import {
   applyExecutionCallback,
   ExecutionRunnerError,
@@ -62,7 +63,11 @@ function createFakeStore({ task, project, connection }) {
   }
 }
 
-function createFakeGithub({ workflow = null, dispatchShouldFail = false } = {}) {
+function createFakeGithub({
+  workflow = null,
+  dispatchShouldFail = false,
+  htmlUrl = 'https://github.com/o/r/actions/runs/1',
+} = {}) {
   const calls = { findWorkflow: [], dispatchWorkflow: [] }
   return {
     calls,
@@ -73,7 +78,7 @@ function createFakeGithub({ workflow = null, dispatchShouldFail = false } = {}) 
     async dispatchWorkflow(params) {
       calls.dispatchWorkflow.push(params)
       if (dispatchShouldFail) throw new Error('dispatch failed')
-      return { id: 'wr_1', htmlUrl: 'https://github.com/o/r/actions/runs/1' }
+      return { id: htmlUrl ? 'wr_1' : null, htmlUrl }
     },
   }
 }
@@ -367,4 +372,80 @@ test('callback payload validation rejects unknown fields and bad shapes', async 
       return true
     },
   )
+})
+
+test('startTaskRun keeps the run alive when GitHub reports no run URL yet', async () => {
+  const task = createTask()
+  const store = createFakeStore({ task, project: PROJECT, connection: CONNECTION })
+  const github = createFakeGithub({
+    workflow: { id: '42', path: 'open-agent-hub.yml' },
+    htmlUrl: null,
+  })
+
+  const result = await startTaskRun(store, github, task.id)
+
+  assert.equal(result.run.status, 'running')
+  assert.equal(result.run.runUrl, null)
+  assert.equal(result.task.status, 'running')
+  assert.equal(result.task.runUrl, null)
+  assert.equal(result.task.logs.length, 1)
+  assert.match(result.task.logs[0].message, /dispatched/i)
+})
+
+test('a callback can supply the GitHub Actions run URL', async () => {
+  const task = createTask()
+  const store = createFakeStore({ task, project: PROJECT, connection: CONNECTION })
+  const github = createFakeGithub({
+    workflow: { id: '42', path: 'open-agent-hub.yml' },
+    htmlUrl: null,
+  })
+  const started = await startTaskRun(store, github, task.id)
+
+  const result = await applyExecutionCallback(store, {
+    taskId: task.id,
+    runId: started.run.id,
+    status: 'completed',
+    nonce: 'nonce-run-url',
+    runUrl: 'https://github.com/o/r/actions/runs/2',
+  })
+
+  assert.equal(result.task.runUrl, 'https://github.com/o/r/actions/runs/2')
+  const run = await store.getExecutionRun(started.run.id)
+  assert.equal(run.runUrl, 'https://github.com/o/r/actions/runs/2')
+})
+
+test('a callback rejects a non-https run URL', async () => {
+  const task = createTask()
+  const store = createFakeStore({ task, project: PROJECT, connection: CONNECTION })
+  const github = createFakeGithub({ workflow: { id: '42', path: 'open-agent-hub.yml' } })
+  const started = await startTaskRun(store, github, task.id)
+
+  await assert.rejects(
+    applyExecutionCallback(store, {
+      taskId: task.id,
+      runId: started.run.id,
+      status: 'completed',
+      nonce: 'nonce-bad-run-url',
+      runUrl: 'javascript:alert(1)',
+    }),
+    (error) => {
+      assert.ok(error instanceof ExecutionRunnerError)
+      assert.equal(error.code, 'invalid_callback')
+      return true
+    },
+  )
+})
+
+test('the workflow requires a model key for every provider and model', () => {
+  const workflow = readFileSync(new URL('../workflows/open-agent-hub.yml', import.meta.url), 'utf8')
+  const copy = readFileSync(
+    new URL('../.github/workflows/open-agent-hub.yml', import.meta.url),
+    'utf8',
+  )
+  assert.equal(copy, workflow)
+  assert.equal(workflow.includes('opencode/*-free'), false)
+  assert.equal(/keyless/i.test(workflow), false)
+  assert.match(workflow, /if \[ -z "\$OPEN_AGENT_HUB_MODEL_KEY" \]; then/)
+  assert.match(workflow, /Every provider and model needs an API key/)
+  assert.match(workflow, /runUrl: `https:\/\/github\.com\/\$\{process\.env\.GITHUB_REPOSITORY\}/)
 })

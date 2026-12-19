@@ -147,6 +147,7 @@ export function createMockGitHub({ publicKey, actionsKey } = {}) {
     ],
     listWorkflowsStatus: null,
     dispatchStatus: null,
+    listWorkflowRunsStatus: null,
     dispatchedRuns: [],
     calls: {
       tokenExchange: [],
@@ -157,6 +158,7 @@ export function createMockGitHub({ publicKey, actionsKey } = {}) {
       listRepositories: [],
       listWorkflows: [],
       dispatchWorkflow: [],
+      listWorkflowRuns: [],
       actionsPublicKey: [],
       actionsSecretGet: [],
       actionsSecretPut: [],
@@ -369,12 +371,54 @@ export function createMockGitHub({ publicKey, actionsKey } = {}) {
         return jsonResult(404, { message: 'Not Found' })
       }
       const runNumber = 9001 + state.dispatchedRuns.length
-      state.dispatchedRuns.push({ owner, repo, workflowId, ref: parsedBody?.ref })
-      return jsonResult(200, {
-        workflow_run_id: runNumber,
-        run_url: `https://api.github.com/repos/${owner}/${repo}/actions/runs/${runNumber}`,
-        html_url: `https://github.com/${owner}/${repo}/actions/runs/${runNumber}`,
+      state.dispatchedRuns.push({
+        owner,
+        repo,
+        workflowId,
+        ref: parsedBody?.ref,
+        id: runNumber,
+        createdAt: new Date().toISOString(),
       })
+      // GitHub documents 204 No Content for a workflow dispatch.
+      return emptyResult(204)
+    }
+
+    const workflowRunsMatch = pathname.match(
+      /^\/repos\/([^/]+)\/([^/]+)\/actions\/workflows\/([^/]+)\/runs$/,
+    )
+    if (method === 'GET' && workflowRunsMatch) {
+      const auth = headerValue(request.headers, 'authorization')
+      const owner = decodeURIComponent(workflowRunsMatch[1])
+      const repo = decodeURIComponent(workflowRunsMatch[2])
+      const workflowId = decodeURIComponent(workflowRunsMatch[3])
+      state.calls.listWorkflowRuns.push({
+        owner,
+        repo,
+        workflowId,
+        auth,
+        event: url.searchParams.get('event'),
+      })
+      if (auth !== `Bearer ${MOCK_GITHUB_SECRETS.installationToken}`) {
+        return jsonResult(401, { message: 'Bad credentials' })
+      }
+      if (state.listWorkflowRunsStatus) {
+        return jsonResult(state.listWorkflowRunsStatus, { message: 'Mock failure' })
+      }
+      const runs = state.dispatchedRuns
+        .filter(
+          (run) =>
+            run.owner === owner &&
+            run.repo === repo &&
+            String(run.workflowId) === workflowId,
+        )
+        .map((run) => ({
+          id: run.id,
+          event: 'workflow_dispatch',
+          head_branch: run.ref,
+          created_at: run.createdAt,
+          html_url: `https://github.com/${owner}/${repo}/actions/runs/${run.id}`,
+        }))
+      return jsonResult(200, { total_count: runs.length, workflow_runs: runs })
     }
 
     const publicKeyMatch = pathname.match(

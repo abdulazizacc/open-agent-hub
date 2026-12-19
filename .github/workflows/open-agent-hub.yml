@@ -75,18 +75,8 @@ jobs:
               exit 1
               ;;
           esac
-          if [ "$provider" = "opencode" ]; then
-            case "$model" in
-              opencode/*-free) ;;
-              *)
-                if [ -z "$OPEN_AGENT_HUB_MODEL_KEY" ]; then
-                  echo "The model '$model' requires an OPEN_AGENT_HUB_MODEL_KEY GitHub Actions secret. Use the default opencode/deepseek-v4.1-flash-free model for keyless runs, or save a model API key in Open Agent Hub." >&2
-                  exit 1
-                fi
-                ;;
-            esac
-          elif [ -z "$OPEN_AGENT_HUB_MODEL_KEY" ]; then
-            echo "The model '$model' requires an OPEN_AGENT_HUB_MODEL_KEY GitHub Actions secret. Save a model API key in Open Agent Hub, or set OPEN_AGENT_HUB_MODEL to opencode/deepseek-v4.1-flash-free for the no-key default." >&2
+          if [ -z "$OPEN_AGENT_HUB_MODEL_KEY" ]; then
+            echo "The model '$model' requires an OPEN_AGENT_HUB_MODEL_KEY GitHub Actions secret. Every provider and model needs an API key saved in Open Agent Hub." >&2
             exit 1
           fi
           echo "OPEN_AGENT_HUB_EFFECTIVE_MODEL=$model" >> "$GITHUB_ENV"
@@ -102,33 +92,30 @@ jobs:
           TASK_PROMPT: ${{ inputs.prompt }}
         run: |
           set -euo pipefail
-          model="${OPEN_AGENT_HUB_EFFECTIVE_MODEL:-opencode/deepseek-v4.1-flash-free}"
+          model="${OPEN_AGENT_HUB_EFFECTIVE_MODEL:?The agent model is not configured.}"
           provider="${model%%/*}"
           if [ -z "$OPEN_AGENT_HUB_MODEL_KEY" ]; then
-            if [ "$provider" != "opencode" ]; then
-              echo "The model '$model' requires an OPEN_AGENT_HUB_MODEL_KEY GitHub Actions secret." >&2
-              exit 1
-            fi
-          else
-            case "$provider" in
-              openai) export OPENAI_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
-              anthropic) export ANTHROPIC_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
-              openrouter) export OPENROUTER_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
-              google|gemini)
-                export GEMINI_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY"
-                export GOOGLE_GENERATIVE_AI_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY"
-                ;;
-              opencode) export OPENCODE_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
-              deepseek) export DEEPSEEK_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
-              xai) export XAI_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
-              groq) export GROQ_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
-              mistral) export MISTRAL_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
-              *)
-                echo "Unsupported model provider '$provider' in OPEN_AGENT_HUB_MODEL." >&2
-                exit 1
-                ;;
-            esac
+            echo "The model '$model' requires an OPEN_AGENT_HUB_MODEL_KEY GitHub Actions secret. Save a model API key in Open Agent Hub." >&2
+            exit 1
           fi
+          case "$provider" in
+            openai) export OPENAI_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
+            anthropic) export ANTHROPIC_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
+            openrouter) export OPENROUTER_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
+            google|gemini)
+              export GEMINI_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY"
+              export GOOGLE_GENERATIVE_AI_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY"
+              ;;
+            opencode) export OPENCODE_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
+            deepseek) export DEEPSEEK_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
+            xai) export XAI_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
+            groq) export GROQ_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
+            mistral) export MISTRAL_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
+            *)
+              echo "Unsupported model provider '$provider' in OPEN_AGENT_HUB_MODEL." >&2
+              exit 1
+              ;;
+          esac
           unset OPEN_AGENT_HUB_MODEL_KEY
           opencode run --standalone --auto --model "$model" -- "$TASK_PROMPT"
 
@@ -361,11 +348,11 @@ jobs:
             const reasons = []
             if (process.env.PREPARE_OUTCOME === 'failure') reasons.push('Preparing the task branch failed.')
             if (process.env.CONFIG_OUTCOME === 'failure') {
-              reasons.push('The agent model configuration is invalid or a required model key is missing. Use the keyless default model or save a model key in the hub.')
+              reasons.push('The agent model configuration is invalid or the model API key is missing. Save a model API key in the hub.')
             }
             if (process.env.INSTALL_OUTCOME === 'failure') reasons.push('Installing the OpenCode CLI failed.')
             if (process.env.AGENT_OUTCOME === 'failure') {
-              reasons.push('The agent step failed. Open the Actions run logs for details, including an invalid model key for a non-free model or an unsupported model/provider.')
+              reasons.push('The agent step failed. Open the Actions run logs for details, including an invalid model API key or an unsupported model/provider.')
             }
             if (process.env.CHECKS_OUTCOME === 'failure') reasons.push('The checks command failed.')
             if (process.env.COMMIT_OUTCOME === 'failure') reasons.push('Committing or pushing the task branch failed.')
@@ -379,6 +366,11 @@ jobs:
             runId: process.env.RUN_ID,
             status,
             nonce: process.env.NONCE,
+            ...(process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID
+              ? {
+                  runUrl: `https://github.com/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`,
+                }
+              : {}),
             logs,
             tests,
             changedFiles,
