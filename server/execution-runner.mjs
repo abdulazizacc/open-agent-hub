@@ -245,6 +245,17 @@ export async function startTaskRun(store, github, taskId) {
   }
   await store.insertExecutionRun(run)
 
+  const inputs = {
+    task_id: task.id,
+    run_id: run.id,
+    branch: task.branchName,
+    prompt: task.prompt,
+  }
+  // GitHub rejects an empty value for a required dispatch input, so the
+  // optional checks command is only sent when the project defines one.
+  if (typeof project.checksCommand === 'string' && project.checksCommand.trim()) {
+    inputs.checks_command = project.checksCommand
+  }
   let dispatch
   try {
     dispatch = await github.dispatchWorkflow({
@@ -252,13 +263,7 @@ export async function startTaskRun(store, github, taskId) {
       repo: repository.repo,
       workflowId: workflow.id,
       ref: project.defaultBranch,
-      inputs: {
-        task_id: task.id,
-        run_id: run.id,
-        branch: task.branchName,
-        prompt: task.prompt,
-        checks_command: project.checksCommand,
-      },
+      inputs,
     })
   } catch (error) {
     await store.updateExecutionRun(run.id, {

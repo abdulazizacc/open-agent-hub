@@ -476,3 +476,22 @@ test('startTaskRun reports a missing Actions permission clearly', async () => {
   const runs = await store.listExecutionRuns(task.id)
   assert.equal(runs[0].status, 'failed')
 })
+
+test('startTaskRun omits a blank checks command from dispatch inputs', async () => {
+  const task = createTask()
+  const store = createFakeStore({
+    task,
+    project: { ...PROJECT, checksCommand: '' },
+    connection: CONNECTION,
+  })
+  const github = createFakeGithub({ workflow: { id: '42', path: 'open-agent-hub.yml' } })
+
+  await startTaskRun(store, github, task.id)
+
+  assert.deepEqual(github.calls.dispatchWorkflow[0].inputs, {
+    task_id: task.id,
+    run_id: github.calls.dispatchWorkflow[0].inputs.run_id,
+    branch: task.branchName,
+    prompt: task.prompt,
+  })
+})

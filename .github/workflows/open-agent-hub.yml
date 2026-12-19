@@ -23,7 +23,8 @@ on:
         type: string
       checks_command:
         description: Project checks command
-        required: true
+        required: false
+        default: ''
         type: string
 
 permissions:
