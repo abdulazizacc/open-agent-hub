@@ -122,7 +122,23 @@ jobs:
               ;;
           esac
           unset OPEN_AGENT_HUB_MODEL_KEY
-          opencode run --standalone --auto --model "$model" -- "$TASK_PROMPT"
+          LOG_FILE="$STATE_DIR/agent.log"
+          set +e
+          opencode run --standalone --auto --model "$model" -- "$TASK_PROMPT" 2>&1 | tee "$LOG_FILE"
+          agent_code=${PIPESTATUS[0]}
+          set -e
+          if [ "$agent_code" -ne 0 ]; then
+            if grep -q "Reconnect OpenCode Console to continue" "$LOG_FILE"; then
+              message="The saved model API key was rejected by OpenCode Console. Save a valid OpenCode Console API key (starts with oc_sk_) for provider opencode in Open Agent Hub, or set OPEN_AGENT_HUB_MODEL to a model whose provider matches the saved key."
+            elif grep -Eqi "authentication_error|AuthenticationError|invalid api key|invalid_api_key|Unauthorized|insufficient credits|quota exceeded" "$LOG_FILE"; then
+              message="The model provider rejected the saved model API key or its credits. Save a valid API key for the provider used by OPEN_AGENT_HUB_MODEL in Open Agent Hub."
+            else
+              message="The agent step failed. Open the Actions run logs for details."
+            fi
+            printf '%s' "$message" > "$STATE_DIR/agent-error"
+            echo "::error title=Open Agent Hub agent run failed::$message"
+            exit "$agent_code"
+          fi
 
       - name: Run checks
         id: checks
@@ -253,8 +269,10 @@ jobs:
 
           const agentOutcome = process.env.AGENT_OUTCOME
           if (agentOutcome === 'success') addLog('agent', 'success', 'Agent run succeeded.')
-          else if (agentOutcome === 'failure') addLog('agent', 'error', 'Agent run failed.')
-          else if (agentOutcome === 'cancelled') addLog('agent', 'warning', 'Agent run was cancelled.')
+          else if (agentOutcome === 'failure') {
+            const agentError = readState('agent-error')
+            addLog('agent', 'error', agentError ? `Agent run failed: ${agentError}` : 'Agent run failed.')
+          } else if (agentOutcome === 'cancelled') addLog('agent', 'warning', 'Agent run was cancelled.')
           else addLog('agent', 'info', 'Agent run did not execute because an earlier step failed.')
 
           const tests = []
@@ -357,7 +375,11 @@ jobs:
             }
             if (process.env.INSTALL_OUTCOME === 'failure') reasons.push('Installing the OpenCode CLI failed.')
             if (process.env.AGENT_OUTCOME === 'failure') {
-              reasons.push('The agent step failed. Open the Actions run logs for details, including an invalid model API key or an unsupported model/provider.')
+              const agentError = readState('agent-error')
+              reasons.push(
+                agentError ||
+                  'The agent step failed. Open the Actions run logs for details, including an invalid model API key or an unsupported model/provider.',
+              )
             }
             if (process.env.CHECKS_OUTCOME === 'failure') reasons.push('The checks command failed.')
             if (process.env.COMMIT_OUTCOME === 'failure') reasons.push('Committing or pushing the task branch failed.')

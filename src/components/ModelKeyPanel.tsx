@@ -80,7 +80,8 @@ export function ModelKeyPanel() {
           <h2 id="model-key-heading">Agent model API key</h2>
           <p className="hint">
             Every provider and model needs an API key. Save the key for the provider used by{' '}
-            <code>OPEN_AGENT_HUB_MODEL</code>; the workflow stops when no key is saved.
+            <code>OPEN_AGENT_HUB_MODEL</code> (for <code>opencode</code>, an OpenCode Console API
+            key starting with <code>oc_sk_</code>); the workflow stops when no key is saved.
           </p>
         </div>
       </div>

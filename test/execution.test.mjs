@@ -448,6 +448,8 @@ test('the workflow requires a model key for every provider and model', () => {
   assert.equal(/keyless/i.test(workflow), false)
   assert.match(workflow, /OPEN_AGENT_HUB_MODEL_CONFIGURED:-opencode\/deepseek-v4\.1-flash\b/)
   assert.match(workflow, /requires an interactive OpenCode account sign-in/)
+  assert.match(workflow, /agent-error/)
+  assert.match(workflow, /Reconnect OpenCode Console to continue/)
   assert.match(workflow, /if \[ -z "\$OPEN_AGENT_HUB_MODEL_KEY" \]; then/)
   assert.match(workflow, /Every provider and model needs an API key/)
   assert.match(workflow, /runUrl: `https:\/\/github\.com\/\$\{process\.env\.GITHUB_REPOSITORY\}/)

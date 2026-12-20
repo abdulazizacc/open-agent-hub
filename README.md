@@ -120,7 +120,9 @@ never stores or returns GitHub tokens, client secrets, or private keys.
    - `OPEN_AGENT_HUB_MODEL` (variable, optional): model id passed to `opencode run`, e.g.
      `opencode/deepseek-v4.1-flash` (default), `openai/...`, `anthropic/...`, `openrouter/...`.
      OpenCode Console `-free` models require an interactive account sign-in, so the workflow
-     rejects them in favor of a paid model that works with the saved API key.
+     rejects them in favor of a paid model that works with the saved API key. For provider
+     `opencode`, save an OpenCode Console API key (starts with `oc_sk_`); for another provider,
+     set `OPEN_AGENT_HUB_MODEL` to that provider's model and save that provider's key.
    - `OPEN_AGENT_HUB_CALLBACK_SECRET` (secret): same value as the hub's `HUB_EXECUTION_CALLBACK_SECRET`.
    - `OPEN_AGENT_HUB_URL` (variable): hub origin without trailing slash.
 5. Open a queued task (it starts automatically) or call `POST /api/tasks/:id/runs`. Dispatch sends
