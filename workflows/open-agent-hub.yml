@@ -61,7 +61,7 @@ jobs:
           OPEN_AGENT_HUB_MODEL_KEY: ${{ secrets.OPEN_AGENT_HUB_MODEL_KEY }}
         run: |
           set -euo pipefail
-          model="${OPEN_AGENT_HUB_MODEL_CONFIGURED:-opencode/deepseek-v4.1-flash-free}"
+          model="${OPEN_AGENT_HUB_MODEL_CONFIGURED:-opencode/deepseek-v4.1-flash}"
           provider="${model%%/*}"
           case "$provider" in
             openai|anthropic|openrouter|google|gemini|opencode|deepseek|xai|groq|mistral) ;;
@@ -76,6 +76,10 @@ jobs:
               exit 1
               ;;
           esac
+          if [ "$provider" = "opencode" ] && [ "${model%-free}" != "$model" ]; then
+            echo "The model '$model' is an OpenCode Console free-tier model and requires an interactive OpenCode account sign-in, which cannot run in CI with an API key. Use a paid model such as opencode/deepseek-v4.1-flash, or another provider with its API key." >&2
+            exit 1
+          fi
           if [ -z "$OPEN_AGENT_HUB_MODEL_KEY" ]; then
             echo "The model '$model' requires an OPEN_AGENT_HUB_MODEL_KEY GitHub Actions secret. Every provider and model needs an API key saved in Open Agent Hub." >&2
             exit 1
