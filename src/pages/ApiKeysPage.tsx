@@ -8,8 +8,9 @@ export default function ApiKeysPage() {
           <p className="eyebrow">Settings</p>
           <h1>API keys</h1>
           <p className="page-lede">
-            Every provider and model needs an API key. Save the key here; the hub writes it to
-            the repository Actions secret without storing it.
+            Every provider and model needs an API key. Save OpenRouter or Google Gemini keys here;
+            the hub writes each provider key to its repository Actions secret and sets the active
+            model for every project without storing or returning the key.
           </p>
         </div>
       </header>

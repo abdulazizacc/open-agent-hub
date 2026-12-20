@@ -1,3 +1,11 @@
+import {
+  findOtherProviderForPrefix,
+  getModelProvider,
+  inferProviderFromKey,
+  MODEL_PROVIDERS,
+  normalizeModelForProvider,
+} from './model-providers.mjs'
+
 const GITHUB_REPOSITORY_PATTERN =
   /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?\/?$/i
 
@@ -229,27 +237,69 @@ export function validateModelKeyBody(body) {
   if (!isRecord(body)) {
     return { errors: { _form: 'Request body must be a JSON object.' } }
   }
-  if (!hasOnlyKeys(body, ['apiKey'])) {
+  if (!hasOnlyKeys(body, ['provider', 'apiKey', 'model'])) {
     return { errors: { _form: 'Request body contains an unsupported field.' } }
   }
-  if (typeof body.apiKey !== 'string' || !body.apiKey.trim()) {
-    return { errors: { apiKey: 'Paste an agent model API key.' } }
+  const errors = {}
+
+  let provider = null
+  if (body.provider !== undefined) {
+    if (typeof body.provider !== 'string' || !body.provider.trim()) {
+      errors.provider = 'Choose a provider.'
+    } else {
+      provider = getModelProvider(body.provider)
+      if (!provider) {
+        errors.provider = `Unsupported provider. Use one of: ${MODEL_PROVIDERS.map((entry) => entry.id).join(', ')}.`
+      }
+    }
+  } else {
+    const inferred =
+      inferProviderFromKey(body.apiKey) ?? null
+    if (inferred) provider = inferred
+    else errors.provider = 'Choose a provider.'
   }
-  const apiKey = body.apiKey.trim()
-  if (apiKey.length < 8) {
-    return { errors: { apiKey: 'The model API key looks too short.' } }
-  }
-  if (apiKey.length > 4096) {
-    return { errors: { apiKey: 'Keep the model API key under 4,096 characters.' } }
-  }
-  if (/[\s\u0000-\u001f\u007f]/.test(apiKey)) {
-    return {
-      errors: {
-        apiKey: 'The model API key must be a single line without spaces or control characters.',
-      },
+
+  let model
+  if (provider) {
+    if (body.model !== undefined && typeof body.model !== 'string') {
+      errors.model = 'Enter the model id as a string.'
+    } else {
+      model = normalizeModelForProvider(provider.id, body.model)
+      if (!model) {
+        errors.model =
+          provider.id === 'gemini'
+            ? 'Use a Gemini model id with the google/ prefix, for example google/gemini-3.8-flash.'
+            : 'Use an OpenRouter model id starting with openrouter/, for example openrouter/deepseek/deepseek-v4.1-flash.'
+      }
     }
   }
-  return { values: { apiKey }, errors: {} }
+
+  let apiKey
+  if (body.apiKey !== undefined) {
+    if (typeof body.apiKey !== 'string' || !body.apiKey.trim()) {
+      errors.apiKey = 'Paste an agent model API key.'
+    } else {
+      const trimmed = body.apiKey.trim()
+      if (trimmed.length < 8) {
+        errors.apiKey = 'The model API key looks too short.'
+      } else if (trimmed.length > 4096) {
+        errors.apiKey = 'Keep the model API key under 4,096 characters.'
+      } else if (/[\s\u0000-\u001f\u007f]/.test(trimmed)) {
+        errors.apiKey =
+          'The model API key must be a single line without spaces or control characters.'
+      } else if (provider) {
+        const other = findOtherProviderForPrefix(trimmed, provider)
+        if (other) {
+          errors.apiKey = `This key looks like a ${other.label} key. Select ${other.label} as the provider.`
+        } else {
+          apiKey = trimmed
+        }
+      }
+    }
+  }
+
+  if (hasErrors(errors)) return { errors }
+  return { values: { provider: provider.id, apiKey, model }, errors: {} }
 }
 
 export function isLegacyDemoRecord(value) {

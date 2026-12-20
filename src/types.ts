@@ -118,17 +118,39 @@ export interface ModelKeyProjectError {
   message: string
 }
 
-export interface ModelKeyProjectStatus {
-  projectId: string
-  projectName: string
-  repositoryUrl: string
+export interface ModelProviderInfo {
+  id: string
+  label: string
+  secretName: string
+  defaultModel: string
+  envNames: string[]
+  keyHint: string
+}
+
+export interface ModelKeyProviderStatus extends ModelProviderInfo {
   configured: boolean
   updatedAt?: string
   error?: ModelKeyProjectError
 }
 
+export interface ModelKeyProjectStatus {
+  projectId: string
+  projectName: string
+  repositoryUrl: string
+  providers: ModelKeyProviderStatus[]
+  error?: ModelKeyProjectError
+}
+
+export interface AgentModelConfig {
+  provider: string
+  model: string
+  updatedAt: string
+}
+
 export interface ModelKeyStatusResponse {
-  secretName: string
+  modelSecretName: string
+  providers: ModelProviderInfo[]
+  current: AgentModelConfig | null
   projects: ModelKeyProjectStatus[]
 }
 
@@ -136,11 +158,20 @@ export interface ModelKeySaveProjectResult {
   projectId: string
   projectName: string
   repositoryUrl: string
+  provider: string
+  model: string
+  keySaved: boolean
   ok: boolean
   error?: ModelKeyProjectError
 }
 
 export interface ModelKeySaveResponse {
+  provider: string
+  label: string
   secretName: string
+  modelSecretName: string
+  model: string
+  keySavedRequested: boolean
+  config: AgentModelConfig | null
   results: ModelKeySaveProjectResult[]
 }

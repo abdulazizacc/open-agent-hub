@@ -4,8 +4,6 @@ import nacl from 'tweetnacl'
 const SECRET_VALUE_MAX_LENGTH = 4096
 const PUBLIC_KEY_BASE64_PATTERN = /^[A-Za-z0-9+/]{43}=$/
 
-export const GITHUB_MODEL_KEY_SECRET_NAME = 'OPEN_AGENT_HUB_MODEL_KEY'
-
 function decodeBase64(value) {
   if (typeof value !== 'string' || !PUBLIC_KEY_BASE64_PATTERN.test(value.trim())) {
     return null

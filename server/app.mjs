@@ -17,6 +17,7 @@ import {
   deleteProjectRows,
   deleteSession,
   deleteTaskRows,
+  getAgentConfig,
   getGitHubConnection,
   getProject,
   getSession,
@@ -30,6 +31,7 @@ import {
   openDatabase,
   projectHasTasks,
   saveGitHubConnection,
+  setAgentConfig,
   takeGitHubOAuthState,
   updateProjectRows,
   withTransaction,
@@ -1014,6 +1016,7 @@ export function createHubApp(options = {}) {
         const status = await listModelKeyStatuses({
           githubProvider,
           projects: listProjects(db),
+          agentConfig: getAgentConfig(db),
           logger,
         })
         sendJson(res, 200, status)
@@ -1028,10 +1031,21 @@ export function createHubApp(options = {}) {
       const saved = await saveModelKey({
         githubProvider,
         projects: listProjects(db),
+        providerId: values.provider,
         apiKey: values.apiKey,
+        model: values.model,
         logger,
       })
-      sendJson(res, 200, saved)
+      let config = getAgentConfig(db)
+      if (saved.results.some((result) => result.ok)) {
+        config = {
+          provider: saved.provider,
+          model: saved.model,
+          updatedAt: new Date(now()).toISOString(),
+        }
+        setAgentConfig(db, config)
+      }
+      sendJson(res, 200, { ...saved, config })
       return
     }
 

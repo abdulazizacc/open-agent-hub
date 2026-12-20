@@ -641,8 +641,37 @@ export async function setTaskResult(db, taskId, data) {
   await db.batch(statements)
 }
 
+export async function getAgentConfig(db) {
+  const row = await db
+    .prepare('SELECT provider, model, updated_at FROM agent_config WHERE id = 1')
+    .first()
+  if (!row) return null
+  return {
+    provider: row.provider,
+    model: row.model,
+    updatedAt: row.updated_at,
+  }
+}
+
+export async function setAgentConfig(db, config) {
+  await db
+    .prepare(
+      `INSERT INTO agent_config (id, provider, model, updated_at)
+       VALUES (1, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         provider = excluded.provider,
+         model = excluded.model,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(config.provider, config.model, config.updatedAt)
+    .run()
+}
+
 export function createExecutionStore(db) {
   return {
+    async getAgentConfig() {
+      return getAgentConfig(db)
+    },
     async getTask(id) {
       return getTask(db, id)
     },

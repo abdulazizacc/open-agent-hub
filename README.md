@@ -5,8 +5,9 @@ phone-first and works comfortably in desktop browsers.
 
 Open Agent Hub dispatches a GitHub Actions workflow that runs the OpenCode CLI agent, executes the
 project's checks, pushes an isolated branch, opens a pull request, and reports real status, logs,
-tests, changed files, and PR data back to the hub. Every provider and model requires an API key saved
-through the hub; there is no keyless path. No demo or seeded data.
+tests, changed files, and PR data back to the hub. The hub's provider engine manages OpenRouter and
+Google Gemini API keys and the active model; every provider and model requires an API key saved
+through the hub, with no keyless path. OpenCode is only the CLI runner, not the model provider.
 
 ## Stack
 
@@ -110,27 +111,30 @@ never stores or returns GitHub tokens, client secrets, or private keys.
 
 1. Generate a long random secret and store it on the hub as `HUB_EXECUTION_CALLBACK_SECRET`
    (`npx wrangler secret put HUB_EXECUTION_CALLBACK_SECRET` or `.env`/`.dev.vars` locally).
-2. Apply migrations (already applied on D1: `0003_execution_runs.sql`, `0004_execution_callback_nonces.sql`).
+2. Apply migrations (`0003_execution_runs.sql`, `0004_execution_callback_nonces.sql`,
+   `0005_agent_config.sql`).
 3. Copy `workflows/open-agent-hub.yml` to `.github/workflows/open-agent-hub.yml` on the project's
    default branch.
-4. Configure each target repository:
-   - `OPEN_AGENT_HUB_MODEL_KEY` (**secret, required**): save it from the **API keys** page in the
-     hub, or set it manually. Every provider/model needs a key; the hub encrypts it per repository
-     and writes this write-only GitHub secret without storing, logging, or returning the plaintext.
-   - `OPEN_AGENT_HUB_MODEL` (variable, optional): model id passed to `opencode run`, e.g.
-     `opencode/deepseek-v4.1-flash` (default), `openai/...`, `anthropic/...`, `openrouter/...`.
-     OpenCode Console `-free` models require an interactive account sign-in, so the workflow
-     rejects them in favor of a paid model that works with the saved API key. For provider
-     `opencode`, save an OpenCode Console API key (starts with `oc_sk_`); for another provider,
-     set `OPEN_AGENT_HUB_MODEL` to that provider's model and save that provider's key.
+4. Configure the callback in each target repository:
    - `OPEN_AGENT_HUB_CALLBACK_SECRET` (secret): same value as the hub's `HUB_EXECUTION_CALLBACK_SECRET`.
    - `OPEN_AGENT_HUB_URL` (variable): hub origin without trailing slash.
-5. Open a queued task (it starts automatically) or call `POST /api/tasks/:id/runs`. Dispatch sends
+5. In the hub's **API keys** page, choose **OpenRouter** or **Google Gemini**, enter the model id and
+   save the provider key. The provider engine writes:
+   - `OPEN_AGENT_HUB_OPENROUTER_API_KEY` or `OPEN_AGENT_HUB_GEMINI_API_KEY` (write-only GitHub
+     Actions secret) for every registered project.
+   - `OPEN_AGENT_HUB_MODEL_CONFIG` (write-only GitHub Actions secret containing the active
+     provider/model string) for every registered project, and records the active model in D1 for
+     the hub UI.
+   You can save both provider keys and switch the active model without editing workflow files or
+   repository variables. Every model requires the key for its provider; the workflow rejects an
+   unsupported provider (including OpenCode Console) or a missing provider key.
+6. Open a queued task (it starts automatically) or call `POST /api/tasks/:id/runs`. Dispatch sends
    only non-secret inputs; callbacks are authenticated with the shared secret and replay-protected
    nonces. If a callback is missed, the hub reconciles status from the real GitHub Actions run.
 
 The workflow requires the GitHub App's **Actions** and **Secrets** read/write permissions; approve
-installation updates after changing them.
+installation updates after changing them. No Variables permission is needed because the engine uses
+the existing Secrets permission for per-provider keys and the active model config.
 
 ## Security notes
 
@@ -158,7 +162,9 @@ installation updates after changing them.
 | `VITE_APP_NAME` | Public browser UI title. Never put secrets in `VITE_*`. |
 
 Model API keys are not Worker/Node env vars: they are saved from the hub UI and stored only as the
-GitHub Actions secret `OPEN_AGENT_HUB_MODEL_KEY` per repository.
+provider-specific GitHub Actions secrets (`OPEN_AGENT_HUB_OPENROUTER_API_KEY`,
+`OPEN_AGENT_HUB_GEMINI_API_KEY`) per repository. The active model is recorded in D1 and stored as the
+GitHub Actions secret `OPEN_AGENT_HUB_MODEL_CONFIG` so the workflow needs no manual edits.
 
 ## API overview
 
@@ -172,7 +178,7 @@ GitHub Actions secret `OPEN_AGENT_HUB_MODEL_KEY` per repository.
 | `POST /api/execution/callback`, `GET /api/execution/config` | Workflow callback and provider config. |
 | `GET /api/github/status`, `POST /api/github/connect/{start,install,complete}` | GitHub App connection flow. |
 | `GET /api/github/repositories`, `POST /api/github/projects`, `POST /api/github/disconnect` | Repository selection and project creation. |
-| `GET/POST /api/github/model-key` | Per-project model key status and save. |
+| `GET/POST /api/github/model-key` | Provider key statuses, provider/model selection, and per-provider key save. |
 | `POST /api/migration/import` | Confirmed import of legacy browser `localStorage` data. |
 
 ## Verification

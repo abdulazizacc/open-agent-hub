@@ -2,11 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createGitHubProvider } from '../server/github-provider.mjs'
 import {
-  GITHUB_MODEL_KEY_SECRET_NAME,
   decodeActionsPublicKey,
   encryptActionsSecret,
   isValidActionsSecretValue,
 } from '../server/github-secrets.mjs'
+import { listModelProviders } from '../server/model-providers.mjs'
 import {
   MOCK_GITHUB_CONFIG,
   MOCK_GITHUB_SECRETS,
@@ -16,7 +16,14 @@ import {
 } from './github-helpers.mjs'
 import { createClient, startTestServer } from './helpers.mjs'
 
-const MODEL_KEY = 'sk-model-key-secret-1234567890'
+const OPENROUTER_KEY = 'sk-or-v1-test-openrouter-secret-key-1234567890'
+const ROTATED_OPENROUTER_KEY = 'sk-or-v1-rotated-openrouter-key-abcdef0123456789'
+const GEMINI_KEY = 'AIzaTestGeminiSecretKey1234567890'
+const OPENROUTER_MODEL = 'openrouter/deepseek/deepseek-v4.1-flash'
+const GEMINI_MODEL = 'google/gemini-3.8-flash'
+const MODEL_CONFIG_SECRET_NAME = 'OPEN_AGENT_HUB_MODEL_CONFIG'
+const OPENROUTER_SECRET_NAME = 'OPEN_AGENT_HUB_OPENROUTER_API_KEY'
+const GEMINI_SECRET_NAME = 'OPEN_AGENT_HUB_GEMINI_API_KEY'
 
 async function connectGitHub(client, mock) {
   const start = await client.request('/api/github/connect/start', {
@@ -118,7 +125,9 @@ function assertNoSecrets(value, secrets) {
 
 function knownSecrets(actionsKey) {
   return [
-    MODEL_KEY,
+    OPENROUTER_KEY,
+    ROTATED_OPENROUTER_KEY,
+    GEMINI_KEY,
     MOCK_GITHUB_CONFIG.clientSecret,
     MOCK_GITHUB_SECRETS.userToken,
     MOCK_GITHUB_SECRETS.installationToken,
@@ -137,7 +146,7 @@ test('model key routes enforce session, Origin, CSRF, configuration, and connect
       (
         await anonymous.request('/api/github/model-key', {
           method: 'POST',
-          body: { apiKey: MODEL_KEY },
+          body: { provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: OPENROUTER_KEY },
         })
       ).status,
       401,
@@ -150,7 +159,7 @@ test('model key routes enforce session, Origin, CSRF, configuration, and connect
     assert.equal(get.body.error.code, 'github_not_configured')
     const post = await client.request('/api/github/model-key', {
       method: 'POST',
-      body: { apiKey: MODEL_KEY },
+      body: { provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: OPENROUTER_KEY },
     })
     assert.equal(post.status, 503)
     assert.equal(post.body.error.code, 'github_not_configured')
@@ -162,7 +171,7 @@ test('model key routes enforce session, Origin, CSRF, configuration, and connect
   try {
     const noCsrf = await client.request('/api/github/model-key', {
       method: 'POST',
-      body: { apiKey: MODEL_KEY },
+      body: { provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: OPENROUTER_KEY },
       csrf: false,
     })
     assert.equal(noCsrf.status, 403)
@@ -170,7 +179,7 @@ test('model key routes enforce session, Origin, CSRF, configuration, and connect
 
     const badOrigin = await client.request('/api/github/model-key', {
       method: 'POST',
-      body: { apiKey: MODEL_KEY },
+      body: { provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: OPENROUTER_KEY },
       origin: 'https://evil.example',
     })
     assert.equal(badOrigin.status, 403)
@@ -181,7 +190,7 @@ test('model key routes enforce session, Origin, CSRF, configuration, and connect
     assert.equal(notConnectedGet.body.error.code, 'github_not_connected')
     const notConnectedPost = await client.request('/api/github/model-key', {
       method: 'POST',
-      body: { apiKey: MODEL_KEY },
+      body: { provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: OPENROUTER_KEY },
     })
     assert.equal(notConnectedPost.status, 409)
     assert.equal(notConnectedPost.body.error.code, 'github_not_connected')
@@ -195,30 +204,67 @@ test('model key routes enforce session, Origin, CSRF, configuration, and connect
   }
 })
 
-test('model key route validates strict input without echoing the key', async () => {
+test('model key route validates strict provider engine input without echoing the key', async () => {
   const { server, client, mock, actionsKey, logs } = await setupModelKey({
     connect: true,
     projects: [{ name: 'Notes app' }],
   })
   try {
     const cases = [
-      [{}, 'apiKey'],
-      [{ apiKey: '' }, 'apiKey'],
-      [{ apiKey: 'short' }, 'apiKey'],
-      [{ apiKey: 'valid key with spaces' }, 'apiKey'],
-      [{ apiKey: 'sk-model\nsecret-key-12345' }, 'apiKey'],
-      [{ apiKey: 12345678 }, 'apiKey'],
-      [{ apiKey: MODEL_KEY, extra: true }, '_form'],
+      [{}, 'provider'],
+      [{ apiKey: 'short' }, ['provider', 'apiKey']],
+      [
+        { provider: 'opencode', model: 'opencode/deepseek-v4.1-flash', apiKey: OPENROUTER_KEY },
+        'provider',
+      ],
+      [{ provider: 'openai', model: 'openai/gpt-5-mini', apiKey: OPENROUTER_KEY }, 'provider'],
+      [{ provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: '' }, 'apiKey'],
+      [{ provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: 'short' }, 'apiKey'],
+      [
+        {
+          provider: 'openrouter',
+          model: OPENROUTER_MODEL,
+          apiKey: 'valid key with spaces',
+        },
+        'apiKey',
+      ],
+      [
+        {
+          provider: 'openrouter',
+          model: OPENROUTER_MODEL,
+          apiKey: 'sk-or-v1\nsecret-key-12345',
+        },
+        'apiKey',
+      ],
+      [{ provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: 12345678 }, 'apiKey'],
+      [
+        { provider: 'openrouter', model: 'deepseek/deepseek-v4.1-flash', apiKey: OPENROUTER_KEY },
+        'model',
+      ],
+      [
+        { provider: 'openrouter', model: 'opencode/deepseek-v4.1-flash', apiKey: OPENROUTER_KEY },
+        'model',
+      ],
+      [{ provider: 'gemini', model: OPENROUTER_MODEL, apiKey: GEMINI_KEY }, 'model'],
+      [{ provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: GEMINI_KEY }, 'apiKey'],
+      [{ provider: 'gemini', model: GEMINI_MODEL, apiKey: OPENROUTER_KEY }, 'apiKey'],
+      [
+        { provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: OPENROUTER_KEY, extra: true },
+        '_form',
+      ],
     ]
-    for (const [body, field] of cases) {
+    for (const [body, expectedFields] of cases) {
+      const fields = Array.isArray(expectedFields) ? expectedFields : [expectedFields]
       const response = await client.request('/api/github/model-key', {
         method: 'POST',
         body,
       })
-      assert.equal(response.status, 422, JSON.stringify(body))
-      assert.equal(response.body.error.code, 'validation_failed')
-      assert.ok(response.body.error.fields[field])
-      assertNoSecrets(response, [MODEL_KEY])
+      assert.equal(response.status, 422, JSON.stringify({ body, response: response.body }))
+      assert.equal(response.body.error.code, 'validation_failed', JSON.stringify(body))
+      for (const field of fields) {
+        assert.ok(response.body.error.fields[field], `${JSON.stringify(body)} -> ${field}`)
+      }
+      assertNoSecrets(response, [OPENROUTER_KEY, GEMINI_KEY, ...knownSecrets(actionsKey)])
       assertNoSecrets(logs, knownSecrets(actionsKey))
     }
     assert.equal(mock.state.calls.actionsPublicKey.length, 0)
@@ -236,7 +282,7 @@ test('model key route validates strict input without echoing the key', async () 
   }
 })
 
-test('model key is sealed for each repository, stored write-only, and never returned', async () => {
+test('provider key is sealed for each repository, stored write-only, and never returned', async () => {
   const { server, client, mock, actionsKey, logs, projects } = await setupModelKey({
     connect: true,
     projects: [
@@ -250,43 +296,55 @@ test('model key is sealed for each repository, stored write-only, and never retu
   })
   try {
     assert.equal(projects.length, 2)
+    const expectedProviders = listModelProviders()
+    assert.deepEqual(
+      expectedProviders.map((provider) => provider.id),
+      ['openrouter', 'gemini'],
+    )
+
     const initial = await client.request('/api/github/model-key')
     assert.equal(initial.status, 200, JSON.stringify(initial.body))
-    assert.equal(initial.body.secretName, GITHUB_MODEL_KEY_SECRET_NAME)
+    assert.equal(initial.body.modelSecretName, MODEL_CONFIG_SECRET_NAME)
+    assert.equal(initial.body.current, null)
+    assert.deepEqual(initial.body.providers, expectedProviders)
     const initialByUrl = new Map(
       initial.body.projects.map((project) => [project.repositoryUrl, project]),
     )
-    assert.deepEqual(
-      initialByUrl.get('https://github.com/octocat/hello-world'),
-      {
-        projectId: projects[0].id,
-        projectName: 'Notes app',
-        repositoryUrl: 'https://github.com/octocat/hello-world',
-        configured: false,
-      },
-    )
-    assert.deepEqual(
-      initialByUrl.get('https://github.com/acme-org/internal-tools'),
-      {
-        projectId: projects[1].id,
-        projectName: 'Internal tools',
-        repositoryUrl: 'https://github.com/acme-org/internal-tools',
-        configured: false,
-      },
-    )
-    assert.equal(mock.state.calls.actionsSecretGet.length, 2)
+    assert.deepEqual(initialByUrl.get('https://github.com/octocat/hello-world'), {
+      projectId: projects[0].id,
+      projectName: 'Notes app',
+      repositoryUrl: 'https://github.com/octocat/hello-world',
+      providers: expectedProviders.map((provider) => ({ ...provider, configured: false })),
+    })
+    assert.deepEqual(initialByUrl.get('https://github.com/acme-org/internal-tools'), {
+      projectId: projects[1].id,
+      projectName: 'Internal tools',
+      repositoryUrl: 'https://github.com/acme-org/internal-tools',
+      providers: expectedProviders.map((provider) => ({ ...provider, configured: false })),
+    })
+    assert.equal(mock.state.calls.actionsSecretGet.length, 4)
     for (const call of mock.state.calls.actionsSecretGet) {
       assert.equal(call.auth, `Bearer ${MOCK_GITHUB_SECRETS.installationToken}`)
-      assert.equal(call.secretName, GITHUB_MODEL_KEY_SECRET_NAME)
+      assert.ok([OPENROUTER_SECRET_NAME, GEMINI_SECRET_NAME].includes(call.secretName))
     }
     assertNoSecrets(initial, knownSecrets(actionsKey))
 
     const save = await client.request('/api/github/model-key', {
       method: 'POST',
-      body: { apiKey: MODEL_KEY },
+      body: { provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: OPENROUTER_KEY },
     })
     assert.equal(save.status, 200, JSON.stringify(save.body))
-    assert.equal(save.body.secretName, GITHUB_MODEL_KEY_SECRET_NAME)
+    assert.equal(save.body.provider, 'openrouter')
+    assert.equal(save.body.label, 'OpenRouter')
+    assert.equal(save.body.secretName, OPENROUTER_SECRET_NAME)
+    assert.equal(save.body.modelSecretName, MODEL_CONFIG_SECRET_NAME)
+    assert.equal(save.body.model, OPENROUTER_MODEL)
+    assert.equal(save.body.keySavedRequested, true)
+    assert.equal(typeof save.body.config.updatedAt, 'string')
+    assert.deepEqual(
+      { ...save.body.config, updatedAt: undefined },
+      { provider: 'openrouter', model: OPENROUTER_MODEL, updatedAt: undefined },
+    )
     assert.equal(save.body.results.length, 2)
     const resultsByUrl = new Map(
       save.body.results.map((result) => [result.repositoryUrl, result]),
@@ -295,9 +353,19 @@ test('model key is sealed for each repository, stored write-only, and never retu
       {
         projectId: resultsByUrl.get('https://github.com/octocat/hello-world').projectId,
         projectName: resultsByUrl.get('https://github.com/octocat/hello-world').projectName,
+        provider: resultsByUrl.get('https://github.com/octocat/hello-world').provider,
+        model: resultsByUrl.get('https://github.com/octocat/hello-world').model,
+        keySaved: resultsByUrl.get('https://github.com/octocat/hello-world').keySaved,
         ok: resultsByUrl.get('https://github.com/octocat/hello-world').ok,
       },
-      { projectId: projects[0].id, projectName: 'Notes app', ok: true },
+      {
+        projectId: projects[0].id,
+        projectName: 'Notes app',
+        provider: 'openrouter',
+        model: OPENROUTER_MODEL,
+        keySaved: true,
+        ok: true,
+      },
     )
     assert.deepEqual(
       {
@@ -308,61 +376,185 @@ test('model key is sealed for each repository, stored write-only, and never retu
       { projectId: projects[1].id, projectName: 'Internal tools', ok: true },
     )
     assertNoSecrets(save, knownSecrets(actionsKey))
-    assert.equal(save.text.includes('sk-model'), false)
 
-    assert.equal(mock.state.calls.actionsPublicKey.length, 2)
-    assert.equal(mock.state.calls.actionsSecretPut.length, 2)
-    const sealedValues = []
+    // Each project gets its provider key and the active model config secret.
+    assert.equal(mock.state.calls.actionsPublicKey.length, 4)
+    assert.equal(mock.state.calls.actionsSecretPut.length, 4)
+    const putsBySecret = new Map()
     for (const call of mock.state.calls.actionsSecretPut) {
       assert.equal(call.auth, `Bearer ${MOCK_GITHUB_SECRETS.installationToken}`)
-      assert.equal(call.secretName, 'OPEN_AGENT_HUB_MODEL_KEY')
       assert.equal(call.payload.key_id, actionsKey.keyId)
       assert.equal(typeof call.payload.encrypted_value, 'string')
-      assert.equal(call.payload.encrypted_value.includes(MODEL_KEY), false)
-      assert.equal(
-        actionsKey.decrypt(call.payload.encrypted_value),
-        MODEL_KEY,
-        'GitHub mock must be able to decrypt the sealed value',
-      )
-      sealedValues.push(call.payload.encrypted_value)
+      const key = `${call.owner}/${call.repo}/${call.secretName}`
+      putsBySecret.set(key, [...(putsBySecret.get(key) ?? []), call])
     }
-    assert.notEqual(sealedValues[0], sealedValues[1])
+    for (const repo of ['octocat/hello-world', 'acme-org/internal-tools']) {
+      const providerPuts = putsBySecret.get(`${repo}/${OPENROUTER_SECRET_NAME}`)
+      assert.equal(providerPuts.length, 1)
+      assert.equal(
+        providerPuts[0].payload.encrypted_value.includes(OPENROUTER_KEY),
+        false,
+      )
+      assert.equal(
+        actionsKey.decrypt(providerPuts[0].payload.encrypted_value),
+        OPENROUTER_KEY,
+        'GitHub mock must be able to decrypt the sealed provider key',
+      )
+      const configPuts = putsBySecret.get(`${repo}/${MODEL_CONFIG_SECRET_NAME}`)
+      assert.equal(configPuts.length, 1)
+      assert.equal(
+        actionsKey.decrypt(configPuts[0].payload.encrypted_value),
+        OPENROUTER_MODEL,
+      )
+    }
+    const sealedKeyValues = mock.state.calls.actionsSecretPut
+      .filter((call) => call.secretName === OPENROUTER_SECRET_NAME)
+      .map((call) => call.payload.encrypted_value)
+    assert.notEqual(sealedKeyValues[0], sealedKeyValues[1])
 
     const keys = Object.keys(mock.state.actionsSecrets).sort()
     assert.deepEqual(keys, [
-      'acme-org/internal-tools/OPEN_AGENT_HUB_MODEL_KEY',
-      'octocat/hello-world/OPEN_AGENT_HUB_MODEL_KEY',
+      `acme-org/internal-tools/${MODEL_CONFIG_SECRET_NAME}`,
+      `acme-org/internal-tools/${OPENROUTER_SECRET_NAME}`,
+      `octocat/hello-world/${MODEL_CONFIG_SECRET_NAME}`,
+      `octocat/hello-world/${OPENROUTER_SECRET_NAME}`,
     ])
     for (const saved of Object.values(mock.state.actionsSecrets)) {
-      assert.equal(saved.encrypted_value.includes(MODEL_KEY), false)
+      assert.equal(saved.encrypted_value.includes(OPENROUTER_KEY), false)
       assert.equal(saved.key_id, actionsKey.keyId)
     }
 
     const status = await client.request('/api/github/model-key')
     assert.equal(status.status, 200)
+    assert.deepEqual(status.body.current, save.body.config)
     for (const project of status.body.projects) {
-      assert.equal(project.configured, true)
-      assert.equal(project.error, undefined)
-      assert.equal(typeof project.updatedAt, 'string')
+      const openrouter = project.providers.find((provider) => provider.id === 'openrouter')
+      const gemini = project.providers.find((provider) => provider.id === 'gemini')
+      assert.equal(openrouter.configured, true)
+      assert.equal(typeof openrouter.updatedAt, 'string')
+      assert.equal(openrouter.error, undefined)
+      assert.equal(gemini.configured, false)
+      assert.equal(gemini.updatedAt, undefined)
     }
     assertNoSecrets(status, knownSecrets(actionsKey))
 
     // Rotation seals a fresh ciphertext and still never returns either key.
     const rotation = await client.request('/api/github/model-key', {
       method: 'POST',
-      body: { apiKey: 'sk-rotated-model-key-abcdef' },
+      body: {
+        provider: 'openrouter',
+        model: OPENROUTER_MODEL,
+        apiKey: ROTATED_OPENROUTER_KEY,
+      },
     })
     assert.equal(rotation.status, 200)
     assert.ok(rotation.body.results.every((result) => result.ok))
-    const rotated = mock.state.calls.actionsSecretPut.at(-1)
+    const rotated = mock.state.calls.actionsSecretPut
+      .filter((call) => call.secretName === OPENROUTER_SECRET_NAME)
+      .at(-1)
     assert.equal(
       actionsKey.decrypt(rotated.payload.encrypted_value),
-      'sk-rotated-model-key-abcdef',
+      ROTATED_OPENROUTER_KEY,
     )
     assert.equal(
-      rotated.payload.encrypted_value.includes('sk-rotated-model-key-abcdef'),
+      rotated.payload.encrypted_value.includes(ROTATED_OPENROUTER_KEY),
       false,
     )
+    assertNoSecrets(logs, knownSecrets(actionsKey))
+  } finally {
+    await server.close()
+  }
+})
+
+test('provider engine switches models using saved keys and reports missing keys', async () => {
+  const { server, client, mock, actionsKey, logs } = await setupModelKey({
+    connect: true,
+    projects: [{ name: 'Notes app', repositoryUrl: 'https://github.com/octocat/hello-world' }],
+  })
+  try {
+    // No provider key saved yet: switching without a key must fail safely.
+    const missing = await client.request('/api/github/model-key', {
+      method: 'POST',
+      body: { provider: 'gemini', model: GEMINI_MODEL },
+    })
+    assert.equal(missing.status, 200, JSON.stringify(missing.body))
+    assert.equal(missing.body.keySavedRequested, false)
+    assert.equal(missing.body.config, null)
+    assert.equal(missing.body.results.length, 1)
+    assert.equal(missing.body.results[0].ok, false)
+    assert.equal(missing.body.results[0].keySaved, false)
+    assert.equal(missing.body.results[0].error.code, 'model_key_missing')
+    assert.match(missing.body.results[0].error.message, /No Google Gemini API key/)
+    assert.equal(mock.state.calls.actionsSecretPut.length, 0)
+
+    const first = await client.request('/api/github/model-key', {
+      method: 'POST',
+      body: { provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: OPENROUTER_KEY },
+    })
+    assert.equal(first.status, 200, JSON.stringify(first.body))
+    assert.equal(first.body.results[0].ok, true)
+    assert.equal(first.body.results[0].keySaved, true)
+    assert.equal(first.body.config.provider, 'openrouter')
+    assert.equal(first.body.config.model, OPENROUTER_MODEL)
+    assert.equal(mock.state.calls.actionsSecretPut.length, 2)
+
+    // The provider is inferred from the key prefix when omitted; a gemini/
+    // model id is normalized to the google/ provider prefix.
+    const gemini = await client.request('/api/github/model-key', {
+      method: 'POST',
+      body: { model: 'gemini/gemini-3.8-flash', apiKey: GEMINI_KEY },
+    })
+    assert.equal(gemini.status, 200, JSON.stringify(gemini.body))
+    assert.equal(gemini.body.provider, 'gemini')
+    assert.equal(gemini.body.label, 'Google Gemini')
+    assert.equal(gemini.body.secretName, GEMINI_SECRET_NAME)
+    assert.equal(gemini.body.model, GEMINI_MODEL)
+    assert.equal(gemini.body.results[0].ok, true)
+    assert.equal(gemini.body.results[0].keySaved, true)
+    assert.equal(gemini.body.config.provider, 'gemini')
+    assert.equal(gemini.body.config.model, GEMINI_MODEL)
+    assert.equal(mock.state.calls.actionsSecretPut.length, 4)
+    const geminiKeyPut = mock.state.calls.actionsSecretPut.find(
+      (call) => call.secretName === GEMINI_SECRET_NAME,
+    )
+    assert.equal(actionsKey.decrypt(geminiKeyPut.payload.encrypted_value), GEMINI_KEY)
+    const geminiConfigPut = mock.state.calls.actionsSecretPut.filter(
+      (call) => call.secretName === MODEL_CONFIG_SECRET_NAME,
+    ).at(-1)
+    assert.equal(
+      actionsKey.decrypt(geminiConfigPut.payload.encrypted_value),
+      GEMINI_MODEL,
+    )
+
+    // Switch back to OpenRouter with its saved key: no key needs to be re-sent.
+    const switched = await client.request('/api/github/model-key', {
+      method: 'POST',
+      body: { provider: 'openrouter', model: OPENROUTER_MODEL },
+    })
+    assert.equal(switched.status, 200, JSON.stringify(switched.body))
+    assert.equal(switched.body.keySavedRequested, false)
+    assert.equal(switched.body.results[0].ok, true)
+    assert.equal(switched.body.results[0].keySaved, false)
+    assert.equal(switched.body.config.provider, 'openrouter')
+    assert.equal(switched.body.config.model, OPENROUTER_MODEL)
+    // Only the model config secret is written; the saved provider key is reused.
+    assert.equal(mock.state.calls.actionsSecretPut.length, 5)
+    const switchedPut = mock.state.calls.actionsSecretPut.at(-1)
+    assert.equal(switchedPut.secretName, MODEL_CONFIG_SECRET_NAME)
+    assert.equal(
+      actionsKey.decrypt(switchedPut.payload.encrypted_value),
+      OPENROUTER_MODEL,
+    )
+
+    const status = await client.request('/api/github/model-key')
+    assert.equal(status.status, 200)
+    assert.equal(status.body.current.provider, 'openrouter')
+    assert.equal(status.body.current.model, OPENROUTER_MODEL)
+    const providers = status.body.projects[0].providers
+    assert.equal(providers.find((provider) => provider.id === 'openrouter').configured, true)
+    assert.equal(providers.find((provider) => provider.id === 'gemini').configured, true)
+    assertNoSecrets(status, knownSecrets(actionsKey))
+    assertNoSecrets([missing, first, gemini, switched], knownSecrets(actionsKey))
     assertNoSecrets(logs, knownSecrets(actionsKey))
   } finally {
     await server.close()
@@ -385,7 +577,7 @@ test('model key route reports per-project failures and permission errors clearly
     mock.state.actionsSecretStatusByRepo['acme-org/internal-tools'] = 403
     const save = await client.request('/api/github/model-key', {
       method: 'POST',
-      body: { apiKey: MODEL_KEY },
+      body: { provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: OPENROUTER_KEY },
     })
     assert.equal(save.status, 200, JSON.stringify(save.body))
     assert.equal(save.body.results.length, 2)
@@ -399,6 +591,7 @@ test('model key route reports per-project failures and permission errors clearly
     assert.equal(deniedResult.projectId, projects[1].id)
     assert.equal(deniedResult.error.code, 'github_secrets_permission_denied')
     assert.match(deniedResult.error.message, /Secrets read and write/i)
+    assert.equal(save.body.config.provider, 'openrouter')
     assertNoSecrets(save, knownSecrets(actionsKey))
 
     const status = await client.request('/api/github/model-key')
@@ -406,16 +599,26 @@ test('model key route reports per-project failures and permission errors clearly
     const statusByUrl = new Map(
       status.body.projects.map((project) => [project.repositoryUrl, project]),
     )
-    assert.equal(statusByUrl.get('https://github.com/octocat/hello-world').configured, true)
-    assert.equal(statusByUrl.get('https://github.com/acme-org/internal-tools').configured, false)
+    const healthy = statusByUrl.get('https://github.com/octocat/hello-world')
     assert.equal(
-      statusByUrl.get('https://github.com/acme-org/internal-tools').error.code,
-      'github_secrets_permission_denied',
+      healthy.providers.find((provider) => provider.id === 'openrouter').configured,
+      true,
     )
-    assert.match(
-      statusByUrl.get('https://github.com/acme-org/internal-tools').error.message,
-      /GitHub App cannot manage Actions secrets/,
+    assert.equal(
+      healthy.providers.find((provider) => provider.id === 'gemini').configured,
+      false,
     )
+    const denied = statusByUrl.get('https://github.com/acme-org/internal-tools')
+    assert.equal(denied.configured, undefined)
+    assert.equal(denied.error, undefined)
+    for (const provider of denied.providers) {
+      assert.equal(provider.configured, false)
+      assert.equal(provider.error.code, 'github_secrets_permission_denied')
+      assert.match(
+        provider.error.message,
+        /GitHub App cannot manage Actions secrets/,
+      )
+    }
     assertNoSecrets(status, knownSecrets(actionsKey))
 
     // A 403 on the public-key lookup is also a clear per-project permission error.
@@ -423,7 +626,7 @@ test('model key route reports per-project failures and permission errors clearly
     mock.state.actionsPublicKeyStatusByRepo['acme-org/internal-tools'] = 403
     const publicKeyDenied = await client.request('/api/github/model-key', {
       method: 'POST',
-      body: { apiKey: MODEL_KEY },
+      body: { provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: OPENROUTER_KEY },
     })
     assert.equal(publicKeyDenied.status, 200)
     const publicKeyByUrl = new Map(
@@ -440,7 +643,7 @@ test('model key route reports per-project failures and permission errors clearly
     mock.state.actionsPublicKeyStatusByRepo['acme-org/internal-tools'] = 500
     const upstream = await client.request('/api/github/model-key', {
       method: 'POST',
-      body: { apiKey: MODEL_KEY },
+      body: { provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: OPENROUTER_KEY },
     })
     assert.equal(upstream.status, 200)
     const upstreamByUrl = new Map(
@@ -469,17 +672,25 @@ test('model key route returns an empty result set when no projects are registere
     const status = await client.request('/api/github/model-key')
     assert.equal(status.status, 200)
     assert.deepEqual(status.body, {
-      secretName: GITHUB_MODEL_KEY_SECRET_NAME,
+      modelSecretName: MODEL_CONFIG_SECRET_NAME,
+      providers: listModelProviders(),
+      current: null,
       projects: [],
     })
     const save = await client.request('/api/github/model-key', {
       method: 'POST',
-      body: { apiKey: MODEL_KEY },
+      body: { provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: OPENROUTER_KEY },
     })
     assert.equal(save.status, 200)
     assert.deepEqual(save.body, {
-      secretName: GITHUB_MODEL_KEY_SECRET_NAME,
+      provider: 'openrouter',
+      label: 'OpenRouter',
+      secretName: OPENROUTER_SECRET_NAME,
+      modelSecretName: MODEL_CONFIG_SECRET_NAME,
+      model: OPENROUTER_MODEL,
+      keySavedRequested: true,
       results: [],
+      config: null,
     })
     assert.equal(mock.state.calls.actionsPublicKey.length, 0)
     assert.equal(mock.state.calls.actionsSecretPut.length, 0)
@@ -490,20 +701,20 @@ test('model key route returns an empty result set when no projects are registere
 
 test('sealed-box helper encrypts round-trip with fresh randomness and rejects bad inputs', () => {
   const actionsKey = createTestActionsKeyPair()
-  const first = encryptActionsSecret(MODEL_KEY, actionsKey.publicKeyBase64)
-  const second = encryptActionsSecret(MODEL_KEY, actionsKey.publicKeyBase64)
+  const first = encryptActionsSecret(OPENROUTER_KEY, actionsKey.publicKeyBase64)
+  const second = encryptActionsSecret(OPENROUTER_KEY, actionsKey.publicKeyBase64)
   assert.notEqual(first, second)
-  assert.equal(actionsKey.decrypt(first), MODEL_KEY)
-  assert.equal(actionsKey.decrypt(second), MODEL_KEY)
+  assert.equal(actionsKey.decrypt(first), OPENROUTER_KEY)
+  assert.equal(actionsKey.decrypt(second), OPENROUTER_KEY)
   assert.notEqual(decodeActionsPublicKey(actionsKey.publicKeyBase64), null)
   assert.equal(decodeActionsPublicKey('not-a-key'), null)
   assert.equal(decodeActionsPublicKey(''), null)
-  assert.equal(isValidActionsSecretValue(MODEL_KEY), true)
+  assert.equal(isValidActionsSecretValue(OPENROUTER_KEY), true)
   assert.equal(isValidActionsSecretValue('short'), true)
   assert.equal(isValidActionsSecretValue(''), false)
   assert.equal(isValidActionsSecretValue('has space'), false)
   assert.equal(isValidActionsSecretValue('line\nbreak'), false)
   assert.equal(isValidActionsSecretValue('x'.repeat(4097)), false)
-  assert.throws(() => encryptActionsSecret(MODEL_KEY, 'not-a-key'))
+  assert.throws(() => encryptActionsSecret(OPENROUTER_KEY, 'not-a-key'))
   assert.throws(() => encryptActionsSecret('bad key', actionsKey.publicKeyBase64))
 })

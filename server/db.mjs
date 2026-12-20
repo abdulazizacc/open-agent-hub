@@ -121,6 +121,13 @@ CREATE TABLE IF NOT EXISTS execution_callback_nonces (
   nonce TEXT PRIMARY KEY,
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS agent_config (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 `
 
 export function openDatabase(dbPath) {
@@ -542,8 +549,34 @@ export function setTaskResultRows(db, taskId, data) {
   })
 }
 
+export function getAgentConfig(db) {
+  const row = db
+    .prepare('SELECT provider, model, updated_at FROM agent_config WHERE id = 1')
+    .get()
+  if (!row) return null
+  return {
+    provider: row.provider,
+    model: row.model,
+    updatedAt: row.updated_at,
+  }
+}
+
+export function setAgentConfig(db, config) {
+  db.prepare(
+    `INSERT INTO agent_config (id, provider, model, updated_at)
+     VALUES (1, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       provider = excluded.provider,
+       model = excluded.model,
+       updated_at = excluded.updated_at`,
+  ).run(config.provider, config.model, config.updatedAt)
+}
+
 export function createExecutionStore(db) {
   return {
+    async getAgentConfig() {
+      return getAgentConfig(db)
+    },
     async getTask(id) {
       return getTask(db, id)
     },

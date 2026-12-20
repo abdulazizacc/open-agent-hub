@@ -1180,7 +1180,13 @@ test('Worker saves a sealed model key to GitHub Actions without storing or retur
     actionsKey,
   })
   const mockServer = await startMockGitHubHttpServer(mock)
-  const modelKey = 'sk-worker-model-key-secret-12345'
+  const modelKey = 'sk-or-v1-worker-model-key-secret-12345'
+  const modelId = 'openrouter/deepseek/deepseek-v4.1-flash'
+  const saveBody = {
+    provider: 'openrouter',
+    model: modelId,
+    apiKey: modelKey,
+  }
   let server
   try {
     server = await startWorkerServer({
@@ -1201,7 +1207,7 @@ test('Worker saves a sealed model key to GitHub Actions without storing or retur
       (
         await anonymous.request('/api/github/model-key', {
           method: 'POST',
-          body: { apiKey: modelKey },
+          body: saveBody,
         })
       ).status,
       401,
@@ -1234,14 +1240,20 @@ test('Worker saves a sealed model key to GitHub Actions without storing or retur
 
     const before = await client.request('/api/github/model-key')
     assert.equal(before.status, 200, JSON.stringify(before.body))
-    assert.equal(before.body.secretName, 'OPEN_AGENT_HUB_MODEL_KEY')
+    assert.equal(before.body.modelSecretName, 'OPEN_AGENT_HUB_MODEL_CONFIG')
+    assert.equal(before.body.current, null)
+    assert.equal(before.body.providers.length, 2)
     assert.equal(before.body.projects.length, 1)
     assert.equal(before.body.projects[0].projectId, project.id)
-    assert.equal(before.body.projects[0].configured, false)
+    assert.equal(before.body.projects[0].configured, undefined)
+    assert.equal(before.body.projects[0].providers.length, 2)
+    for (const provider of before.body.projects[0].providers) {
+      assert.equal(provider.configured, false)
+    }
 
     const missingCsrf = await client.request('/api/github/model-key', {
       method: 'POST',
-      body: { apiKey: modelKey },
+      body: saveBody,
       csrf: false,
     })
     assert.equal(missingCsrf.status, 403)
@@ -1249,27 +1261,50 @@ test('Worker saves a sealed model key to GitHub Actions without storing or retur
 
     const saved = await client.request('/api/github/model-key', {
       method: 'POST',
-      body: { apiKey: modelKey },
+      body: saveBody,
     })
     assert.equal(saved.status, 200, JSON.stringify(saved.body))
+    assert.equal(saved.body.secretName, 'OPEN_AGENT_HUB_OPENROUTER_API_KEY')
+    assert.equal(saved.body.modelSecretName, 'OPEN_AGENT_HUB_MODEL_CONFIG')
+    assert.equal(saved.body.model, modelId)
+    assert.equal(saved.body.keySavedRequested, true)
+    assert.equal(saved.body.config.provider, 'openrouter')
+    assert.equal(saved.body.config.model, modelId)
     assert.equal(saved.body.results.length, 1)
     assert.equal(saved.body.results[0].ok, true)
+    assert.equal(saved.body.results[0].keySaved, true)
     assert.equal(saved.body.results[0].projectId, project.id)
     assert.equal(JSON.stringify(saved.body).includes(modelKey), false)
     assert.equal(JSON.stringify(saved.body).includes(actionsKey.publicKeyBase64), false)
 
+    assert.equal(mock.state.calls.actionsSecretPut.length, 2)
     const put = mock.state.calls.actionsSecretPut[0]
     assert.equal(put.owner, 'octocat')
     assert.equal(put.repo, 'hello-world')
-    assert.equal(put.secretName, 'OPEN_AGENT_HUB_MODEL_KEY')
+    assert.equal(put.secretName, 'OPEN_AGENT_HUB_OPENROUTER_API_KEY')
     assert.equal(put.auth, `Bearer ${MOCK_GITHUB_SECRETS.installationToken}`)
     assert.equal(put.payload.key_id, actionsKey.keyId)
     assert.equal(actionsKey.decrypt(put.payload.encrypted_value), modelKey)
     assert.equal(put.payload.encrypted_value.includes(modelKey), false)
+    const configPut = mock.state.calls.actionsSecretPut[1]
+    assert.equal(configPut.secretName, 'OPEN_AGENT_HUB_MODEL_CONFIG')
+    assert.equal(actionsKey.decrypt(configPut.payload.encrypted_value), modelId)
 
     const after = await client.request('/api/github/model-key')
     assert.equal(after.status, 200)
-    assert.equal(after.body.projects[0].configured, true)
+    assert.equal(after.body.current.provider, 'openrouter')
+    assert.equal(after.body.current.model, modelId)
+    assert.equal(after.body.projects[0].configured, undefined)
+    assert.equal(
+      after.body.projects[0].providers.find((provider) => provider.id === 'openrouter')
+        .configured,
+      true,
+    )
+    assert.equal(
+      after.body.projects[0].providers.find((provider) => provider.id === 'gemini')
+        .configured,
+      false,
+    )
     assert.equal(JSON.stringify(after.body).includes(modelKey), false)
 
     const combinedLogs = server.logs.join('')

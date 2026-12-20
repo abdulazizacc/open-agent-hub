@@ -294,10 +294,14 @@ export const api = {
   async getModelKeyStatus(): Promise<ModelKeyStatusResponse> {
     return request<ModelKeyStatusResponse>('/api/github/model-key')
   },
-  async saveModelKey(apiKey: string): Promise<ModelKeySaveResponse> {
+  async saveModelKey(input: {
+    provider: string
+    model: string
+    apiKey?: string
+  }): Promise<ModelKeySaveResponse> {
     return request<ModelKeySaveResponse>('/api/github/model-key', {
       method: 'POST',
-      body: { apiKey },
+      body: input,
     })
   },
 }

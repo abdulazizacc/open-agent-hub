@@ -57,33 +57,41 @@ jobs:
       - name: Check agent model configuration
         id: config
         env:
-          OPEN_AGENT_HUB_MODEL_CONFIGURED: ${{ vars.OPEN_AGENT_HUB_MODEL }}
-          OPEN_AGENT_HUB_MODEL_KEY: ${{ secrets.OPEN_AGENT_HUB_MODEL_KEY }}
+          OPEN_AGENT_HUB_MODEL_CONFIGURED: ${{ secrets.OPEN_AGENT_HUB_MODEL_CONFIG }}
+          OPEN_AGENT_HUB_OPENROUTER_API_KEY: ${{ secrets.OPEN_AGENT_HUB_OPENROUTER_API_KEY }}
+          OPEN_AGENT_HUB_GEMINI_API_KEY: ${{ secrets.OPEN_AGENT_HUB_GEMINI_API_KEY }}
         run: |
           set -euo pipefail
-          model="${OPEN_AGENT_HUB_MODEL_CONFIGURED:-opencode/deepseek-v4.1-flash}"
-          provider="${model%%/*}"
-          case "$provider" in
-            openai|anthropic|openrouter|google|gemini|opencode|deepseek|xai|groq|mistral) ;;
-            *)
-              echo "Unsupported model provider '$provider' in OPEN_AGENT_HUB_MODEL. Supported providers: openai, anthropic, openrouter, google, gemini, opencode, deepseek, xai, groq, mistral." >&2
-              exit 1
-              ;;
-          esac
+          fail_config() {
+            printf '%s' "$1" > "$STATE_DIR/config-error"
+            echo "::error title=Open Agent Hub model configuration::$1"
+            exit 1
+          }
+          model="${OPEN_AGENT_HUB_MODEL_CONFIGURED:-}"
+          if [ -z "$model" ]; then
+            fail_config "No active agent model is configured. Save an OpenRouter or Google Gemini API key in Open Agent Hub."
+          fi
           case "$model" in
             /*|*" "*|*"	"*|*$'\n'*)
-              echo "OPEN_AGENT_HUB_MODEL must be a single provider/model string without spaces." >&2
-              exit 1
+              fail_config "The active agent model must be a single provider/model string without spaces."
               ;;
           esac
-          if [ "$provider" = "opencode" ] && [ "${model%-free}" != "$model" ]; then
-            echo "The model '$model' is an OpenCode Console free-tier model and requires an interactive OpenCode account sign-in, which cannot run in CI with an API key. Use a paid model such as opencode/deepseek-v4.1-flash, or another provider with its API key." >&2
-            exit 1
-          fi
-          if [ -z "$OPEN_AGENT_HUB_MODEL_KEY" ]; then
-            echo "The model '$model' requires an OPEN_AGENT_HUB_MODEL_KEY GitHub Actions secret. Every provider and model needs an API key saved in Open Agent Hub." >&2
-            exit 1
-          fi
+          provider="${model%%/*}"
+          case "$provider" in
+            openrouter)
+              if [ -z "$OPEN_AGENT_HUB_OPENROUTER_API_KEY" ]; then
+                fail_config "The model '$model' requires an OpenRouter API key saved in Open Agent Hub."
+              fi
+              ;;
+            google|gemini)
+              if [ -z "$OPEN_AGENT_HUB_GEMINI_API_KEY" ]; then
+                fail_config "The model '$model' requires a Google Gemini API key saved in Open Agent Hub."
+              fi
+              ;;
+            *)
+              fail_config "Unsupported model provider '$provider' in OPEN_AGENT_HUB_MODEL_CONFIG. Supported providers: openrouter, google/gemini. OpenCode Console is not supported as a provider."
+              ;;
+          esac
           echo "OPEN_AGENT_HUB_EFFECTIVE_MODEL=$model" >> "$GITHUB_ENV"
 
       - name: Install OpenCode CLI
@@ -93,45 +101,44 @@ jobs:
       - name: Run agent
         id: agent
         env:
-          OPEN_AGENT_HUB_MODEL_KEY: ${{ secrets.OPEN_AGENT_HUB_MODEL_KEY }}
+          OPEN_AGENT_HUB_OPENROUTER_API_KEY: ${{ secrets.OPEN_AGENT_HUB_OPENROUTER_API_KEY }}
+          OPEN_AGENT_HUB_GEMINI_API_KEY: ${{ secrets.OPEN_AGENT_HUB_GEMINI_API_KEY }}
           TASK_PROMPT: ${{ inputs.prompt }}
         run: |
           set -euo pipefail
           model="${OPEN_AGENT_HUB_EFFECTIVE_MODEL:?The agent model is not configured.}"
           provider="${model%%/*}"
-          if [ -z "$OPEN_AGENT_HUB_MODEL_KEY" ]; then
-            echo "The model '$model' requires an OPEN_AGENT_HUB_MODEL_KEY GitHub Actions secret. Save a model API key in Open Agent Hub." >&2
-            exit 1
-          fi
           case "$provider" in
-            openai) export OPENAI_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
-            anthropic) export ANTHROPIC_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
-            openrouter) export OPENROUTER_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
-            google|gemini)
-              export GEMINI_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY"
-              export GOOGLE_GENERATIVE_AI_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY"
+            openrouter)
+              if [ -z "$OPEN_AGENT_HUB_OPENROUTER_API_KEY" ]; then
+                echo "The model '$model' requires an OpenRouter API key saved in Open Agent Hub." >&2
+                exit 1
+              fi
+              export OPENROUTER_API_KEY="$OPEN_AGENT_HUB_OPENROUTER_API_KEY"
               ;;
-            opencode) export OPENCODE_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
-            deepseek) export DEEPSEEK_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
-            xai) export XAI_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
-            groq) export GROQ_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
-            mistral) export MISTRAL_API_KEY="$OPEN_AGENT_HUB_MODEL_KEY" ;;
+            google|gemini)
+              if [ -z "$OPEN_AGENT_HUB_GEMINI_API_KEY" ]; then
+                echo "The model '$model' requires a Google Gemini API key saved in Open Agent Hub." >&2
+                exit 1
+              fi
+              export GEMINI_API_KEY="$OPEN_AGENT_HUB_GEMINI_API_KEY"
+              export GOOGLE_GENERATIVE_AI_API_KEY="$OPEN_AGENT_HUB_GEMINI_API_KEY"
+              export GOOGLE_API_KEY="$OPEN_AGENT_HUB_GEMINI_API_KEY"
+              ;;
             *)
-              echo "Unsupported model provider '$provider' in OPEN_AGENT_HUB_MODEL." >&2
+              echo "Unsupported model provider '$provider'." >&2
               exit 1
               ;;
           esac
-          unset OPEN_AGENT_HUB_MODEL_KEY
+          unset OPEN_AGENT_HUB_OPENROUTER_API_KEY OPEN_AGENT_HUB_GEMINI_API_KEY
           LOG_FILE="$STATE_DIR/agent.log"
           set +e
           opencode run --standalone --auto --model "$model" -- "$TASK_PROMPT" 2>&1 | tee "$LOG_FILE"
           agent_code=${PIPESTATUS[0]}
           set -e
           if [ "$agent_code" -ne 0 ]; then
-            if grep -q "Reconnect OpenCode Console to continue" "$LOG_FILE"; then
-              message="The saved model API key was rejected by OpenCode Console. Save a valid OpenCode Console API key (starts with oc_sk_) for provider opencode in Open Agent Hub, or set OPEN_AGENT_HUB_MODEL to a model whose provider matches the saved key."
-            elif grep -Eqi "authentication_error|AuthenticationError|invalid api key|invalid_api_key|Unauthorized|insufficient credits|quota exceeded" "$LOG_FILE"; then
-              message="The model provider rejected the saved model API key or its credits. Save a valid API key for the provider used by OPEN_AGENT_HUB_MODEL in Open Agent Hub."
+            if grep -Eqi "authentication_error|AuthenticationError|invalid api key|invalid_api_key|API key not valid|Unauthorized|insufficient credits|quota exceeded|401|403" "$LOG_FILE"; then
+              message="The model provider rejected the saved API key or its credits. Save a valid $provider API key in Open Agent Hub."
             else
               message="The agent step failed. Open the Actions run logs for details."
             fi
@@ -258,8 +265,16 @@ jobs:
             })
           }
           const configOutcome = process.env.CONFIG_OUTCOME
-          if (configOutcome === 'failure') addLog('config', 'error', 'Agent model configuration check failed.')
-          else if (configOutcome === 'success') addLog('config', 'info', 'Agent model configuration is valid.')
+          if (configOutcome === 'failure') {
+            const configError = readState('config-error')
+            addLog(
+              'config',
+              'error',
+              configError
+                ? `Agent model configuration failed: ${configError}`
+                : 'Agent model configuration check failed.',
+            )
+          } else if (configOutcome === 'success') addLog('config', 'info', 'Agent model configuration is valid.')
           else addLog('config', 'info', 'Agent model configuration check did not run.')
 
           const installOutcome = process.env.INSTALL_OUTCOME
@@ -371,7 +386,11 @@ jobs:
             const reasons = []
             if (process.env.PREPARE_OUTCOME === 'failure') reasons.push('Preparing the task branch failed.')
             if (process.env.CONFIG_OUTCOME === 'failure') {
-              reasons.push('The agent model configuration is invalid or the model API key is missing. Save a model API key in the hub.')
+              const configError = readState('config-error')
+              reasons.push(
+                configError ||
+                  'The agent model configuration is invalid or the provider API key is missing. Save the provider API key in the hub.',
+              )
             }
             if (process.env.INSTALL_OUTCOME === 'failure') reasons.push('Installing the OpenCode CLI failed.')
             if (process.env.AGENT_OUTCOME === 'failure') {

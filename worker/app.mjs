@@ -16,6 +16,7 @@ import {
   deleteProject,
   deleteSession,
   deleteTask,
+  getAgentConfig,
   getGitHubConnection,
   getProject,
   getSession,
@@ -29,6 +30,7 @@ import {
   projectHasTasks,
   projectInsertStatement,
   saveGitHubConnection,
+  setAgentConfig,
   takeGitHubOAuthState,
   updateProject,
   createExecutionStore,
@@ -1043,6 +1045,7 @@ async function handleApi(request, url, method, config) {
       const status = await listModelKeyStatuses({
         githubProvider: config.githubProvider,
         projects: await listProjects(db),
+        agentConfig: await getAgentConfig(db),
         logger: config.logger,
       })
       return jsonResponse(200, status)
@@ -1056,10 +1059,21 @@ async function handleApi(request, url, method, config) {
     const saved = await saveModelKey({
       githubProvider: config.githubProvider,
       projects: await listProjects(db),
+      providerId: values.provider,
       apiKey: values.apiKey,
+      model: values.model,
       logger: config.logger,
     })
-    return jsonResponse(200, saved)
+    let agentConfig = await getAgentConfig(db)
+    if (saved.results.some((result) => result.ok)) {
+      agentConfig = {
+        provider: saved.provider,
+        model: saved.model,
+        updatedAt: new Date(now()).toISOString(),
+      }
+      await setAgentConfig(db, agentConfig)
+    }
+    return jsonResponse(200, { ...saved, config: agentConfig })
   }
 
   if (pathname === '/api/projects') {
