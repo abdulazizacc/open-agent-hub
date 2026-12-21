@@ -2,9 +2,18 @@ import {
   findOtherProviderForPrefix,
   getModelProvider,
   inferProviderFromKey,
+  isValidCredentialSlot,
+  MAX_CREDENTIAL_SLOTS,
+  MIN_CREDENTIAL_SLOT,
   MODEL_PROVIDERS,
   normalizeModelForProvider,
 } from './model-providers.mjs'
+import {
+  MAX_ATTEMPTS_LIMIT,
+  MAX_ATTEMPT_TIMEOUT_SECONDS,
+  MIN_ATTEMPT_TIMEOUT_SECONDS,
+  MODEL_TAGS,
+} from './model-router.mjs'
 
 const GITHUB_REPOSITORY_PATTERN =
   /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?\/?$/i
@@ -300,6 +309,304 @@ export function validateModelKeyBody(body) {
 
   if (hasErrors(errors)) return { errors }
   return { values: { provider: provider.id, apiKey, model }, errors: {} }
+}
+
+const MODEL_POOL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/
+
+function validateProviderField(value, errors, field = 'provider') {
+  if (typeof value !== 'string' || !value.trim()) {
+    errors[field] = 'Choose a provider.'
+    return null
+  }
+  const provider = getModelProvider(value)
+  if (!provider) {
+    errors[field] = `Unsupported provider. Use one of: ${MODEL_PROVIDERS.map((entry) => entry.id).join(', ')}.`
+    return null
+  }
+  return provider
+}
+
+function validateStrictApiKey(value, provider, errors, required = true) {
+  if (value === undefined) {
+    if (required) errors.apiKey = 'Paste the provider API key.'
+    return undefined
+  }
+  if (typeof value !== 'string' || !value.trim()) {
+    errors.apiKey = 'Paste the provider API key.'
+    return undefined
+  }
+  const trimmed = value.trim()
+  if (trimmed.length < 8) {
+    errors.apiKey = 'The model API key looks too short.'
+    return undefined
+  }
+  if (trimmed.length > 4096) {
+    errors.apiKey = 'Keep the model API key under 4,096 characters.'
+    return undefined
+  }
+  if (/[\s\u0000-\u001f\u007f]/.test(trimmed)) {
+    errors.apiKey = 'The model API key must be a single line without spaces or control characters.'
+    return undefined
+  }
+  if (provider) {
+    const other = findOtherProviderForPrefix(trimmed, provider)
+    if (other) {
+      errors.apiKey = `This key looks like a ${other.label} key. Select ${other.label} as the provider.`
+      return undefined
+    }
+  }
+  return trimmed
+}
+
+function validateStrictModelId(value, provider, errors, field = 'modelId') {
+  if (typeof value !== 'string' || !value.trim()) {
+    errors[field] = 'Enter a model id.'
+    return null
+  }
+  const model = normalizeModelForProvider(provider.id, value)
+  if (!model) {
+    errors[field] =
+      provider.id === 'gemini'
+        ? 'Use a Google model id with the google/ prefix, for example google/gemini-3.8-flash.'
+        : 'Use an OpenRouter model id starting with openrouter/, for example openrouter/deepseek/deepseek-v4.1-flash.'
+    return null
+  }
+  return model
+}
+
+function validateLabelField(value, errors) {
+  if (value === undefined) return undefined
+  if (typeof value !== 'string') {
+    errors.label = 'Enter a label as text.'
+    return undefined
+  }
+  const trimmed = value.trim()
+  if (trimmed.length > 80) {
+    errors.label = 'Keep the label under 80 characters.'
+    return undefined
+  }
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+    errors.label = 'The label must not contain control characters.'
+    return undefined
+  }
+  return trimmed || undefined
+}
+
+function validateTagsField(value, errors, field = 'tags') {
+  if (!Array.isArray(value)) {
+    errors[field] = 'Tags must be a list.'
+    return undefined
+  }
+  if (value.length > MODEL_TAGS.length + 2) {
+    errors[field] = 'Choose fewer capability tags.'
+    return undefined
+  }
+  const tags = []
+  for (const entry of value) {
+    if (typeof entry !== 'string') {
+      errors[field] = 'Tags must be text values.'
+      return undefined
+    }
+    const tag = entry.trim().toLowerCase()
+    if (!MODEL_TAGS.includes(tag)) {
+      errors[field] = `Unsupported capability tag. Use: ${MODEL_TAGS.join(', ')}.`
+      return undefined
+    }
+    if (!tags.includes(tag)) tags.push(tag)
+  }
+  return tags
+}
+
+export function validateModelCredentialBody(body) {
+  if (!isRecord(body)) {
+    return { errors: { _form: 'Request body must be a JSON object.' } }
+  }
+  if (!hasOnlyKeys(body, ['provider', 'slot', 'label', 'apiKey'])) {
+    return { errors: { _form: 'Request body contains an unsupported field.' } }
+  }
+  const errors = {}
+  const provider = validateProviderField(body.provider, errors)
+
+  let slot
+  if (body.slot !== undefined && body.slot !== null) {
+    if (!Number.isInteger(body.slot) || !isValidCredentialSlot(body.slot)) {
+      errors.slot = `Choose a credential slot between ${MIN_CREDENTIAL_SLOT} and ${MAX_CREDENTIAL_SLOTS}.`
+    } else {
+      slot = body.slot
+    }
+  }
+  const label = validateLabelField(body.label, errors)
+  const apiKey = validateStrictApiKey(body.apiKey, provider, errors, true)
+
+  if (hasErrors(errors)) return { errors }
+  return {
+    values: {
+      provider: provider.id,
+      slot,
+      label,
+      apiKey,
+    },
+    errors: {},
+  }
+}
+
+export function validateModelTestBody(body) {
+  if (!isRecord(body)) {
+    return { errors: { _form: 'Request body must be a JSON object.' } }
+  }
+  if (
+    !hasOnlyKeys(body, [
+      'provider',
+      'model',
+      'apiKey',
+      'credentialId',
+      'modelEntryId',
+    ])
+  ) {
+    return { errors: { _form: 'Request body contains an unsupported field.' } }
+  }
+  const errors = {}
+  const provider = validateProviderField(body.provider, errors)
+  const model = provider ? validateStrictModelId(body.model, provider, errors, 'model') : null
+  const apiKey = validateStrictApiKey(body.apiKey, provider, errors, true)
+
+  let credentialId
+  if (body.credentialId !== undefined) {
+    if (typeof body.credentialId !== 'string' || !MODEL_POOL_ID_PATTERN.test(body.credentialId)) {
+      errors.credentialId = 'Invalid credential id.'
+    } else {
+      credentialId = body.credentialId
+    }
+  }
+  let modelEntryId
+  if (body.modelEntryId !== undefined) {
+    if (typeof body.modelEntryId !== 'string' || !MODEL_POOL_ID_PATTERN.test(body.modelEntryId)) {
+      errors.modelEntryId = 'Invalid model entry id.'
+    } else {
+      modelEntryId = body.modelEntryId
+    }
+  }
+
+  if (hasErrors(errors)) return { errors }
+  return {
+    values: {
+      provider: provider.id,
+      model,
+      apiKey,
+      credentialId,
+      modelEntryId,
+    },
+    errors: {},
+  }
+}
+
+export function validateAgentModelBody(body, { partial = false } = {}) {
+  if (!isRecord(body)) {
+    return { errors: { _form: 'Request body must be a JSON object.' } }
+  }
+  const allowed = partial
+    ? ['displayName', 'enabled', 'priority', 'tags']
+    : ['provider', 'modelId', 'displayName', 'credentialId', 'enabled', 'priority', 'tags']
+  if (!hasOnlyKeys(body, allowed)) {
+    return { errors: { _form: 'Request body contains an unsupported field.' } }
+  }
+  if (partial && Object.keys(body).length === 0) {
+    return { errors: { _form: 'Provide at least one field to update.' } }
+  }
+  const errors = {}
+  const values = {}
+
+  if (!partial) {
+    const provider = validateProviderField(body.provider, errors)
+    if (provider) {
+      values.provider = provider.id
+      const modelId = validateStrictModelId(body.modelId, provider, errors)
+      if (modelId) values.modelId = modelId
+    }
+    if (typeof body.credentialId !== 'string' || !MODEL_POOL_ID_PATTERN.test(body.credentialId)) {
+      errors.credentialId = 'Choose a saved provider credential.'
+    } else {
+      values.credentialId = body.credentialId
+    }
+  }
+
+  if (body.displayName !== undefined) {
+    if (typeof body.displayName !== 'string') {
+      errors.displayName = 'Enter a display name as text.'
+    } else if (body.displayName.length > 80) {
+      errors.displayName = 'Keep the display name under 80 characters.'
+    } else if (/[\u0000-\u001f\u007f]/.test(body.displayName)) {
+      errors.displayName = 'The display name must not contain control characters.'
+    } else {
+      values.displayName = body.displayName.trim()
+    }
+  }
+  if (body.enabled !== undefined) {
+    if (typeof body.enabled !== 'boolean') {
+      errors.enabled = 'Enabled must be true or false.'
+    } else {
+      values.enabled = body.enabled
+    }
+  }
+  if (body.priority !== undefined) {
+    if (!Number.isInteger(body.priority) || body.priority < 0 || body.priority > 9999) {
+      errors.priority = 'Priority must be a whole number between 0 and 9999.'
+    } else {
+      values.priority = body.priority
+    }
+  }
+  if (body.tags !== undefined) {
+    const tags = validateTagsField(body.tags, errors)
+    if (tags) values.tags = tags
+  }
+
+  if (hasErrors(errors)) return { errors }
+  return { values, errors: {} }
+}
+
+export function validateAgentRoutingBody(body) {
+  if (!isRecord(body)) {
+    return { errors: { _form: 'Request body must be a JSON object.' } }
+  }
+  if (!hasOnlyKeys(body, ['maxAttempts', 'fallbackAcrossTags', 'attemptTimeoutSeconds'])) {
+    return { errors: { _form: 'Request body contains an unsupported field.' } }
+  }
+  if (Object.keys(body).length === 0) {
+    return { errors: { _form: 'Provide at least one routing setting.' } }
+  }
+  const errors = {}
+  const values = {}
+  if (body.maxAttempts !== undefined) {
+    if (
+      !Number.isInteger(body.maxAttempts) ||
+      body.maxAttempts < 1 ||
+      body.maxAttempts > MAX_ATTEMPTS_LIMIT
+    ) {
+      errors.maxAttempts = `Choose between 1 and ${MAX_ATTEMPTS_LIMIT} attempts.`
+    } else {
+      values.maxAttempts = body.maxAttempts
+    }
+  }
+  if (body.fallbackAcrossTags !== undefined) {
+    if (typeof body.fallbackAcrossTags !== 'boolean') {
+      errors.fallbackAcrossTags = 'Fallback across capability tags must be true or false.'
+    } else {
+      values.fallbackAcrossTags = body.fallbackAcrossTags
+    }
+  }
+  if (body.attemptTimeoutSeconds !== undefined) {
+    if (
+      !Number.isInteger(body.attemptTimeoutSeconds) ||
+      body.attemptTimeoutSeconds < MIN_ATTEMPT_TIMEOUT_SECONDS ||
+      body.attemptTimeoutSeconds > MAX_ATTEMPT_TIMEOUT_SECONDS
+    ) {
+      errors.attemptTimeoutSeconds = `Timeout must be a whole number of seconds between ${MIN_ATTEMPT_TIMEOUT_SECONDS} and ${MAX_ATTEMPT_TIMEOUT_SECONDS}.`
+    } else {
+      values.attemptTimeoutSeconds = body.attemptTimeoutSeconds
+    }
+  }
+  if (hasErrors(errors)) return { errors }
+  return { values, errors: {} }
 }
 
 export function isLegacyDemoRecord(value) {

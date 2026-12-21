@@ -5,10 +5,16 @@
 // SQLite-backed store (createExecutionStore in server/db.mjs) and a GitHub
 // provider adapter; the Worker wires its own D1-backed store.
 
+import { buildRoutingPlan } from './model-router.mjs'
+
 const CALLBACK_STATUSES = ['running', 'completed', 'failed', 'cancelled']
 const LOG_LEVELS = ['info', 'success', 'warning', 'error']
 const TEST_OUTCOMES = ['passed', 'failed', 'skipped']
 const FILE_CHANGES = ['added', 'modified', 'deleted']
+const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,219}$/
+const PROVIDER_ID_PATTERN = /^[a-z0-9_-]{1,40}$/
+const ATTEMPT_OUTCOMES = ['succeeded', 'failed', 'skipped', 'planned']
+const ATTEMPT_REASON_PATTERN = /^[A-Za-z0-9_.:-]{1,80}$/
 
 export class ExecutionRunnerError extends Error {
   constructor(code, message, status = 409) {
@@ -115,6 +121,76 @@ function validateChangedFile(file, index) {
   }
 }
 
+function validateModelRouting(routing) {
+  if (!isRecord(routing)) {
+    throw new ExecutionRunnerError('invalid_callback', 'modelRouting must be an object.')
+  }
+  if (!hasOnlyKeys(routing, ['selectedModel', 'attempts'])) {
+    throw new ExecutionRunnerError(
+      'invalid_callback',
+      'modelRouting contains an unsupported field.',
+    )
+  }
+  if (
+    routing.selectedModel !== null &&
+    routing.selectedModel !== undefined &&
+    (typeof routing.selectedModel !== 'string' ||
+      !MODEL_ID_PATTERN.test(routing.selectedModel))
+  ) {
+    throw new ExecutionRunnerError('invalid_callback', 'modelRouting.selectedModel is invalid.')
+  }
+  if (!Array.isArray(routing.attempts) || routing.attempts.length > 10) {
+    throw new ExecutionRunnerError(
+      'invalid_callback',
+      'modelRouting.attempts must be an array of at most 10 attempts.',
+    )
+  }
+  routing.attempts.forEach((attempt, index) => {
+    if (!isRecord(attempt)) {
+      throw new ExecutionRunnerError(
+        'invalid_callback',
+        `modelRouting attempt ${index} must be an object.`,
+      )
+    }
+    if (!hasOnlyKeys(attempt, ['modelId', 'provider', 'outcome', 'reason'])) {
+      throw new ExecutionRunnerError(
+        'invalid_callback',
+        `modelRouting attempt ${index} contains an unsupported field.`,
+      )
+    }
+    if (typeof attempt.modelId !== 'string' || !MODEL_ID_PATTERN.test(attempt.modelId)) {
+      throw new ExecutionRunnerError(
+        'invalid_callback',
+        `modelRouting attempt ${index} has an invalid modelId.`,
+      )
+    }
+    if (
+      typeof attempt.provider !== 'string' ||
+      !PROVIDER_ID_PATTERN.test(attempt.provider)
+    ) {
+      throw new ExecutionRunnerError(
+        'invalid_callback',
+        `modelRouting attempt ${index} has an invalid provider.`,
+      )
+    }
+    if (!ATTEMPT_OUTCOMES.includes(attempt.outcome)) {
+      throw new ExecutionRunnerError(
+        'invalid_callback',
+        `modelRouting attempt ${index} has an invalid outcome.`,
+      )
+    }
+    if (
+      attempt.reason !== undefined &&
+      (typeof attempt.reason !== 'string' || !ATTEMPT_REASON_PATTERN.test(attempt.reason))
+    ) {
+      throw new ExecutionRunnerError(
+        'invalid_callback',
+        `modelRouting attempt ${index} has an invalid reason.`,
+      )
+    }
+  })
+}
+
 export function validateExecutionCallbackPayload(payload) {
   if (!isRecord(payload)) {
     throw new ExecutionRunnerError('invalid_callback', 'Execution callback payload must be an object.')
@@ -130,6 +206,7 @@ export function validateExecutionCallbackPayload(payload) {
     'error',
     'nonce',
     'runUrl',
+    'modelRouting',
   ]
   for (const key of Object.keys(payload)) {
     if (!allowed.includes(key)) {
@@ -188,6 +265,9 @@ export function validateExecutionCallbackPayload(payload) {
       'runUrl must be an https URL.',
     )
   }
+  if (payload.modelRouting !== undefined) {
+    validateModelRouting(payload.modelRouting)
+  }
 }
 
 export async function startTaskRun(store, github, taskId) {
@@ -231,6 +311,32 @@ export async function startTaskRun(store, github, taskId) {
     )
   }
 
+  // Custom stores without model pool support keep the legacy dispatch shape.
+  let routingPlan = null
+  if (typeof store.listAgentModels === 'function') {
+    const routing =
+      typeof store.getAgentRouting === 'function' ? await store.getAgentRouting() : null
+    const models = await store.listAgentModels()
+    const credentials =
+      typeof store.listModelCredentials === 'function' ? await store.listModelCredentials() : []
+    const legacyConfig =
+      typeof store.getAgentConfig === 'function' ? await store.getAgentConfig() : null
+    routingPlan = buildRoutingPlan({
+      models,
+      credentials,
+      routing,
+      prompt: task.prompt,
+      legacyConfig,
+    })
+    if (routingPlan.attempts.length === 0) {
+      throw new ExecutionRunnerError(
+        'model_pool_empty',
+        'No enabled model with a saved provider API key is available. Add a provider key and at least one enabled model in API keys.',
+        409,
+      )
+    }
+  }
+
   const now = nowIso()
   const run = {
     id: createId('run'),
@@ -245,11 +351,30 @@ export async function startTaskRun(store, github, taskId) {
   }
   await store.insertExecutionRun(run)
 
+  if (routingPlan && typeof store.setExecutionRunRouting === 'function') {
+    await store.setExecutionRunRouting(run.id, {
+      selectedModel: null,
+      attempts: routingPlan.attempts.map((attempt) => ({
+        modelId: attempt.modelId,
+        provider: attempt.provider,
+        outcome: 'planned',
+        reason: attempt.reason,
+      })),
+    })
+  }
+
   const inputs = {
     task_id: task.id,
     run_id: run.id,
     branch: task.branchName,
     prompt: task.prompt,
+  }
+  if (routingPlan) {
+    inputs.model_plan = JSON.stringify({
+      attempts: routingPlan.attempts,
+      maxAttempts: routingPlan.maxAttempts,
+      timeoutSeconds: routingPlan.timeoutSeconds,
+    })
   }
   // GitHub rejects an empty value for a required dispatch input, so the
   // optional checks command is only sent when the project defines one.
@@ -319,6 +444,10 @@ export async function startTaskRun(store, github, taskId) {
     updatedAt: run.updatedAt,
     runUrl: run.runUrl,
   })
+  const planNote =
+    routingPlan && routingPlan.attempts.length > 0
+      ? ` Planned model order: ${routingPlan.attempts.map((attempt) => attempt.modelId).join(' -> ')}.`
+      : ''
   await store.setTaskResult(task.id, {
     status: 'running',
     updatedAt: now,
@@ -328,9 +457,11 @@ export async function startTaskRun(store, github, taskId) {
         id: createId('log'),
         at: now,
         level: 'info',
-        message: run.runUrl
-          ? `Task started for ${project.name}. Waiting for the GitHub Actions workflow.`
-          : `Task dispatched for ${project.name}. The workflow run link appears when GitHub reports it.`,
+        message:
+          (run.runUrl
+            ? `Task started for ${project.name}. Waiting for the GitHub Actions workflow.`
+            : `Task dispatched for ${project.name}. The workflow run link appears when GitHub reports it.`) +
+          planNote,
       },
     ],
   })
@@ -414,6 +545,9 @@ export async function applyExecutionCallback(store, payload) {
     pullRequest: payload.pullRequest !== undefined ? payload.pullRequest : run.pullRequest,
   }
   await store.updateExecutionRun(run.id, runPatch)
+  if (payload.modelRouting && typeof store.setExecutionRunRouting === 'function') {
+    await store.setExecutionRunRouting(run.id, payload.modelRouting)
+  }
 
   return { task: await store.getTask(task.id) }
 }

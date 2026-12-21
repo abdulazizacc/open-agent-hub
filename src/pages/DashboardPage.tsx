@@ -16,7 +16,7 @@ export default function DashboardPage() {
     .slice(0, 5)
   const projectById = new Map(projects.map((project) => [project.id, project]))
   const providerConfigured = useGitHubActionsConfigured()
-  const agentConfigured = agentProvider.isConfigured()
+  const agentConfigured = providerConfigured && agentProvider.isConfigured()
 
   return (
     <div className="page">
@@ -70,8 +70,8 @@ export default function DashboardPage() {
               <p className="connection-title">Agent provider</p>
               <p className="muted small">
                 {agentConfigured
-                  ? agentProvider.label
-                  : 'Configured inside the GitHub Actions workflow through repository secrets.'}
+                  ? `${agentProvider.label} · models are chosen from the hub's model pool.`
+                  : 'Runs inside the GitHub Actions workflow once remote execution is connected.'}
               </p>
             </div>
             <span className="badge">{agentConfigured ? 'Connected' : 'Not connected'}</span>
@@ -92,7 +92,7 @@ export default function DashboardPage() {
         {recentTasks.length === 0 ? (
           <EmptyState
             title="No tasks yet"
-            description="Create a task for one of your registered projects. It is saved to your private server and stays queued until a runner and agent provider are connected."
+            description="Create a task for one of your registered projects. It is saved to your private server and stays queued until GitHub Actions execution is connected."
             action={
               projects.length > 0 ? (
                 <Link className="button primary" to="/tasks/new">

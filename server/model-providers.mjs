@@ -1,11 +1,12 @@
-// Provider registry for the execution engine.
+// Provider registry for the model pool and execution engine.
 //
-// The hub never stores model API keys. Saving a provider key writes it to the
-// matching GitHub Actions secret (write-only) and writes the active model to
-// OPEN_AGENT_HUB_MODEL_CONFIG so the workflow can map the model prefix to the
-// provider's environment variables.
+// The hub never stores raw model API keys. Saving a provider key writes it to
+// the matching GitHub Actions secret (write-only); the model pool keeps only
+// metadata and masked hints, and dispatches non-secret routing plans.
 
 export const MODEL_CONFIG_SECRET_NAME = 'OPEN_AGENT_HUB_MODEL_CONFIG'
+export const MAX_CREDENTIAL_SLOTS = 3
+export const MIN_CREDENTIAL_SLOT = 1
 
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,219}$/
 
@@ -55,7 +56,30 @@ export function publicModelProvider(provider) {
     defaultModel: provider.defaultModel,
     envNames: [...provider.envNames],
     keyHint: provider.keyHint,
+    maxCredentials: MAX_CREDENTIAL_SLOTS,
   }
+}
+
+/**
+ * GitHub Actions secret name for a provider credential slot. Slot 1 keeps the
+ * original secret name for compatibility; extra slots add a numeric suffix.
+ */
+export function secretNameForSlot(providerOrId, slot) {
+  const provider =
+    typeof providerOrId === 'string' ? getModelProvider(providerOrId) : providerOrId
+  if (!provider) return null
+  if (!Number.isInteger(slot) || slot < MIN_CREDENTIAL_SLOT || slot > MAX_CREDENTIAL_SLOTS) {
+    return null
+  }
+  return slot === 1 ? provider.secretName : `${provider.secretName}_${slot}`
+}
+
+export function isValidCredentialSlot(slot) {
+  return (
+    Number.isInteger(slot) &&
+    slot >= MIN_CREDENTIAL_SLOT &&
+    slot <= MAX_CREDENTIAL_SLOTS
+  )
 }
 
 export function listModelProviders() {

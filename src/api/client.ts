@@ -1,10 +1,15 @@
 import type {
+  AgentRoutingSettings,
   GitHubConnection,
   GitHubRepository,
   GitHubStatus,
   HubData,
   ModelKeySaveResponse,
   ModelKeyStatusResponse,
+  ModelPoolCredentialSaveResponse,
+  ModelPoolModelResponse,
+  ModelPoolStatusResponse,
+  ModelPoolTestResponse,
   NewProjectInput,
   NewTaskInput,
   Project,
@@ -46,7 +51,7 @@ export class ApiError extends Error {
   }
 }
 
-type Method = 'GET' | 'POST' | 'PATCH' | 'DELETE'
+type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
 
 interface RequestOptions {
   method?: Method
@@ -300,6 +305,79 @@ export const api = {
     apiKey?: string
   }): Promise<ModelKeySaveResponse> {
     return request<ModelKeySaveResponse>('/api/github/model-key', {
+      method: 'POST',
+      body: input,
+    })
+  },
+  async getModelPoolStatus(): Promise<ModelPoolStatusResponse> {
+    return request<ModelPoolStatusResponse>('/api/github/model-pool')
+  },
+  async saveModelCredential(input: {
+    provider: string
+    slot?: number
+    label?: string
+    apiKey: string
+  }): Promise<ModelPoolCredentialSaveResponse> {
+    return request<ModelPoolCredentialSaveResponse>('/api/github/model-pool/credentials', {
+      method: 'POST',
+      body: input,
+    })
+  },
+  async saveAgentModel(input: {
+    provider: string
+    modelId: string
+    displayName?: string
+    credentialId: string
+    enabled?: boolean
+    priority?: number
+    tags?: string[]
+  }): Promise<ModelPoolModelResponse> {
+    return request<ModelPoolModelResponse>('/api/github/model-pool/models', {
+      method: 'POST',
+      body: input,
+    })
+  },
+  async updateAgentModel(
+    id: string,
+    patch: {
+      displayName?: string
+      enabled?: boolean
+      priority?: number
+      tags?: string[]
+    },
+  ): Promise<ModelPoolModelResponse> {
+    return request<ModelPoolModelResponse>(
+      `/api/github/model-pool/models/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: patch,
+      },
+    )
+  },
+  async deleteAgentModel(id: string): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(
+      `/api/github/model-pool/models/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    )
+  },
+  async saveAgentRouting(input: {
+    maxAttempts?: number
+    fallbackAcrossTags?: boolean
+    attemptTimeoutSeconds?: number
+  }): Promise<{ routing: AgentRoutingSettings }> {
+    return request<{ routing: AgentRoutingSettings }>('/api/github/model-pool/routing', {
+      method: 'PUT',
+      body: input,
+    })
+  },
+  async testModelConnection(input: {
+    provider: string
+    model: string
+    apiKey: string
+    credentialId?: string
+    modelEntryId?: string
+  }): Promise<ModelPoolTestResponse> {
+    return request<ModelPoolTestResponse>('/api/github/model-pool/test', {
       method: 'POST',
       body: input,
     })

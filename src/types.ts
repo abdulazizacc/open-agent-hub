@@ -68,6 +68,7 @@ export interface Task {
   pullRequest?: PullRequestInfo
   approvalNote?: string
   errorMessage?: string
+  modelRouting?: TaskModelRouting
 }
 
 export interface HubData {
@@ -125,6 +126,7 @@ export interface ModelProviderInfo {
   defaultModel: string
   envNames: string[]
   keyHint: string
+  maxCredentials?: number
 }
 
 export interface ModelKeyProviderStatus extends ModelProviderInfo {
@@ -174,4 +176,111 @@ export interface ModelKeySaveResponse {
   keySavedRequested: boolean
   config: AgentModelConfig | null
   results: ModelKeySaveProjectResult[]
+}
+
+export type ModelValidationStatus = 'unknown' | 'valid' | 'invalid'
+
+export interface ModelCredentialInfo {
+  id: string
+  provider: string
+  label: string
+  slot: number
+  secretName: string
+  keyHint: string
+  validationStatus: ModelValidationStatus
+  validationMessage?: string
+  validatedAt?: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface AgentModelEntry {
+  id: string
+  provider: string
+  modelId: string
+  displayName: string
+  credentialId: string
+  enabled: boolean
+  priority: number
+  tags: string[]
+  validationStatus: ModelValidationStatus
+  validationMessage?: string
+  validatedAt?: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface AgentRoutingSettings {
+  maxAttempts: number
+  fallbackAcrossTags: boolean
+  attemptTimeoutSeconds: number
+  updatedAt?: string
+}
+
+export interface ModelPoolProjectCredentialStatus {
+  credentialId: string
+  provider: string
+  secretName: string
+  configured: boolean
+  updatedAt?: string
+  error?: ModelKeyProjectError
+}
+
+export interface ModelPoolProjectStatus {
+  projectId: string
+  projectName: string
+  repositoryUrl: string
+  credentials: ModelPoolProjectCredentialStatus[]
+  error?: ModelKeyProjectError
+}
+
+export interface ModelPoolStatusResponse {
+  providers: ModelProviderInfo[]
+  credentials: ModelCredentialInfo[]
+  models: AgentModelEntry[]
+  routing: AgentRoutingSettings
+  projects: ModelPoolProjectStatus[]
+}
+
+export interface ModelPoolSaveResultItem {
+  projectId: string
+  projectName: string
+  repositoryUrl: string
+  provider: string
+  secretName: string
+  keySaved: boolean
+  ok: boolean
+  error?: ModelKeyProjectError
+}
+
+export interface ModelPoolCredentialSaveResponse {
+  stored: boolean
+  credential: ModelCredentialInfo | null
+  results: ModelPoolSaveResultItem[]
+}
+
+export interface ModelPoolModelResponse {
+  model: AgentModelEntry
+}
+
+export interface ModelPoolTestResponse {
+  ok: boolean
+  code: string
+  temporary: boolean
+  message: string
+  checkedAt: string
+  provider?: string
+  model?: string
+}
+
+export interface TaskRoutingAttempt {
+  modelId: string
+  provider: string
+  outcome: 'succeeded' | 'failed' | 'skipped' | 'planned'
+  reason?: string
+}
+
+export interface TaskModelRouting {
+  selectedModel: string | null
+  attempts: TaskRoutingAttempt[]
 }

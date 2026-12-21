@@ -26,6 +26,10 @@ on:
         required: false
         default: ''
         type: string
+      model_plan:
+        description: Non-secret JSON model routing plan
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -54,45 +58,81 @@ jobs:
           git config user.name "open-agent-hub[bot]"
           git config user.email "open-agent-hub[bot]@users.noreply.github.com"
 
-      - name: Check agent model configuration
+      - name: Validate model plan
         id: config
         env:
-          OPEN_AGENT_HUB_MODEL_CONFIGURED: ${{ secrets.OPEN_AGENT_HUB_MODEL_CONFIG }}
-          OPEN_AGENT_HUB_OPENROUTER_API_KEY: ${{ secrets.OPEN_AGENT_HUB_OPENROUTER_API_KEY }}
-          OPEN_AGENT_HUB_GEMINI_API_KEY: ${{ secrets.OPEN_AGENT_HUB_GEMINI_API_KEY }}
+          MODEL_PLAN: ${{ inputs.model_plan }}
         run: |
           set -euo pipefail
-          fail_config() {
-            printf '%s' "$1" > "$STATE_DIR/config-error"
-            echo "::error title=Open Agent Hub model configuration::$1"
-            exit 1
+          node <<'NODE'
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const stateDir = process.env.STATE_DIR
+          const fail = (message) => {
+            try {
+              fs.writeFileSync(path.join(stateDir, 'config-error'), message)
+            } catch {}
+            console.error(`::error title=Open Agent Hub model configuration::${message}`)
+            process.exit(1)
           }
-          model="${OPEN_AGENT_HUB_MODEL_CONFIGURED:-}"
-          if [ -z "$model" ]; then
-            fail_config "No active agent model is configured. Save an OpenRouter or Google Gemini API key in Open Agent Hub."
-          fi
-          case "$model" in
-            /*|*" "*|*"	"*|*$'\n'*)
-              fail_config "The active agent model must be a single provider/model string without spaces."
-              ;;
-          esac
-          provider="${model%%/*}"
-          case "$provider" in
-            openrouter)
-              if [ -z "$OPEN_AGENT_HUB_OPENROUTER_API_KEY" ]; then
-                fail_config "The model '$model' requires an OpenRouter API key saved in Open Agent Hub."
-              fi
-              ;;
-            google|gemini)
-              if [ -z "$OPEN_AGENT_HUB_GEMINI_API_KEY" ]; then
-                fail_config "The model '$model' requires a Google Gemini API key saved in Open Agent Hub."
-              fi
-              ;;
-            *)
-              fail_config "Unsupported model provider '$provider' in OPEN_AGENT_HUB_MODEL_CONFIG. Supported providers: openrouter, google/gemini. OpenCode Console is not supported as a provider."
-              ;;
-          esac
-          echo "OPEN_AGENT_HUB_EFFECTIVE_MODEL=$model" >> "$GITHUB_ENV"
+          const raw = process.env.MODEL_PLAN || ''
+          if (!raw) {
+            fail('No model routing plan was sent. Add an OpenRouter or Google Gemini API key and an enabled model in Open Agent Hub.')
+          }
+          if (raw.length > 20000) fail('The model routing plan is too large.')
+          let plan
+          try {
+            plan = JSON.parse(raw)
+          } catch {
+            fail('The model routing plan is not valid JSON.')
+          }
+          const attempts = Array.isArray(plan && plan.attempts) ? plan.attempts : []
+          if (attempts.length < 1) {
+            fail('No enabled model is available for this task. Add an OpenRouter or Google Gemini API key and an enabled model in Open Agent Hub.')
+          }
+          if (attempts.length > 5) fail('The model routing plan has too many attempts.')
+          const modelPattern = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,219}$/
+          const normalized = []
+          attempts.forEach((attempt, index) => {
+            if (!attempt || typeof attempt !== 'object') {
+              fail(`Model plan attempt ${index + 1} is invalid.`)
+            }
+            if (typeof attempt.modelId !== 'string' || !modelPattern.test(attempt.modelId)) {
+              fail(`Model plan attempt ${index + 1} has an invalid model id.`)
+            }
+            const provider = attempt.provider
+            if (provider !== 'openrouter' && provider !== 'gemini') {
+              fail(`Unsupported model provider '${String(provider).slice(0, 40)}' in the model plan. Supported providers: openrouter, google/gemini. OpenCode Console is not supported as a provider.`)
+            }
+            if (!Number.isInteger(attempt.slot) || attempt.slot < 1 || attempt.slot > 3) {
+              fail(`Model plan attempt ${index + 1} has an invalid credential slot.`)
+            }
+            if (provider === 'openrouter' && !attempt.modelId.startsWith('openrouter/')) {
+              fail(`Model plan attempt ${index + 1} does not match its provider.`)
+            }
+            if (provider === 'gemini' && !/^(google|gemini)\//.test(attempt.modelId)) {
+              fail(`Model plan attempt ${index + 1} does not match its provider.`)
+            }
+            normalized.push({
+              modelId: attempt.modelId,
+              provider,
+              slot: attempt.slot,
+              displayName: typeof attempt.displayName === 'string' ? attempt.displayName.slice(0, 120) : attempt.modelId,
+              reason: typeof attempt.reason === 'string' ? attempt.reason.slice(0, 120) : 'priority order',
+            })
+          })
+          const maxAttempts = Number.isInteger(plan.maxAttempts)
+            ? Math.min(normalized.length, Math.max(1, plan.maxAttempts))
+            : normalized.length
+          const timeoutSeconds = Number.isInteger(plan.timeoutSeconds)
+            ? Math.min(3600, Math.max(30, plan.timeoutSeconds))
+            : 1800
+          fs.writeFileSync(
+            path.join(stateDir, 'model-plan.json'),
+            JSON.stringify({ attempts: normalized.slice(0, maxAttempts), timeoutSeconds }),
+          )
+          console.log(`Model plan validated: ${normalized.slice(0, maxAttempts).map((attempt) => attempt.modelId).join(' -> ')}.`)
+          NODE
 
       - name: Install OpenCode CLI
         id: install_agent
@@ -101,51 +141,207 @@ jobs:
       - name: Run agent
         id: agent
         env:
-          OPEN_AGENT_HUB_OPENROUTER_API_KEY: ${{ secrets.OPEN_AGENT_HUB_OPENROUTER_API_KEY }}
-          OPEN_AGENT_HUB_GEMINI_API_KEY: ${{ secrets.OPEN_AGENT_HUB_GEMINI_API_KEY }}
           TASK_PROMPT: ${{ inputs.prompt }}
+          OPEN_AGENT_HUB_OPENROUTER_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_OPENROUTER_API_KEY }}
+          OPEN_AGENT_HUB_OPENROUTER_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_OPENROUTER_API_KEY_2 }}
+          OPEN_AGENT_HUB_OPENROUTER_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_OPENROUTER_API_KEY_3 }}
+          OPEN_AGENT_HUB_GEMINI_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_GEMINI_API_KEY }}
+          OPEN_AGENT_HUB_GEMINI_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_GEMINI_API_KEY_2 }}
+          OPEN_AGENT_HUB_GEMINI_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_GEMINI_API_KEY_3 }}
         run: |
           set -euo pipefail
-          model="${OPEN_AGENT_HUB_EFFECTIVE_MODEL:?The agent model is not configured.}"
-          provider="${model%%/*}"
-          case "$provider" in
-            openrouter)
-              if [ -z "$OPEN_AGENT_HUB_OPENROUTER_API_KEY" ]; then
-                echo "The model '$model' requires an OpenRouter API key saved in Open Agent Hub." >&2
-                exit 1
-              fi
-              export OPENROUTER_API_KEY="$OPEN_AGENT_HUB_OPENROUTER_API_KEY"
-              ;;
-            google|gemini)
-              if [ -z "$OPEN_AGENT_HUB_GEMINI_API_KEY" ]; then
-                echo "The model '$model' requires a Google Gemini API key saved in Open Agent Hub." >&2
-                exit 1
-              fi
-              export GEMINI_API_KEY="$OPEN_AGENT_HUB_GEMINI_API_KEY"
-              export GOOGLE_GENERATIVE_AI_API_KEY="$OPEN_AGENT_HUB_GEMINI_API_KEY"
-              export GOOGLE_API_KEY="$OPEN_AGENT_HUB_GEMINI_API_KEY"
-              ;;
-            *)
-              echo "Unsupported model provider '$provider'." >&2
-              exit 1
-              ;;
-          esac
-          unset OPEN_AGENT_HUB_OPENROUTER_API_KEY OPEN_AGENT_HUB_GEMINI_API_KEY
-          LOG_FILE="$STATE_DIR/agent.log"
-          set +e
-          opencode run --standalone --auto --model "$model" -- "$TASK_PROMPT" 2>&1 | tee "$LOG_FILE"
-          agent_code=${PIPESTATUS[0]}
-          set -e
-          if [ "$agent_code" -ne 0 ]; then
-            if grep -Eqi "authentication_error|AuthenticationError|invalid api key|invalid_api_key|API key not valid|Unauthorized|insufficient credits|quota exceeded|401|403" "$LOG_FILE"; then
-              message="The model provider rejected the saved API key or its credits. Save a valid $provider API key in Open Agent Hub."
-            else
-              message="The agent step failed. Open the Actions run logs for details."
-            fi
-            printf '%s' "$message" > "$STATE_DIR/agent-error"
-            echo "::error title=Open Agent Hub agent run failed::$message"
-            exit "$agent_code"
-          fi
+          node <<'NODE'
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const { spawn } = require('node:child_process')
+
+          const stateDir = process.env.STATE_DIR
+          const plan = JSON.parse(fs.readFileSync(path.join(stateDir, 'model-plan.json'), 'utf8'))
+          const prompt = process.env.TASK_PROMPT || ''
+          const timeoutMs = plan.timeoutSeconds * 1000
+          const attempts = []
+          const RETRYABLE = new Set(['rate_limit', 'transient', 'timeout', 'model_unavailable', 'missing_key'])
+          const providerSecrets = {
+            openrouter: {
+              label: 'OpenRouter',
+              keys: [
+                'OPEN_AGENT_HUB_OPENROUTER_API_KEY_1',
+                'OPEN_AGENT_HUB_OPENROUTER_API_KEY_2',
+                'OPEN_AGENT_HUB_OPENROUTER_API_KEY_3',
+              ],
+              names: ['OPENROUTER_API_KEY'],
+            },
+            gemini: {
+              label: 'Google Gemini',
+              keys: [
+                'OPEN_AGENT_HUB_GEMINI_API_KEY_1',
+                'OPEN_AGENT_HUB_GEMINI_API_KEY_2',
+                'OPEN_AGENT_HUB_GEMINI_API_KEY_3',
+              ],
+              names: ['GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'GOOGLE_API_KEY'],
+            },
+          }
+          const baseEnv = { ...process.env }
+          for (const key of Object.keys(baseEnv)) {
+            if (
+              key.startsWith('OPEN_AGENT_HUB_') ||
+              key === 'TASK_PROMPT' ||
+              key === 'GITHUB_TOKEN' ||
+              key === 'GH_TOKEN' ||
+              key === 'CALLBACK_SECRET'
+            ) {
+              delete baseEnv[key]
+            }
+          }
+          const writeAttempts = () => {
+            fs.writeFileSync(path.join(stateDir, 'agent-attempts.json'), JSON.stringify(attempts))
+          }
+          const failState = (message) => {
+            fs.writeFileSync(path.join(stateDir, 'agent-error'), message)
+            console.error(`::error title=Open Agent Hub agent run failed::${message}`)
+            process.exitCode = 1
+          }
+          const classify = (text, timedOut, code) => {
+            if (timedOut || code === 124) return 'timeout'
+            if (/(invalid[_ ]?api[_ ]?key|api key (?:not valid|is invalid|was rejected)|incorrect api key|authentication[_ ]?error|authentication failed|unauthori[sz]ed|\b401\b|\b403\b|insufficient[_ ]?(?:credits|quota)|insufficient balance|billing)/i.test(text)) return 'authentication'
+            if (/(model[^\n]{0,60}(?:not found|does not exist|not available|unavailable|not supported|unsupported)|unknown model|invalid model|\b404\b)/i.test(text)) return 'model_unavailable'
+            if (/(rate.?limit|too many requests|\b429\b|resource[_ ]?exhausted|quota exceeded|requests per minute|tokens per minute)/i.test(text)) return 'rate_limit'
+            if (/(service unavailable|overloaded|temporarily unavailable|try again later|backend error|internal server error|\b500\b|\b502\b|\b503\b|\b504\b|timed? ?out|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|socket hang up|network error|fetch failed)/i.test(text)) return 'transient'
+            if (/(context length|maximum context|context window|too many tokens|bad request|\b400\b|invalid (?:request|argument|input)|validation failed)/i.test(text)) return 'user_input'
+            return 'agent_error'
+          }
+          const runAttempt = (attempt, index) =>
+            new Promise((resolve) => {
+              const secret = providerSecrets[attempt.provider]
+              const apiKey = process.env[secret.keys[attempt.slot - 1]] || ''
+              if (!apiKey) {
+                resolve({ ok: false, missingKey: true, label: secret.label })
+                return
+              }
+              const childEnv = { ...baseEnv }
+              for (const name of secret.names) childEnv[name] = apiKey
+              console.log(`::notice title=Open Agent Hub model attempt ${index + 1}::Trying ${attempt.modelId}${attempt.reason ? ` (${attempt.reason})` : ''}.`)
+              const child = spawn(
+                'opencode',
+                ['run', '--standalone', '--auto', '--model', attempt.modelId, '--', prompt],
+                {
+                  env: childEnv,
+                  stdio: ['ignore', 'pipe', 'pipe'],
+                  detached: process.platform !== 'win32',
+                },
+              )
+              let output = ''
+              const append = (chunk, target) => {
+                const text = chunk.toString()
+                target.write(text)
+                output = (output + text).slice(-65536)
+              }
+              child.stdout.on('data', (chunk) => append(chunk, process.stdout))
+              child.stderr.on('data', (chunk) => append(chunk, process.stderr))
+              let timedOut = false
+              let killTimer = null
+              const timer = setTimeout(() => {
+                timedOut = true
+                try {
+                  if (process.platform === 'win32') child.kill('SIGTERM')
+                  else process.kill(-child.pid, 'SIGTERM')
+                } catch {}
+                killTimer = setTimeout(() => {
+                  try {
+                    if (process.platform === 'win32') child.kill('SIGKILL')
+                    else process.kill(-child.pid, 'SIGKILL')
+                  } catch {}
+                }, 10000)
+              }, timeoutMs)
+              child.on('error', (error) => {
+                clearTimeout(timer)
+                if (killTimer) clearTimeout(killTimer)
+                resolve({ ok: false, output: `${output}\n${error.message}`, code: 127, timedOut })
+              })
+              child.on('close', (code) => {
+                clearTimeout(timer)
+                if (killTimer) clearTimeout(killTimer)
+                resolve({ ok: code === 0 && !timedOut, output, code: code ?? 1, timedOut })
+              })
+            })
+          ;(async () => {
+            for (let index = 0; index < plan.attempts.length; index += 1) {
+              const attempt = plan.attempts[index]
+              const result = await runAttempt(attempt, index)
+              if (result.missingKey) {
+                attempts.push({
+                  modelId: attempt.modelId,
+                  provider: attempt.provider,
+                  outcome: 'failed',
+                  reason: 'missing_key',
+                })
+                writeAttempts()
+                if (index < plan.attempts.length - 1) {
+                  console.log(
+                    `::warning title=Open Agent Hub model fallback::${attempt.modelId} needs a ${result.label} API key saved for this project; trying the next configured model.`,
+                  )
+                  continue
+                }
+                const summary = attempts.map((entry) => `${entry.modelId} (${entry.reason})`).join('; ')
+                failState(
+                  `No configured model could run: ${summary}. Save the required provider API key for this project in Open Agent Hub or enable another model.`,
+                )
+                return
+              }
+              if (result.ok) {
+                attempts.push({
+                  modelId: attempt.modelId,
+                  provider: attempt.provider,
+                  outcome: 'succeeded',
+                  reason: 'completed',
+                })
+                writeAttempts()
+                fs.writeFileSync(path.join(stateDir, 'agent-selected-model'), attempt.modelId)
+                console.log(
+                  `::notice title=Open Agent Hub model selected::${attempt.modelId} succeeded on attempt ${index + 1} of ${plan.attempts.length}.`,
+                )
+                return
+              }
+              const reason = classify(result.output, result.timedOut, result.code)
+              attempts.push({
+                modelId: attempt.modelId,
+                provider: attempt.provider,
+                outcome: 'failed',
+                reason,
+              })
+              writeAttempts()
+              if (RETRYABLE.has(reason) && index < plan.attempts.length - 1) {
+                console.log(
+                  `::warning title=Open Agent Hub model fallback::${attempt.modelId} failed (${reason}); trying the next configured model.`,
+                )
+                continue
+              }
+              if (RETRYABLE.has(reason)) {
+                const summary = attempts.map((entry) => `${entry.modelId} (${entry.reason})`).join('; ')
+                failState(`All configured model attempts failed: ${summary}.`)
+                return
+              }
+              if (reason === 'authentication') {
+                failState(
+                  `The model provider rejected the saved API key or its credits for '${attempt.modelId}'. Save a valid API key in Open Agent Hub.`,
+                )
+              } else if (reason === 'user_input') {
+                failState(
+                  `The model '${attempt.modelId}' rejected the task input. Fix the request or task prompt and retry.`,
+                )
+              } else {
+                failState(
+                  `The agent run failed with model '${attempt.modelId}'. Open the Actions run logs for details.`,
+                )
+              }
+              return
+            }
+          })().catch((error) => {
+            failState(
+              `The agent runner failed: ${error && error.message ? error.message : 'unknown error'}`,
+            )
+          })
+          NODE
 
       - name: Run checks
         id: checks
@@ -290,6 +486,59 @@ jobs:
           } else if (agentOutcome === 'cancelled') addLog('agent', 'warning', 'Agent run was cancelled.')
           else addLog('agent', 'info', 'Agent run did not execute because an earlier step failed.')
 
+          let modelRouting
+          try {
+            const attemptsRaw = readState('agent-attempts.json')
+            if (attemptsRaw) {
+              const parsed = JSON.parse(attemptsRaw)
+              if (Array.isArray(parsed)) {
+                const selectedModel = readState('agent-selected-model') || null
+                modelRouting = {
+                  selectedModel,
+                  attempts: parsed
+                    .filter((entry) => entry && typeof entry.modelId === 'string')
+                    .slice(0, 10)
+                    .map((entry) => ({
+                      modelId: entry.modelId,
+                      provider: entry.provider,
+                      outcome:
+                        entry.outcome === 'succeeded'
+                          ? 'succeeded'
+                          : entry.outcome === 'skipped'
+                            ? 'skipped'
+                            : 'failed',
+                      ...(typeof entry.reason === 'string' &&
+                      /^[A-Za-z0-9_.:-]{1,80}$/.test(entry.reason)
+                        ? { reason: entry.reason }
+                        : {}),
+                    })),
+                }
+                modelRouting.attempts.forEach((attempt, index) => {
+                  if (attempt.outcome === 'succeeded') {
+                    addLog(
+                      `model_attempt_${index}`,
+                      'success',
+                      `Model ${attempt.modelId} succeeded on attempt ${index + 1}.`,
+                    )
+                  } else {
+                    addLog(
+                      `model_attempt_${index}`,
+                      index === modelRouting.attempts.length - 1 ? 'error' : 'warning',
+                      `Model ${attempt.modelId} attempt ${index + 1} failed (${attempt.reason || 'agent_error'}).`,
+                    )
+                  }
+                })
+                if (modelRouting.attempts.length > 1 && selectedModel) {
+                  addLog(
+                    'model_fallback',
+                    'info',
+                    `Fallback succeeded with ${selectedModel} after ${modelRouting.attempts.length - 1} failed attempt(s).`,
+                  )
+                }
+              }
+            }
+          } catch {}
+
           const tests = []
           const checksResult = readState('checks-result')
           const checksOutcome = process.env.CHECKS_OUTCOME
@@ -389,7 +638,7 @@ jobs:
               const configError = readState('config-error')
               reasons.push(
                 configError ||
-                  'The agent model configuration is invalid or the provider API key is missing. Save the provider API key in the hub.',
+                  'The agent model plan is invalid or a provider API key is missing. Save the provider API key in the hub.',
               )
             }
             if (process.env.INSTALL_OUTCOME === 'failure') reasons.push('Installing the OpenCode CLI failed.')
@@ -421,6 +670,7 @@ jobs:
             tests,
             changedFiles,
             ...(pullRequest ? { pullRequest } : {}),
+            ...(modelRouting ? { modelRouting } : {}),
             ...(error ? { error } : {}),
           }
           console.log(JSON.stringify(body))

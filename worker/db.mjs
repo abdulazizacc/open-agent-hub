@@ -1,3 +1,5 @@
+import { normalizeRouting } from '../server/model-router.mjs'
+
 function toProject(row) {
   return {
     id: row.id,
@@ -160,16 +162,39 @@ export async function listTasks(db) {
   const testsByTask = groupChildren(testRows.results, toTest)
   const filesByTask = groupChildren(fileRows.results, toChangedFile)
 
+  let routingRows = []
+  try {
+    const routingQuery = await db
+      .prepare(
+        `SELECT e.task_id, r.model_id, r.attempts_json
+         FROM execution_run_routing r
+         JOIN execution_runs e ON e.id = r.run_id
+         ORDER BY e.created_at ASC, e.rowid ASC`,
+      )
+      .all()
+    routingRows = routingQuery.results ?? []
+  } catch {
+    routingRows = []
+  }
+  const routingByTask = new Map()
+  for (const row of routingRows) {
+    routingByTask.set(row.task_id, {
+      selectedModel: row.model_id ?? null,
+      attempts: parseAttemptsJsonWorker(row.attempts_json),
+    })
+  }
+
   return (taskRows.results ?? []).map((row) => ({
     ...toTaskBase(row),
     logs: logsByTask.get(row.id) ?? [],
     tests: testsByTask.get(row.id) ?? [],
     changedFiles: filesByTask.get(row.id) ?? [],
+    ...(routingByTask.has(row.id) ? { modelRouting: routingByTask.get(row.id) } : {}),
   }))
 }
 
 export async function getTask(db, id) {
-  const [taskRows, logRows, testRows, fileRows] = await db.batch([
+  const [taskRows, logRows, testRows, fileRows, routingRows] = await db.batch([
     db.prepare('SELECT * FROM tasks WHERE id = ?').bind(id),
     db
       .prepare(
@@ -186,15 +211,44 @@ export async function getTask(db, id) {
         'SELECT path, change, additions, deletions FROM task_changed_files WHERE task_id = ? ORDER BY position ASC',
       )
       .bind(id),
+    db
+      .prepare(
+        `SELECT r.model_id, r.attempts_json
+         FROM execution_run_routing r
+         JOIN execution_runs e ON e.id = r.run_id
+         WHERE e.task_id = ?
+         ORDER BY e.created_at DESC, e.rowid DESC
+         LIMIT 1`,
+      )
+      .bind(id),
   ])
 
   const row = taskRows.results?.[0]
   if (!row) return null
+  const routingRow = routingRows.results?.[0]
   return {
     ...toTaskBase(row),
     logs: (logRows.results ?? []).map(toLog),
     tests: (testRows.results ?? []).map(toTest),
     changedFiles: (fileRows.results ?? []).map(toChangedFile),
+    ...(routingRow
+      ? {
+          modelRouting: {
+            selectedModel: routingRow.model_id ?? null,
+            attempts: parseAttemptsJsonWorker(routingRow.attempts_json),
+          },
+        }
+      : {}),
+  }
+}
+
+function parseAttemptsJsonWorker(value) {
+  if (typeof value !== 'string' || !value) return []
+  try {
+    const parsed = JSON.parse(value)
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
   }
 }
 
@@ -667,10 +721,301 @@ export async function setAgentConfig(db, config) {
     .run()
 }
 
+function toModelCredential(row) {
+  return {
+    id: row.id,
+    provider: row.provider,
+    slot: row.slot,
+    label: row.label,
+    keyHint: row.key_hint,
+    validationStatus: row.validation_status,
+    validationMessage: row.validation_message ?? null,
+    validatedAt: row.validated_at ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
+}
+
+function toAgentModel(row) {
+  let tags = []
+  try {
+    const parsed = JSON.parse(row.tags)
+    if (Array.isArray(parsed)) tags = parsed.filter((tag) => typeof tag === 'string')
+  } catch {
+    tags = []
+  }
+  return {
+    id: row.id,
+    provider: row.provider,
+    modelId: row.model_id,
+    displayName: row.display_name,
+    credentialId: row.credential_id,
+    enabled: Boolean(row.enabled),
+    priority: row.priority,
+    tags,
+    validationStatus: row.validation_status,
+    validationMessage: row.validation_message ?? null,
+    validatedAt: row.validated_at ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
+}
+
+export async function listModelCredentials(db) {
+  const { results } = await db
+    .prepare('SELECT * FROM model_credentials ORDER BY provider ASC, slot ASC')
+    .all()
+  return (results ?? []).map(toModelCredential)
+}
+
+export async function getModelCredential(db, id) {
+  const row = await db
+    .prepare('SELECT * FROM model_credentials WHERE id = ?')
+    .bind(id)
+    .first()
+  return row ? toModelCredential(row) : null
+}
+
+export async function insertModelCredential(db, credential) {
+  await db
+    .prepare(
+      `INSERT INTO model_credentials (
+         id, provider, slot, label, key_hint, validation_status, validation_message,
+         validated_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      credential.id,
+      credential.provider,
+      credential.slot,
+      credential.label,
+      credential.keyHint,
+      credential.validationStatus ?? 'unknown',
+      credential.validationMessage ?? null,
+      credential.validatedAt ?? null,
+      credential.createdAt,
+      credential.updatedAt,
+    )
+    .run()
+}
+
+export async function updateModelCredential(db, credential) {
+  await db
+    .prepare(
+      `UPDATE model_credentials
+       SET label = ?, key_hint = ?, validation_status = ?, validation_message = ?,
+           validated_at = ?, updated_at = ?
+       WHERE id = ?`,
+    )
+    .bind(
+      credential.label,
+      credential.keyHint,
+      credential.validationStatus ?? 'unknown',
+      credential.validationMessage ?? null,
+      credential.validatedAt ?? null,
+      credential.updatedAt,
+      credential.id,
+    )
+    .run()
+}
+
+export async function setModelCredentialValidation(db, id, result) {
+  await db
+    .prepare(
+      `UPDATE model_credentials
+       SET validation_status = ?, validation_message = ?, validated_at = ?, updated_at = ?
+       WHERE id = ?`,
+    )
+    .bind(
+      result.status,
+      result.message ?? null,
+      result.validatedAt ?? null,
+      result.updatedAt ?? result.validatedAt ?? new Date().toISOString(),
+      id,
+    )
+    .run()
+}
+
+export async function listAgentModels(db) {
+  const { results } = await db
+    .prepare('SELECT * FROM agent_models ORDER BY priority ASC, display_name ASC, created_at ASC')
+    .all()
+  return (results ?? []).map(toAgentModel)
+}
+
+export async function getAgentModel(db, id) {
+  const row = await db.prepare('SELECT * FROM agent_models WHERE id = ?').bind(id).first()
+  return row ? toAgentModel(row) : null
+}
+
+export async function getAgentModelByProviderModel(db, provider, modelId) {
+  const row = await db
+    .prepare('SELECT * FROM agent_models WHERE provider = ? AND model_id = ?')
+    .bind(provider, modelId)
+    .first()
+  return row ? toAgentModel(row) : null
+}
+
+export async function insertAgentModel(db, model) {
+  await db
+    .prepare(
+      `INSERT INTO agent_models (
+         id, provider, model_id, display_name, credential_id, enabled, priority, tags,
+         validation_status, validation_message, validated_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      model.id,
+      model.provider,
+      model.modelId,
+      model.displayName,
+      model.credentialId,
+      model.enabled ? 1 : 0,
+      model.priority,
+      JSON.stringify(model.tags ?? []),
+      model.validationStatus ?? 'unknown',
+      model.validationMessage ?? null,
+      model.validatedAt ?? null,
+      model.createdAt,
+      model.updatedAt,
+    )
+    .run()
+}
+
+export async function updateAgentModel(db, model) {
+  await db
+    .prepare(
+      `UPDATE agent_models
+       SET display_name = ?, enabled = ?, priority = ?, tags = ?, validation_status = ?,
+           validation_message = ?, validated_at = ?, updated_at = ?
+       WHERE id = ?`,
+    )
+    .bind(
+      model.displayName,
+      model.enabled ? 1 : 0,
+      model.priority,
+      JSON.stringify(model.tags ?? []),
+      model.validationStatus ?? 'unknown',
+      model.validationMessage ?? null,
+      model.validatedAt ?? null,
+      model.updatedAt,
+      model.id,
+    )
+    .run()
+}
+
+export async function setAgentModelValidation(db, id, result) {
+  await db
+    .prepare(
+      `UPDATE agent_models
+       SET validation_status = ?, validation_message = ?, validated_at = ?, updated_at = ?
+       WHERE id = ?`,
+    )
+    .bind(
+      result.status,
+      result.message ?? null,
+      result.validatedAt ?? null,
+      result.updatedAt ?? result.validatedAt ?? new Date().toISOString(),
+      id,
+    )
+    .run()
+}
+
+export async function deleteAgentModel(db, id) {
+  const result = await db.prepare('DELETE FROM agent_models WHERE id = ?').bind(id).run()
+  return result && result.meta ? result.meta.changes > 0 : false
+}
+
+export async function getAgentRouting(db) {
+  const row = await db
+    .prepare(
+      'SELECT max_attempts, fallback_across_tags, attempt_timeout_seconds, updated_at FROM agent_routing WHERE id = 1',
+    )
+    .first()
+  if (!row) return normalizeRouting(null)
+  return {
+    ...normalizeRouting({
+      maxAttempts: row.max_attempts,
+      fallbackAcrossTags: Boolean(row.fallback_across_tags),
+      attemptTimeoutSeconds: row.attempt_timeout_seconds,
+    }),
+    updatedAt: row.updated_at,
+  }
+}
+
+export async function setAgentRouting(db, routing, updatedAt = new Date().toISOString()) {
+  const normalized = normalizeRouting(routing)
+  await db
+    .prepare(
+      `INSERT INTO agent_routing (id, max_attempts, fallback_across_tags, attempt_timeout_seconds, updated_at)
+       VALUES (1, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         max_attempts = excluded.max_attempts,
+         fallback_across_tags = excluded.fallback_across_tags,
+         attempt_timeout_seconds = excluded.attempt_timeout_seconds,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(
+      normalized.maxAttempts,
+      normalized.fallbackAcrossTags ? 1 : 0,
+      normalized.attemptTimeoutSeconds,
+      updatedAt,
+    )
+    .run()
+  return { ...normalized, updatedAt }
+}
+
+export async function setExecutionRunRouting(db, runId, routing, updatedAt = new Date().toISOString()) {
+  const attempts = Array.isArray(routing?.attempts) ? routing.attempts : []
+  await db
+    .prepare(
+      `INSERT INTO execution_run_routing (run_id, model_id, display_name, attempts_json, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(run_id) DO UPDATE SET
+         model_id = excluded.model_id,
+         display_name = excluded.display_name,
+         attempts_json = excluded.attempts_json,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(
+      runId,
+      routing?.selectedModel ?? null,
+      typeof routing?.displayName === 'string' ? routing.displayName : null,
+      JSON.stringify(attempts),
+      updatedAt,
+    )
+    .run()
+}
+
+export async function getExecutionRunRouting(db, runId) {
+  const row = await db
+    .prepare('SELECT model_id, attempts_json, updated_at FROM execution_run_routing WHERE run_id = ?')
+    .bind(runId)
+    .first()
+  if (!row) return null
+  return {
+    selectedModel: row.model_id ?? null,
+    attempts: parseAttemptsJsonWorker(row.attempts_json),
+    updatedAt: row.updated_at,
+  }
+}
+
 export function createExecutionStore(db) {
   return {
     async getAgentConfig() {
       return getAgentConfig(db)
+    },
+    async getAgentRouting() {
+      return getAgentRouting(db)
+    },
+    async listAgentModels() {
+      return listAgentModels(db)
+    },
+    async listModelCredentials() {
+      return listModelCredentials(db)
+    },
+    async setExecutionRunRouting(runId, routing) {
+      await setExecutionRunRouting(db, runId, routing)
     },
     async getTask(id) {
       return getTask(db, id)

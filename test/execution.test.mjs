@@ -437,7 +437,7 @@ test('a callback rejects a non-https run URL', async () => {
   )
 })
 
-test('the workflow requires a provider API key for every provider and model', () => {
+test('the workflow validates a non-secret model plan and falls back across bounded provider slots', () => {
   const workflow = readFileSync(new URL('../workflows/open-agent-hub.yml', import.meta.url), 'utf8')
   const copy = readFileSync(
     new URL('../.github/workflows/open-agent-hub.yml', import.meta.url),
@@ -448,30 +448,52 @@ test('the workflow requires a provider API key for every provider and model', ()
   assert.equal(/keyless/i.test(workflow), false)
   assert.equal(/OPEN_AGENT_HUB_MODEL_KEY/.test(workflow), false)
   assert.equal(/vars\.OPEN_AGENT_HUB_MODEL\b/.test(workflow), false)
+  assert.equal(/OPEN_AGENT_HUB_MODEL_CONFIGURED/.test(workflow), false)
   assert.equal(/["'\s]opencode\//.test(workflow), false)
-  assert.match(
-    workflow,
-    /OPEN_AGENT_HUB_MODEL_CONFIGURED: \$\{\{ secrets\.OPEN_AGENT_HUB_MODEL_CONFIG \}\}/,
-  )
-  assert.match(
-    workflow,
-    /OPEN_AGENT_HUB_OPENROUTER_API_KEY: \$\{\{ secrets\.OPEN_AGENT_HUB_OPENROUTER_API_KEY \}\}/,
-  )
-  assert.match(
-    workflow,
-    /OPEN_AGENT_HUB_GEMINI_API_KEY: \$\{\{ secrets\.OPEN_AGENT_HUB_GEMINI_API_KEY \}\}/,
-  )
-  assert.match(workflow, /No active agent model is configured\. Save an OpenRouter or Google Gemini API key/)
-  assert.match(workflow, /requires an OpenRouter API key saved in Open Agent Hub/)
-  assert.match(workflow, /requires a Google Gemini API key saved in Open Agent Hub/)
+  assert.match(workflow, /model_plan:/)
+  assert.match(workflow, /const plan = JSON\.parse/)
+  assert.match(workflow, /No enabled model is available for this task/)
   assert.match(workflow, /OpenCode Console is not supported as a provider/)
-  assert.match(workflow, /export OPENROUTER_API_KEY="\$OPEN_AGENT_HUB_OPENROUTER_API_KEY"/)
-  assert.match(workflow, /export GEMINI_API_KEY="\$OPEN_AGENT_HUB_GEMINI_API_KEY"/)
-  assert.match(workflow, /export GOOGLE_GENERATIVE_AI_API_KEY="\$OPEN_AGENT_HUB_GEMINI_API_KEY"/)
-  assert.match(workflow, /export GOOGLE_API_KEY="\$OPEN_AGENT_HUB_GEMINI_API_KEY"/)
+  assert.match(
+    workflow,
+    /OPEN_AGENT_HUB_OPENROUTER_API_KEY_1: \$\{\{ secrets\.OPEN_AGENT_HUB_OPENROUTER_API_KEY \}\}/,
+  )
+  assert.match(
+    workflow,
+    /OPEN_AGENT_HUB_OPENROUTER_API_KEY_2: \$\{\{ secrets\.OPEN_AGENT_HUB_OPENROUTER_API_KEY_2 \}\}/,
+  )
+  assert.match(
+    workflow,
+    /OPEN_AGENT_HUB_OPENROUTER_API_KEY_3: \$\{\{ secrets\.OPEN_AGENT_HUB_OPENROUTER_API_KEY_3 \}\}/,
+  )
+  assert.match(
+    workflow,
+    /OPEN_AGENT_HUB_GEMINI_API_KEY_1: \$\{\{ secrets\.OPEN_AGENT_HUB_GEMINI_API_KEY \}\}/,
+  )
+  assert.match(
+    workflow,
+    /OPEN_AGENT_HUB_GEMINI_API_KEY_2: \$\{\{ secrets\.OPEN_AGENT_HUB_GEMINI_API_KEY_2 \}\}/,
+  )
+  assert.match(
+    workflow,
+    /OPEN_AGENT_HUB_GEMINI_API_KEY_3: \$\{\{ secrets\.OPEN_AGENT_HUB_GEMINI_API_KEY_3 \}\}/,
+  )
+  assert.match(workflow, /OPENROUTER_API_KEY/)
+  assert.match(workflow, /GEMINI_API_KEY/)
+  assert.match(workflow, /GOOGLE_GENERATIVE_AI_API_KEY/)
+  assert.match(workflow, /GOOGLE_API_KEY/)
+  assert.match(
+    workflow,
+    /const RETRYABLE = new Set\(\['rate_limit', 'transient', 'timeout', 'model_unavailable', 'missing_key'\]\)/,
+  )
+  assert.match(
+    workflow,
+    /\['run', '--standalone', '--auto', '--model', attempt\.modelId, '--', prompt\]/,
+  )
+  assert.match(workflow, /key\.startsWith\('OPEN_AGENT_HUB_'\)/)
+  assert.match(workflow, /modelRouting/)
   assert.match(workflow, /agent-error/)
   assert.match(workflow, /The model provider rejected the saved API key or its credits/)
-  assert.match(workflow, /opencode run --standalone --auto --model "\$model"/)
   assert.match(workflow, /runUrl: `https:\/\/github\.com\/\$\{process\.env\.GITHUB_REPOSITORY\}/)
 })
 
@@ -608,4 +630,246 @@ test('syncTaskRun completes a task when GitHub reports success without a callbac
   assert.equal(synced.task.status, 'completed')
   assert.equal(synced.run.status, 'completed')
   assert.equal(synced.task.logs.length, 2)
+})
+
+function createModelPoolStore({
+  task,
+  project = PROJECT,
+  connection = CONNECTION,
+  credentials = [],
+  models = [],
+  routing = { maxAttempts: 3, fallbackAcrossTags: true, attemptTimeoutSeconds: 1800 },
+  legacyConfig = null,
+}) {
+  const store = createFakeStore({ task, project, connection })
+  const routingByRun = new Map()
+  return {
+    ...store,
+    routingByRun,
+    async listAgentModels() {
+      return models
+    },
+    async listModelCredentials() {
+      return credentials
+    },
+    async getAgentRouting() {
+      return routing
+    },
+    async getAgentConfig() {
+      return legacyConfig
+    },
+    async setExecutionRunRouting(runId, value) {
+      routingByRun.set(runId, value)
+      task.modelRouting = value
+    },
+  }
+}
+
+test('startTaskRun dispatches a priority and capability routing plan and records callback attempts', async () => {
+  const task = createTask({ prompt: 'Add a regression test for the parser' })
+  const store = createModelPoolStore({
+    task,
+    credentials: [
+      { id: 'mcr_or', provider: 'openrouter', slot: 1, validationStatus: 'unknown' },
+      { id: 'mcr_google', provider: 'gemini', slot: 1, validationStatus: 'unknown' },
+    ],
+    models: [
+      {
+        id: 'mdl_disabled',
+        provider: 'openrouter',
+        modelId: 'openrouter/disabled/model',
+        displayName: 'Disabled',
+        credentialId: 'mcr_or',
+        enabled: false,
+        priority: 1,
+        tags: ['coding'],
+      },
+      {
+        id: 'mdl_plan',
+        provider: 'openrouter',
+        modelId: 'openrouter/planning/model',
+        displayName: 'Planner',
+        credentialId: 'mcr_or',
+        enabled: true,
+        priority: 1,
+        tags: ['planning'],
+      },
+      {
+        id: 'mdl_or_coding',
+        provider: 'openrouter',
+        modelId: 'openrouter/deepseek/deepseek-v4.1-flash',
+        displayName: 'OpenRouter Coding',
+        credentialId: 'mcr_or',
+        enabled: true,
+        priority: 10,
+        tags: ['coding'],
+      },
+      {
+        id: 'mdl_google_coding',
+        provider: 'gemini',
+        modelId: 'google/gemini-3.8-flash',
+        displayName: 'Gemini Coding',
+        credentialId: 'mcr_google',
+        enabled: true,
+        priority: 20,
+        tags: ['coding', 'general'],
+      },
+    ],
+    routing: { maxAttempts: 2, fallbackAcrossTags: false, attemptTimeoutSeconds: 300 },
+  })
+  const github = createFakeGithub({ workflow: { id: '42', path: 'open-agent-hub.yml' } })
+
+  const started = await startTaskRun(store, github, task.id)
+
+  const plan = JSON.parse(github.calls.dispatchWorkflow[0].inputs.model_plan)
+  assert.deepEqual(plan, {
+    attempts: [
+      {
+        modelId: 'openrouter/deepseek/deepseek-v4.1-flash',
+        provider: 'openrouter',
+        slot: 1,
+        displayName: 'OpenRouter Coding',
+        reason: 'capability:coding',
+      },
+      {
+        modelId: 'google/gemini-3.8-flash',
+        provider: 'gemini',
+        slot: 1,
+        displayName: 'Gemini Coding',
+        reason: 'general capability',
+      },
+    ],
+    maxAttempts: 2,
+    timeoutSeconds: 300,
+  })
+  assert.equal(started.task.modelRouting.selectedModel, null)
+  assert.deepEqual(
+    started.task.modelRouting.attempts.map((attempt) => ({
+      modelId: attempt.modelId,
+      outcome: attempt.outcome,
+    })),
+    [
+      { modelId: 'openrouter/deepseek/deepseek-v4.1-flash', outcome: 'planned' },
+      { modelId: 'google/gemini-3.8-flash', outcome: 'planned' },
+    ],
+  )
+  assert.match(started.task.logs[0].message, /Planned model order/)
+  assert.equal(JSON.stringify(github.calls.dispatchWorkflow).includes('OPEN_AGENT_HUB_'), false)
+
+  const callbackPayload = {
+    taskId: task.id,
+    runId: started.run.id,
+    status: 'completed',
+    nonce: 'nonce-routing-success',
+    logs: [
+      {
+        id: 'log_r1',
+        at: '2026-01-01T00:01:00.000Z',
+        level: 'success',
+        message: 'Model fallback succeeded.',
+      },
+    ],
+    modelRouting: {
+      selectedModel: 'google/gemini-3.8-flash',
+      attempts: [
+        {
+          modelId: 'openrouter/deepseek/deepseek-v4.1-flash',
+          provider: 'openrouter',
+          outcome: 'failed',
+          reason: 'rate_limit',
+        },
+        {
+          modelId: 'google/gemini-3.8-flash',
+          provider: 'gemini',
+          outcome: 'succeeded',
+          reason: 'completed',
+        },
+      ],
+    },
+  }
+  const applied = await applyExecutionCallback(store, callbackPayload)
+  assert.equal(applied.task.status, 'completed')
+  assert.deepEqual(applied.task.modelRouting, callbackPayload.modelRouting)
+  assert.deepEqual(store.routingByRun.get(started.run.id), callbackPayload.modelRouting)
+
+  await assert.rejects(
+    applyExecutionCallback(store, {
+      taskId: task.id,
+      runId: started.run.id,
+      status: 'failed',
+      nonce: 'nonce-routing-invalid',
+      modelRouting: {
+        selectedModel: 'not a valid model!',
+        attempts: [],
+      },
+    }),
+    (error) => {
+      assert.ok(error instanceof ExecutionRunnerError)
+      assert.equal(error.code, 'invalid_callback')
+      return true
+    },
+  )
+})
+
+test('startTaskRun refuses to dispatch when no enabled model has a credential', async () => {
+  const task = createTask()
+  const store = createModelPoolStore({
+    task,
+    credentials: [],
+    models: [
+      {
+        id: 'mdl_1',
+        provider: 'openrouter',
+        modelId: 'openrouter/deepseek/deepseek-v4.1-flash',
+        displayName: 'Disabled',
+        credentialId: 'mcr_missing',
+        enabled: false,
+        priority: 1,
+        tags: [],
+      },
+    ],
+  })
+  const github = createFakeGithub({ workflow: { id: '42', path: 'open-agent-hub.yml' } })
+
+  await assert.rejects(
+    startTaskRun(store, github, task.id),
+    (error) => {
+      assert.ok(error instanceof ExecutionRunnerError)
+      assert.equal(error.code, 'model_pool_empty')
+      assert.equal(error.status, 409)
+      assert.match(error.message, /No enabled model/)
+      return true
+    },
+  )
+  assert.equal(github.calls.dispatchWorkflow.length, 0)
+})
+
+test('startTaskRun keeps an existing legacy model config usable until pool models exist', async () => {
+  const task = createTask()
+  const store = createModelPoolStore({
+    task,
+    legacyConfig: {
+      provider: 'openrouter',
+      model: 'openrouter/deepseek/deepseek-v4.1-flash',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    },
+  })
+  const github = createFakeGithub({ workflow: { id: '42', path: 'open-agent-hub.yml' } })
+
+  await startTaskRun(store, github, task.id)
+
+  const plan = JSON.parse(github.calls.dispatchWorkflow[0].inputs.model_plan)
+  assert.deepEqual(plan, {
+    attempts: [
+      {
+        modelId: 'openrouter/deepseek/deepseek-v4.1-flash',
+        provider: 'openrouter',
+        slot: 1,
+        displayName: 'openrouter/deepseek/deepseek-v4.1-flash',
+        reason: 'legacy active model',
+      },
+    ],
+    maxAttempts: 3,
+    timeoutSeconds: 1800,
+  })
 })

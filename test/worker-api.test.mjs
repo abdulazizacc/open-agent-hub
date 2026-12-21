@@ -953,10 +953,13 @@ test('Worker connects GitHub, lists repositories, adds selected projects, and st
 
 test('Worker dispatches a GitHub Actions run, applies an authenticated callback, and rejects replays', async () => {
   const keyPair = createTestGitHubKeyPair('pkcs8')
-  const mock = createMockGitHub({ publicKey: keyPair.publicKey })
+  const actionsKey = createTestActionsKeyPair()
+  const mock = createMockGitHub({ publicKey: keyPair.publicKey, actionsKey })
   mock.state.appInstallations = [mock.state.installation]
   const mockServer = await startMockGitHubHttpServer(mock)
   const callbackSecret = 'worker-test-execution-callback-secret'
+  const providerKey = 'sk-or-v1-worker-dispatch-secret-key-123456'
+  const modelId = 'openrouter/deepseek/deepseek-v4.1-flash'
   let server
   try {
     server = await startWorkerServer({
@@ -989,6 +992,24 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
     })
     assert.equal(added.status, 201, JSON.stringify(added.body))
     const project = added.body.projects[0]
+    const credential = await client.request('/api/github/model-pool/credentials', {
+      method: 'POST',
+      body: { provider: 'openrouter', apiKey: providerKey },
+    })
+    assert.equal(credential.status, 200, JSON.stringify(credential.body))
+    assert.equal(credential.body.stored, true)
+    const savedModel = await client.request('/api/github/model-pool/models', {
+      method: 'POST',
+      body: {
+        provider: 'openrouter',
+        modelId,
+        displayName: 'DeepSeek Flash',
+        credentialId: credential.body.credential.id,
+        priority: 10,
+        tags: ['coding'],
+      },
+    })
+    assert.equal(savedModel.status, 201, JSON.stringify(savedModel.body))
     const task = await createTask(client, project.id, 'Add a regression test.')
 
     const config = await client.request('/api/execution/config')
@@ -1005,6 +1026,11 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
       startRun.body.task.runUrl,
       'https://github.com/octocat/private-notes/actions/runs/9001',
     )
+    assert.equal(startRun.body.task.modelRouting.selectedModel, null)
+    assert.deepEqual(
+      startRun.body.task.modelRouting.attempts.map((attempt) => attempt.outcome),
+      ['planned'],
+    )
 
     assert.equal(mock.state.calls.dispatchWorkflow.length, 1)
     const dispatched = mock.state.calls.dispatchWorkflow[0]
@@ -1012,7 +1038,23 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
     assert.equal(dispatched.repo, 'private-notes')
     assert.equal(dispatched.workflowId, '42')
     assert.equal(dispatched.ref, 'develop')
-    assert.deepEqual(dispatched.inputs, {
+    const plan = JSON.parse(dispatched.inputs.model_plan)
+    assert.deepEqual(plan, {
+      attempts: [
+        {
+          modelId,
+          provider: 'openrouter',
+          slot: 1,
+          displayName: 'DeepSeek Flash',
+          reason: 'capability:coding',
+        },
+      ],
+      maxAttempts: 3,
+      timeoutSeconds: 1800,
+    })
+    const { model_plan: modelPlan, ...otherInputs } = dispatched.inputs
+    assert.ok(modelPlan)
+    assert.deepEqual(otherInputs, {
       task_id: task.id,
       run_id: run.id,
       branch: task.branchName,
@@ -1020,6 +1062,8 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
     })
     // Blank checks commands are omitted so GitHub accepts the dispatch.
     assert.equal('checks_command' in dispatched.inputs, false)
+    assert.equal(JSON.stringify(startRun.body).includes(providerKey), false)
+    assert.equal(JSON.stringify(dispatched.inputs).includes(providerKey), false)
     assert.equal(JSON.stringify(startRun.body).includes(callbackSecret), false)
     assert.equal(
       JSON.stringify(startRun.body).includes(MOCK_GITHUB_SECRETS.installationToken),
@@ -1046,6 +1090,23 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
         number: 3,
         title: 'Add regression test',
       },
+      modelRouting: {
+        selectedModel: modelId,
+        attempts: [
+          {
+            modelId,
+            provider: 'openrouter',
+            outcome: 'failed',
+            reason: 'rate_limit',
+          },
+          {
+            modelId,
+            provider: 'openrouter',
+            outcome: 'succeeded',
+            reason: 'completed',
+          },
+        ],
+      },
     }
     const callback = await client.request('/api/execution/callback', {
       method: 'POST',
@@ -1059,6 +1120,9 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
     assert.equal(callback.body.task.tests.length, 1)
     assert.equal(callback.body.task.changedFiles.length, 1)
     assert.equal(callback.body.task.pullRequest.number, 3)
+    assert.equal(callback.body.task.modelRouting.selectedModel, modelId)
+    assert.equal(callback.body.task.modelRouting.attempts.length, 2)
+    assert.equal(callback.body.task.modelRouting.attempts[0].reason, 'rate_limit')
     assert.equal(
       callback.body.task.runUrl,
       'https://github.com/octocat/private-notes/actions/runs/9001',
@@ -1318,6 +1382,141 @@ test('Worker saves a sealed model key to GitHub Actions without storing or retur
       assert.equal(combinedLogs.includes(secret), false)
       assert.equal(JSON.stringify(saved.body).includes(secret), false)
     }
+  } finally {
+    if (server) await server.close()
+    await mockServer.close()
+  }
+})
+
+test('Worker persists the model pool, multiple slots, and routing in D1 without storing raw keys', async () => {
+  const keyPair = createTestGitHubKeyPair('pkcs8')
+  const actionsKey = createTestActionsKeyPair()
+  const mock = createMockGitHub({ publicKey: keyPair.publicKey, actionsKey })
+  const mockServer = await startMockGitHubHttpServer(mock)
+  const firstKey = 'sk-or-v1-worker-pool-key-first-1234567890'
+  const secondKey = 'sk-or-v1-worker-pool-key-second-9876543210'
+  let server
+  try {
+    server = await startWorkerServer({
+      vars: {
+        HUB_GITHUB_APP_ID: MOCK_GITHUB_CONFIG.appId,
+        HUB_GITHUB_CLIENT_ID: MOCK_GITHUB_CONFIG.clientId,
+        HUB_GITHUB_CLIENT_SECRET: MOCK_GITHUB_CONFIG.clientSecret,
+        HUB_GITHUB_APP_SLUG: MOCK_GITHUB_CONFIG.slug,
+        HUB_GITHUB_APP_PRIVATE_KEY: keyPair.privateKeyPem.replace(/\r?\n/g, '\\n'),
+        HUB_GITHUB_API_BASE_URL: mockServer.baseUrl,
+        HUB_GITHUB_WEB_BASE_URL: mockServer.baseUrl,
+      },
+    })
+    const client = await signedInClient(server)
+    const start = await client.request('/api/github/connect/start', { method: 'POST' })
+    assert.equal(start.status, 200, JSON.stringify(start.body))
+    const install = await client.request('/api/github/connect/install', {
+      method: 'POST',
+      body: {
+        installationId: '4242',
+        state: new URL(start.body.installUrl).searchParams.get('state'),
+      },
+    })
+    assert.equal(install.status, 200, JSON.stringify(install.body))
+    const complete = await client.request('/api/github/connect/complete', {
+      method: 'POST',
+      body: {
+        code: mock.state.oauthCode,
+        state: new URL(install.body.authorizeUrl).searchParams.get('state'),
+      },
+    })
+    assert.equal(complete.status, 200, JSON.stringify(complete.body))
+    mock.state.appInstallations = [mock.state.installation]
+    await createProject(client, {
+      name: 'Worker pool',
+      repositoryUrl: 'https://github.com/octocat/hello-world',
+      checksCommand: '',
+    })
+
+    const empty = await client.request('/api/github/model-pool')
+    assert.equal(empty.status, 200, JSON.stringify(empty.body))
+    assert.equal(empty.body.providers.length, 2)
+    assert.equal(empty.body.credentials.length, 0)
+    assert.equal(empty.body.projects[0].credentials.length, 0)
+
+    const first = await client.request('/api/github/model-pool/credentials', {
+      method: 'POST',
+      body: { provider: 'openrouter', label: 'Primary', apiKey: firstKey },
+    })
+    assert.equal(first.status, 200, JSON.stringify(first.body))
+    assert.equal(first.body.credential.slot, 1)
+    assert.equal(first.body.credential.secretName, 'OPEN_AGENT_HUB_OPENROUTER_API_KEY')
+
+    const second = await client.request('/api/github/model-pool/credentials', {
+      method: 'POST',
+      body: { provider: 'openrouter', label: 'Backup', apiKey: secondKey },
+    })
+    assert.equal(second.status, 200, JSON.stringify(second.body))
+    assert.equal(second.body.credential.slot, 2)
+    assert.equal(second.body.credential.secretName, 'OPEN_AGENT_HUB_OPENROUTER_API_KEY_2')
+
+    assert.equal(mock.state.calls.actionsSecretPut.length, 2)
+    assert.equal(
+      actionsKey.decrypt(mock.state.calls.actionsSecretPut[0].payload.encrypted_value),
+      firstKey,
+    )
+    assert.equal(
+      actionsKey.decrypt(mock.state.calls.actionsSecretPut[1].payload.encrypted_value),
+      secondKey,
+    )
+
+    const savedModel = await client.request('/api/github/model-pool/models', {
+      method: 'POST',
+      body: {
+        provider: 'openrouter',
+        modelId: 'openrouter/deepseek/deepseek-v4.1-flash',
+        displayName: 'DeepSeek Flash',
+        credentialId: first.body.credential.id,
+        priority: 10,
+        tags: ['coding'],
+      },
+    })
+    assert.equal(savedModel.status, 201, JSON.stringify(savedModel.body))
+    const patched = await client.request(
+      `/api/github/model-pool/models/${savedModel.body.model.id}`,
+      { method: 'PATCH', body: { enabled: false, priority: 4, tags: ['planning'] } },
+    )
+    assert.equal(patched.status, 200, JSON.stringify(patched.body))
+    assert.equal(patched.body.model.enabled, false)
+    assert.deepEqual(patched.body.model.tags, ['planning'])
+
+    const routing = await client.request('/api/github/model-pool/routing', {
+      method: 'PUT',
+      body: { maxAttempts: 4, fallbackAcrossTags: false, attemptTimeoutSeconds: 240 },
+    })
+    assert.equal(routing.status, 200, JSON.stringify(routing.body))
+    assert.equal(routing.body.routing.maxAttempts, 4)
+
+    const status = await client.request('/api/github/model-pool')
+    assert.equal(status.status, 200, JSON.stringify(status.body))
+    assert.equal(status.body.credentials.length, 2)
+    assert.equal(status.body.models.length, 1)
+    assert.equal(status.body.models[0].enabled, false)
+    assert.equal(status.body.routing.fallbackAcrossTags, false)
+    assert.equal(status.body.projects[0].credentials.every((entry) => entry.configured), true)
+    const serialized = JSON.stringify(status.body) + server.logs.join('')
+    for (const secret of [
+      firstKey,
+      secondKey,
+      actionsKey.publicKeyBase64,
+      MOCK_GITHUB_CONFIG.clientSecret,
+      MOCK_GITHUB_SECRETS.installationToken,
+    ]) {
+      assert.equal(serialized.includes(secret), false)
+    }
+
+    const removed = await client.request(
+      `/api/github/model-pool/models/${savedModel.body.model.id}`,
+      { method: 'DELETE' },
+    )
+    assert.equal(removed.status, 200)
+    assert.deepEqual(removed.body, { ok: true })
   } finally {
     if (server) await server.close()
     await mockServer.close()

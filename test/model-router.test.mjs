@@ -1,0 +1,387 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  DEFAULT_ROUTING,
+  MAX_ATTEMPTS_LIMIT,
+  buildRoutingPlan,
+  classifyProviderFailure,
+  deriveTaskTags,
+  isRetryableAttemptReason,
+  normalizeRouting,
+  runModelPlan,
+} from '../server/model-router.mjs'
+
+const CREDENTIALS = [
+  { id: 'mcr_or_1', provider: 'openrouter', slot: 1, validationStatus: 'unknown' },
+  { id: 'mcr_or_2', provider: 'openrouter', slot: 2, validationStatus: 'unknown' },
+  { id: 'mcr_gemini_1', provider: 'gemini', slot: 1, validationStatus: 'unknown' },
+]
+
+function model(overrides) {
+  return {
+    id: `mdl_${overrides.modelId}`,
+    provider: 'openrouter',
+    modelId: 'openrouter/deepseek/deepseek-v4.1-flash',
+    displayName: 'Model',
+    credentialId: 'mcr_or_1',
+    enabled: true,
+    priority: 100,
+    tags: ['general'],
+    ...overrides,
+  }
+}
+
+test('deriveTaskTags classifies common task types', () => {
+  assert.deepEqual(deriveTaskTags(''), [])
+  assert.ok(deriveTaskTags('Plan the architecture and investigate options').includes('planning'))
+  assert.ok(deriveTaskTags('Fix the bug in this TypeScript component').includes('coding'))
+  assert.ok(deriveTaskTags('quick rename').includes('fast'))
+  assert.ok(deriveTaskTags('quick rename').includes('simple'))
+  assert.ok(deriveTaskTags('Review the pull request changes').includes('review'))
+  assert.ok(deriveTaskTags('Update the README documentation').includes('docs'))
+})
+
+test('normalizeRouting clamps settings to bounded defaults', () => {
+  assert.deepEqual(normalizeRouting(null), DEFAULT_ROUTING)
+  assert.deepEqual(
+    normalizeRouting({ maxAttempts: 99, fallbackAcrossTags: false, attemptTimeoutSeconds: 5 }),
+    {
+      maxAttempts: MAX_ATTEMPTS_LIMIT,
+      fallbackAcrossTags: false,
+      attemptTimeoutSeconds: 30,
+    },
+  )
+  assert.deepEqual(
+    normalizeRouting({ maxAttempts: 0, attemptTimeoutSeconds: 999999 }),
+    {
+      maxAttempts: 1,
+      fallbackAcrossTags: true,
+      attemptTimeoutSeconds: 3600,
+    },
+  )
+  assert.equal(normalizeRouting({ maxAttempts: 'three' }).maxAttempts, DEFAULT_ROUTING.maxAttempts)
+})
+
+test('buildRoutingPlan orders enabled models by capability tags and priority within limits', () => {
+  const plan = buildRoutingPlan({
+    prompt: 'Implement the feature and add tests',
+    credentials: [
+      ...CREDENTIALS,
+      { id: 'mcr_invalid', provider: 'openrouter', slot: 3, validationStatus: 'invalid' },
+    ],
+    routing: { maxAttempts: 3, fallbackAcrossTags: false, attemptTimeoutSeconds: 600 },
+    models: [
+      model({
+        modelId: 'openrouter/planning/only',
+        displayName: 'Planner',
+        priority: 1,
+        tags: ['planning'],
+      }),
+      model({
+        modelId: 'openrouter/disabled/model',
+        displayName: 'Disabled',
+        priority: 1,
+        tags: ['coding'],
+        enabled: false,
+      }),
+      model({
+        modelId: 'openrouter/coding/second',
+        displayName: 'Coding Second',
+        priority: 20,
+        tags: ['coding'],
+      }),
+      model({
+        modelId: 'openrouter/coding/first',
+        displayName: 'Coding First',
+        priority: 10,
+        credentialId: 'mcr_or_2',
+        tags: ['coding', 'review'],
+      }),
+      model({
+        provider: 'gemini',
+        modelId: 'google/gemini-3.8-flash',
+        displayName: 'Gemini General',
+        priority: 5,
+        credentialId: 'mcr_gemini_1',
+        tags: ['general'],
+      }),
+      model({
+        modelId: 'openrouter/missing-credential',
+        displayName: 'No credential',
+        priority: 1,
+        credentialId: 'mcr_gone',
+        tags: ['coding'],
+      }),
+      model({
+        modelId: 'openrouter/invalid-credential',
+        displayName: 'Invalid credential',
+        priority: 1,
+        credentialId: 'mcr_invalid',
+        tags: ['coding'],
+      }),
+    ].concat([]),
+  })
+
+  assert.ok(plan.taskTags.includes('coding'))
+  assert.equal(plan.maxAttempts, 3)
+  assert.equal(plan.timeoutSeconds, 600)
+  // General-tagged and coding-tagged models match; priority breaks ties ahead
+  // of capability specificity.
+  assert.deepEqual(
+    plan.attempts.map((attempt) => [attempt.modelId, attempt.slot, attempt.reason]),
+    [
+      ['google/gemini-3.8-flash', 1, 'general capability'],
+      ['openrouter/coding/first', 2, 'capability:coding'],
+      ['openrouter/coding/second', 1, 'capability:coding'],
+    ],
+  )
+})
+
+test('buildRoutingPlan can fall back across unmatched tags and respects maxAttempts', () => {
+  const config = {
+    prompt: 'Write user documentation for onboarding',
+    credentials: CREDENTIALS,
+    routing: { maxAttempts: 2, fallbackAcrossTags: true, attemptTimeoutSeconds: 1800 },
+    models: [
+      model({
+        modelId: 'openrouter/planning/one',
+        displayName: 'Planner',
+        priority: 1,
+        tags: ['planning'],
+      }),
+      model({
+        provider: 'gemini',
+        modelId: 'google/gemini-3.8-flash',
+        displayName: 'Docs',
+        priority: 5,
+        credentialId: 'mcr_gemini_1',
+        tags: ['docs'],
+      }),
+      model({
+        modelId: 'openrouter/coding/two',
+        displayName: 'Coder',
+        priority: 10,
+        tags: ['coding'],
+      }),
+    ],
+  }
+  const withFallback = buildRoutingPlan(config)
+  assert.deepEqual(
+    withFallback.attempts.map((attempt) => attempt.modelId),
+    ['google/gemini-3.8-flash', 'openrouter/planning/one'],
+  )
+  assert.equal(withFallback.attempts[0].reason, 'capability:docs')
+  assert.equal(withFallback.attempts[1].reason, 'priority fallback')
+
+  const withoutFallback = buildRoutingPlan({
+    ...config,
+    routing: { ...config.routing, fallbackAcrossTags: false },
+  })
+  assert.deepEqual(
+    withoutFallback.attempts.map((attempt) => attempt.modelId),
+    ['google/gemini-3.8-flash'],
+  )
+})
+
+test('buildRoutingPlan skips a mismatched provider credential and uses legacy config only when the pool is empty', () => {
+  const mismatched = buildRoutingPlan({
+    prompt: 'Quick rename',
+    credentials: CREDENTIALS,
+    models: [
+      model({
+        provider: 'gemini',
+        modelId: 'google/gemini-3.8-flash',
+        credentialId: 'mcr_or_1',
+      }),
+    ],
+    legacyConfig: {
+      provider: 'openrouter',
+      model: 'openrouter/deepseek/deepseek-v4.1-flash',
+    },
+  })
+  assert.deepEqual(mismatched.attempts, [])
+
+  const legacyOnly = buildRoutingPlan({
+    prompt: 'Quick rename',
+    credentials: CREDENTIALS,
+    models: [],
+    legacyConfig: {
+      provider: 'openrouter',
+      model: 'openrouter/deepseek/deepseek-v4.1-flash',
+    },
+  })
+  assert.deepEqual(
+    legacyOnly.attempts.map((attempt) => attempt.modelId),
+    ['openrouter/deepseek/deepseek-v4.1-flash'],
+  )
+  assert.equal(legacyOnly.attempts[0].reason, 'legacy active model')
+
+  const configured = buildRoutingPlan({
+    prompt: 'Quick rename',
+    credentials: CREDENTIALS,
+    models: [model({ modelId: 'openrouter/current/model', tags: ['fast'] })],
+    legacyConfig: {
+      provider: 'gemini',
+      model: 'google/gemini-3.8-flash',
+    },
+  })
+  assert.deepEqual(
+    configured.attempts.map((attempt) => attempt.modelId),
+    ['openrouter/current/model'],
+  )
+})
+
+test('classifyProviderFailure separates retryable provider failures from configuration and input errors', () => {
+  assert.equal(classifyProviderFailure('HTTP 429 Too Many Requests'), 'rate_limit')
+  assert.equal(classifyProviderFailure('model rate-limit exceeded'), 'rate_limit')
+  assert.equal(classifyProviderFailure('503 Service Unavailable'), 'transient')
+  assert.equal(classifyProviderFailure('fetch failed: ECONNRESET'), 'transient')
+  assert.equal(
+    classifyProviderFailure('The model openrouter/foo is not found'),
+    'model_unavailable',
+  )
+  assert.equal(classifyProviderFailure('Invalid API key supplied'), 'authentication')
+  assert.equal(classifyProviderFailure('401 Unauthorized'), 'authentication')
+  assert.equal(classifyProviderFailure('400 Bad Request: context length exceeded'), 'user_input')
+  assert.equal(classifyProviderFailure('something unexpected happened'), 'agent_error')
+
+  assert.equal(isRetryableAttemptReason('rate_limit'), true)
+  assert.equal(isRetryableAttemptReason('transient'), true)
+  assert.equal(isRetryableAttemptReason('timeout'), true)
+  assert.equal(isRetryableAttemptReason('model_unavailable'), true)
+  assert.equal(isRetryableAttemptReason('missing_key'), true)
+  assert.equal(isRetryableAttemptReason('authentication'), false)
+  assert.equal(isRetryableAttemptReason('user_input'), false)
+  assert.equal(isRetryableAttemptReason('agent_error'), false)
+})
+
+test('runModelPlan falls back on rate limits, transient errors, timeouts, and unavailable models', async () => {
+  const plan = {
+    maxAttempts: 5,
+    attempts: [
+      { modelId: 'openrouter/one', provider: 'openrouter', slot: 1 },
+      { modelId: 'openrouter/two', provider: 'openrouter', slot: 2 },
+      { modelId: 'google/three', provider: 'gemini', slot: 1 },
+      { modelId: 'openrouter/four', provider: 'openrouter', slot: 1 },
+      { modelId: 'google/five', provider: 'gemini', slot: 1 },
+    ],
+  }
+  const results = [
+    { ok: false, output: '429 Too Many Requests' },
+    { ok: false, output: '503 Service Unavailable' },
+    { ok: false, output: '', timedOut: true },
+    { ok: false, output: 'Model openrouter/four not found' },
+    { ok: true },
+  ]
+  let calls = 0
+  const outcome = await runModelPlan({
+    plan,
+    runAttempt: async () => results[calls++],
+  })
+  assert.equal(calls, 5)
+  assert.equal(outcome.selectedModel, 'google/five')
+  assert.equal(outcome.stoppedOnNonRetryable, false)
+  assert.deepEqual(
+    outcome.attempts.map((attempt) => [attempt.modelId, attempt.outcome, attempt.reason]),
+    [
+      ['openrouter/one', 'failed', 'rate_limit'],
+      ['openrouter/two', 'failed', 'transient'],
+      ['google/three', 'failed', 'timeout'],
+      ['openrouter/four', 'failed', 'model_unavailable'],
+      ['google/five', 'succeeded', undefined],
+    ],
+  )
+})
+
+test('runModelPlan skips missing keys and stops immediately on non-retryable failures', async () => {
+  const plan = {
+    maxAttempts: 3,
+    attempts: [
+      { modelId: 'openrouter/one', provider: 'openrouter', slot: 1 },
+      { modelId: 'google/two', provider: 'gemini', slot: 1 },
+      { modelId: 'openrouter/three', provider: 'openrouter', slot: 2 },
+    ],
+  }
+
+  let calls = 0
+  const missingKeyThenSuccess = await runModelPlan({
+    plan,
+    runAttempt: async () => {
+      calls += 1
+      if (calls === 1) return { ok: false, skippedReason: 'missing_key' }
+      return { ok: true }
+    },
+  })
+  assert.equal(calls, 2)
+  assert.equal(missingKeyThenSuccess.selectedModel, 'google/two')
+  assert.equal(missingKeyThenSuccess.attempts[0].reason, 'missing_key')
+
+  calls = 0
+  const authFailure = await runModelPlan({
+    plan,
+    runAttempt: async () => {
+      calls += 1
+      return { ok: false, output: '401 Unauthorized: invalid API key' }
+    },
+  })
+  assert.equal(calls, 1)
+  assert.equal(authFailure.selectedModel, null)
+  assert.equal(authFailure.stoppedOnNonRetryable, true)
+  assert.equal(authFailure.attempts[0].reason, 'authentication')
+
+  calls = 0
+  const userInputFailure = await runModelPlan({
+    plan,
+    runAttempt: async () => {
+      calls += 1
+      return { ok: false, output: '400 Bad Request: context length exceeded' }
+    },
+  })
+  assert.equal(calls, 1)
+  assert.equal(userInputFailure.attempts[0].reason, 'user_input')
+  assert.equal(userInputFailure.stoppedOnNonRetryable, true)
+})
+
+test('runModelPlan caps attempts at the plan maxAttempts and catches thrown attempt errors', async () => {
+  const plan = {
+    maxAttempts: 2,
+    attempts: [
+      { modelId: 'openrouter/one', provider: 'openrouter', slot: 1 },
+      { modelId: 'openrouter/two', provider: 'openrouter', slot: 2 },
+      { modelId: 'google/three', provider: 'gemini', slot: 1 },
+    ],
+  }
+  let calls = 0
+  const outcome = await runModelPlan({
+    plan,
+    runAttempt: async () => {
+      calls += 1
+      throw new Error('spawn ETIMEDOUT')
+    },
+  })
+  assert.equal(calls, 2)
+  assert.equal(outcome.selectedModel, null)
+  assert.equal(outcome.attempts.length, 2)
+  assert.deepEqual(
+    outcome.attempts.map((attempt) => attempt.reason),
+    ['transient', 'transient'],
+  )
+
+  let overLimitCalls = 0
+  const capped = await runModelPlan({
+    plan: {
+      maxAttempts: 99,
+      attempts: Array.from({ length: 8 }, (_, index) => ({
+        modelId: `openrouter/model-${index}`,
+        provider: 'openrouter',
+        slot: 1,
+      })),
+    },
+    runAttempt: async () => {
+      overLimitCalls += 1
+      return { ok: false, output: '429 rate limit' }
+    },
+  })
+  assert.equal(overLimitCalls, MAX_ATTEMPTS_LIMIT)
+  assert.equal(capped.attempts.length, MAX_ATTEMPTS_LIMIT)
+})

@@ -36,6 +36,20 @@ import {
   updateProjectRows,
   withTransaction,
   createExecutionStore,
+  deleteAgentModel,
+  getAgentModel,
+  getAgentModelByProviderModel,
+  getAgentRouting,
+  getModelCredential,
+  insertAgentModel,
+  insertModelCredential,
+  listAgentModels,
+  listModelCredentials,
+  setAgentModelValidation,
+  setAgentRouting,
+  setModelCredentialValidation,
+  updateAgentModel,
+  updateModelCredential,
 } from './db.mjs'
 import { importLegacyData } from './migration.mjs'
 import {
@@ -59,7 +73,11 @@ import {
   hasErrors,
   hasOnlyKeys,
   isRecord,
+  validateAgentModelBody,
+  validateAgentRoutingBody,
+  validateModelCredentialBody,
   validateModelKeyBody,
+  validateModelTestBody,
   validateProjectCreate,
   validateProjectFields,
   validateProjectUpdate,
@@ -67,6 +85,20 @@ import {
   validateTaskUpdate,
 } from './validation.mjs'
 import { listModelKeyStatuses, saveModelKey } from './model-key.mjs'
+import { listModelProviders } from './model-providers.mjs'
+import {
+  applyModelPatch,
+  buildCredentialRecord,
+  buildModelPoolStatus,
+  buildModelRecord,
+  mergeAgentRouting,
+  planCredentialSlot,
+  publicAgentModel,
+  publicAgentRouting,
+  publicModelCredential,
+  runModelConnectionCheck,
+  saveCredentialSecretToProjects,
+} from './model-pool.mjs'
 
 const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const DEFAULT_LOGIN_RATE_LIMIT = { windowMs: 15 * 60 * 1000, max: 8 }
@@ -162,6 +194,7 @@ export function createHubApp(options = {}) {
   const passwordHash = options.passwordHash
   const githubProvider = options.githubProvider ?? null
   const executionStore = options.executionStore ?? createExecutionStore(db)
+  const modelFetch = options.modelFetch ?? globalThis.fetch
   const executionCallbackSecret = options.executionCallbackSecret ?? null
   const githubActions =
     options.githubActions ??
@@ -1047,6 +1080,221 @@ export function createHubApp(options = {}) {
       }
       sendJson(res, 200, { ...saved, config })
       return
+    }
+
+    if (pathname === '/api/github/model-pool' || pathname.startsWith('/api/github/model-pool/')) {
+      if (!githubProvider) {
+        throw new HttpError(
+          503,
+          'github_not_configured',
+          'GitHub integration is not configured on this server.',
+        )
+      }
+      const connection = getGitHubConnection(db)
+      if (!connection) {
+        throw new HttpError(
+          409,
+          'github_not_connected',
+          'Connect GitHub before managing the model pool.',
+        )
+      }
+      const projects = listProjects(db)
+
+      if (pathname === '/api/github/model-pool') {
+        if (method !== 'GET') {
+          methodNotAllowed(res, ['GET'])
+          return
+        }
+        const status = await buildModelPoolStatus({
+          githubProvider,
+          projects,
+          credentials: listModelCredentials(db),
+          models: listAgentModels(db),
+          routing: getAgentRouting(db),
+          logger,
+        })
+        sendJson(res, 200, {
+          providers: listModelProviders(),
+          ...status,
+        })
+        return
+      }
+
+      if (pathname === '/api/github/model-pool/credentials') {
+        if (method !== 'POST') {
+          methodNotAllowed(res, ['POST'])
+          return
+        }
+        assertJsonContentType(req)
+        const body = await readJsonBody(req, 64 * 1024)
+        const { values, errors } = validateModelCredentialBody(body)
+        if (hasErrors(errors)) {
+          throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', errors)
+        }
+        const planned = planCredentialSlot({
+          providerId: values.provider,
+          requestedSlot: values.slot,
+          credentials: listModelCredentials(db),
+        })
+        if (planned.error) {
+          throw new HttpError(409, planned.error.code, planned.error.message)
+        }
+        const record = buildCredentialRecord({
+          existing: planned.existing,
+          providerId: values.provider,
+          slot: planned.slot,
+          label: values.label,
+          apiKey: values.apiKey,
+          now,
+        })
+        const results = await saveCredentialSecretToProjects({
+          githubProvider,
+          projects,
+          providerId: values.provider,
+          slot: planned.slot,
+          apiKey: values.apiKey,
+          logger,
+        })
+        const stored = results.length === 0 || results.some((result) => result.ok)
+        if (stored) {
+          if (planned.existing) updateModelCredential(db, record)
+          else insertModelCredential(db, record)
+        }
+        sendJson(res, 200, {
+          stored,
+          credential: stored ? publicModelCredential(record) : null,
+          results,
+        })
+        return
+      }
+
+      if (pathname === '/api/github/model-pool/models') {
+        if (method !== 'POST') {
+          methodNotAllowed(res, ['POST'])
+          return
+        }
+        assertJsonContentType(req)
+        const body = await readJsonBody(req, 64 * 1024)
+        const { values, errors } = validateAgentModelBody(body)
+        if (hasErrors(errors)) {
+          throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', errors)
+        }
+        const built = buildModelRecord({
+          input: values,
+          credential: getModelCredential(db, values.credentialId),
+          existing: getAgentModelByProviderModel(db, values.provider, values.modelId),
+          now,
+        })
+        if (built.error) {
+          if (built.error.code === 'model_exists') {
+            throw new HttpError(409, 'model_exists', built.error.message)
+          }
+          throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', {
+            [built.error.field ?? 'credentialId']: built.error.message,
+          })
+        }
+        insertAgentModel(db, built.model)
+        sendJson(res, 201, { model: publicAgentModel(built.model) })
+        return
+      }
+
+      const modelPoolModelMatch = pathname.match(/^\/api\/github\/model-pool\/models\/([^/]+)$/)
+      if (modelPoolModelMatch) {
+        const modelEntryId = decodeSegment(modelPoolModelMatch[1])
+        if (method === 'PATCH') {
+          assertJsonContentType(req)
+          const body = await readJsonBody(req, 64 * 1024)
+          const { values, errors } = validateAgentModelBody(body, { partial: true })
+          if (hasErrors(errors)) {
+            throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', errors)
+          }
+          const current = getAgentModel(db, modelEntryId)
+          if (!current) {
+            throw new HttpError(404, 'model_not_found', 'Model entry not found.')
+          }
+          const updated = applyModelPatch({ model: current, patch: values, now })
+          updateAgentModel(db, updated)
+          sendJson(res, 200, { model: publicAgentModel(updated) })
+          return
+        }
+        if (method === 'DELETE') {
+          if (!deleteAgentModel(db, modelEntryId)) {
+            throw new HttpError(404, 'model_not_found', 'Model entry not found.')
+          }
+          sendJson(res, 200, { ok: true })
+          return
+        }
+        methodNotAllowed(res, ['PATCH', 'DELETE'])
+        return
+      }
+
+      if (pathname === '/api/github/model-pool/routing') {
+        if (method !== 'PUT') {
+          methodNotAllowed(res, ['PUT'])
+          return
+        }
+        assertJsonContentType(req)
+        const body = await readJsonBody(req, 16 * 1024)
+        const { values, errors } = validateAgentRoutingBody(body)
+        if (hasErrors(errors)) {
+          throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', errors)
+        }
+        const merged = mergeAgentRouting(getAgentRouting(db), values)
+        const saved = setAgentRouting(db, merged, new Date(now()).toISOString())
+        sendJson(res, 200, { routing: publicAgentRouting(saved) })
+        return
+      }
+
+      if (pathname === '/api/github/model-pool/test') {
+        if (method !== 'POST') {
+          methodNotAllowed(res, ['POST'])
+          return
+        }
+        assertJsonContentType(req)
+        const body = await readJsonBody(req, 64 * 1024)
+        const { values, errors } = validateModelTestBody(body)
+        if (hasErrors(errors)) {
+          throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', errors)
+        }
+        const probe = await runModelConnectionCheck({
+          providerId: values.provider,
+          modelId: values.model,
+          apiKey: values.apiKey,
+          fetchImpl: modelFetch,
+          now,
+        })
+        const status = probe.ok
+          ? 'valid'
+          : probe.code === 'invalid_key' ||
+              probe.code === 'model_unavailable' ||
+              probe.code === 'invalid_model'
+            ? 'invalid'
+            : 'unknown'
+        if (values.credentialId) {
+          const credential = getModelCredential(db, values.credentialId)
+          if (credential && credential.provider === values.provider) {
+            setModelCredentialValidation(db, credential.id, {
+              status,
+              message: probe.message,
+              validatedAt: probe.checkedAt,
+            })
+          }
+        }
+        if (values.modelEntryId) {
+          const model = getAgentModel(db, values.modelEntryId)
+          if (model && model.provider === values.provider && model.modelId === values.model) {
+            setAgentModelValidation(db, model.id, {
+              status,
+              message: probe.message,
+              validatedAt: probe.checkedAt,
+            })
+          }
+        }
+        sendJson(res, 200, probe)
+        return
+      }
+
+      throw new HttpError(404, 'not_found', 'Not found.')
     }
 
     if (pathname === '/api/projects') {

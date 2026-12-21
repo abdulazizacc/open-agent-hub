@@ -1,9 +1,11 @@
+import { executionProvider } from './githubActions'
+
 /**
  * The coding agent that runs inside the execution environment.
  *
- * No agent provider is selected or implemented in this MVP. Adding one must
- * not expose its credentials to the browser: the agent is invoked by the
- * remote runner, not by this React app.
+ * Agent runs are executed by the OpenCode CLI inside the GitHub Actions
+ * workflow, never by this React app, so the browser only reflects whether
+ * remote execution is connected and never receives agent credentials.
  */
 export interface AgentRunRequest {
   prompt: string
@@ -25,19 +27,19 @@ export interface AgentProvider {
   run(request: AgentRunRequest): Promise<AgentRunResult>
 }
 
-export class UnconfiguredAgentProvider implements AgentProvider {
-  readonly id = 'unconfigured'
-  readonly label = 'No agent configured'
+export class GitHubActionsAgentProvider implements AgentProvider {
+  readonly id = 'opencode-cli'
+  readonly label = 'OpenCode CLI on GitHub Actions'
 
   isConfigured(): boolean {
-    return false
+    return executionProvider.isConfigured()
   }
 
   async run(_request: AgentRunRequest): Promise<AgentRunResult> {
     throw new Error(
-      'No agent provider is configured. Choose a provider inside the remote runner before tasks can run.',
+      'Agent runs are executed by the OpenCode CLI inside the GitHub Actions workflow, not in the browser.',
     )
   }
 }
 
-export const agentProvider: AgentProvider = new UnconfiguredAgentProvider()
+export const agentProvider: AgentProvider = new GitHubActionsAgentProvider()

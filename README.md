@@ -5,9 +5,10 @@ phone-first and works comfortably in desktop browsers.
 
 Open Agent Hub dispatches a GitHub Actions workflow that runs the OpenCode CLI agent, executes the
 project's checks, pushes an isolated branch, opens a pull request, and reports real status, logs,
-tests, changed files, and PR data back to the hub. The hub's provider engine manages OpenRouter and
-Google Gemini API keys and the active model; every provider and model requires an API key saved
-through the hub, with no keyless path. OpenCode is only the CLI runner, not the model provider.
+tests, changed files, and PR data back to the hub. The hub's model pool manages up to three
+write-only API keys per provider (OpenRouter and Google Gemini), model entries with capability tags
+and priority, and bounded retry/fallback routing; every model requires a saved provider API key,
+with no keyless path. OpenCode is only the CLI runner, not the model provider.
 
 ## Stack
 
@@ -112,36 +113,50 @@ never stores or returns GitHub tokens, client secrets, or private keys.
 1. Generate a long random secret and store it on the hub as `HUB_EXECUTION_CALLBACK_SECRET`
    (`npx wrangler secret put HUB_EXECUTION_CALLBACK_SECRET` or `.env`/`.dev.vars` locally).
 2. Apply migrations (`0003_execution_runs.sql`, `0004_execution_callback_nonces.sql`,
-   `0005_agent_config.sql`).
+   `0005_agent_config.sql`, `0006_model_pool.sql`). Migrations are repeatable; `0006` preserves any
+   existing `agent_config` row and does not read or migrate old GitHub Actions secret values.
 3. Copy `workflows/open-agent-hub.yml` to `.github/workflows/open-agent-hub.yml` on the project's
    default branch.
 4. Configure the callback in each target repository:
    - `OPEN_AGENT_HUB_CALLBACK_SECRET` (secret): same value as the hub's `HUB_EXECUTION_CALLBACK_SECRET`.
    - `OPEN_AGENT_HUB_URL` (variable): hub origin without trailing slash.
-5. In the hub's **API keys** page, choose **OpenRouter** or **Google Gemini**, enter the model id and
-   save the provider key. The provider engine writes:
-   - `OPEN_AGENT_HUB_OPENROUTER_API_KEY` or `OPEN_AGENT_HUB_GEMINI_API_KEY` (write-only GitHub
-     Actions secret) for every registered project.
-   - `OPEN_AGENT_HUB_MODEL_CONFIG` (write-only GitHub Actions secret containing the active
-     provider/model string) for every registered project, and records the active model in D1 for
-     the hub UI.
-   You can save both provider keys and switch the active model without editing workflow files or
-   repository variables. Every model requires the key for its provider; the workflow rejects an
-   unsupported provider (including OpenCode Console) or a missing provider key.
+5. In the hub's **API keys** page, manage the model pool:
+   - Save up to three provider keys per provider (OpenRouter or Google Gemini). Slot 1 writes
+     `OPEN_AGENT_HUB_OPENROUTER_API_KEY` / `OPEN_AGENT_HUB_GEMINI_API_KEY`; slots 2 and 3 write the
+     same names with `_2` / `_3` suffixes. Saving an existing slot rotates that slot's key. Raw keys
+     are written to each registered project's GitHub Actions secrets, never returned to the browser,
+     and only metadata plus a masked key hint are stored in D1.
+   - Add multiple model entries per provider with a display name, enabled flag, priority (lower runs
+     first), and capability tags (`general`, `coding`, `planning`, `fast`, `simple`, `review`,
+     `docs`). Enabled models with a valid saved credential participate in routing.
+   - Adjust routing limits: maximum attempts (1–5), attempt timeout (30–3600 seconds), and whether
+     to fall back across enabled models that do not match the task's capability tags.
+   - Use **Test connection** with a pasted key to validate a provider key/model without revealing
+     the key; configuration errors (invalid key, unavailable model) are reported separately from
+     temporary provider failures (rate limits, timeouts, service errors).
+   Task dispatch sends a non-secret `model_plan` input with the ordered attempts, and the workflow
+   tries each attempt within the timeout, falling back on rate limits, transient provider errors,
+   timeouts, unavailable models, and missing keys. Authentication, user-input, and agent errors stop
+   fallback immediately. Selected model and attempt outcomes are reported back to the hub as
+   `modelRouting` in the callback.
 6. Open a queued task (it starts automatically) or call `POST /api/tasks/:id/runs`. Dispatch sends
    only non-secret inputs; callbacks are authenticated with the shared secret and replay-protected
    nonces. If a callback is missed, the hub reconciles status from the real GitHub Actions run.
+   Existing legacy model configuration stays usable as a fallback attempt until pool models exist;
+   the legacy `/api/github/model-key` routes remain available for backward compatibility.
 
 The workflow requires the GitHub App's **Actions** and **Secrets** read/write permissions; approve
-installation updates after changing them. No Variables permission is needed because the engine uses
-the existing Secrets permission for per-provider keys and the active model config.
+installation updates after changing them. No Variables permission is needed because the hub uses
+the existing Secrets permission for provider keys.
 
 ## Security notes
 
 - HTTPS is required in production; put Cloudflare Access (or another access proxy) in front of the
   Worker if the deployment should not be reachable by URL alone.
-- Passwords, password hashes, session tokens, cookies, model keys, GitHub tokens, and callback
-  secrets never appear in responses, logs, databases, or workflow inputs.
+- Passwords, password hashes, session tokens, cookies, provider API keys, GitHub tokens, and callback
+  secrets never appear in responses, logs, workflow inputs, or stored database rows. The hub stores
+  only credential metadata and masked key hints in D1; raw provider keys are written write-only to
+  GitHub Actions secrets.
 - `.env`, `.dev.vars`, `data/`, `backups/`, and `.wrangler/` are ignored by Git.
 - One owner account, no public sign-up, teams, or password recovery. One GitHub connection; no
   webhooks or background sync. Rotating the password replaces `HUB_PASSWORD_HASH`.
@@ -163,8 +178,10 @@ the existing Secrets permission for per-provider keys and the active model confi
 
 Model API keys are not Worker/Node env vars: they are saved from the hub UI and stored only as the
 provider-specific GitHub Actions secrets (`OPEN_AGENT_HUB_OPENROUTER_API_KEY`,
-`OPEN_AGENT_HUB_GEMINI_API_KEY`) per repository. The active model is recorded in D1 and stored as the
-GitHub Actions secret `OPEN_AGENT_HUB_MODEL_CONFIG` so the workflow needs no manual edits.
+`OPEN_AGENT_HUB_GEMINI_API_KEY`, plus `_2`/`_3` for additional credential slots) per repository.
+D1 stores the provider credential slots, model entries, routing settings, and execution run routing
+metadata; the workflow receives the ordered, non-secret `model_plan` at dispatch time and needs no
+manual edits or legacy `OPEN_AGENT_HUB_MODEL_CONFIG` secret.
 
 ## API overview
 
@@ -178,7 +195,12 @@ GitHub Actions secret `OPEN_AGENT_HUB_MODEL_CONFIG` so the workflow needs no man
 | `POST /api/execution/callback`, `GET /api/execution/config` | Workflow callback and provider config. |
 | `GET /api/github/status`, `POST /api/github/connect/{start,install,complete}` | GitHub App connection flow. |
 | `GET /api/github/repositories`, `POST /api/github/projects`, `POST /api/github/disconnect` | Repository selection and project creation. |
-| `GET/POST /api/github/model-key` | Provider key statuses, provider/model selection, and per-provider key save. |
+| `GET/POST /api/github/model-key` | Legacy provider key statuses, active model selection, and per-provider key save (kept for compatibility). |
+| `GET /api/github/model-pool` | Model pool status: providers, credentials, models, routing settings, and per-project secret status. |
+| `POST /api/github/model-pool/credentials` | Save or rotate a write-only provider key in credential slots 1–3. |
+| `POST/PATCH/DELETE /api/github/model-pool/models[/:id]` | Add, update, enable/disable, or delete model entries. |
+| `PUT /api/github/model-pool/routing` | Save bounded retry, timeout, and cross-tag fallback settings. |
+| `POST /api/github/model-pool/test` | Test a provider key/model connection with configuration vs temporary failure classification. |
 | `POST /api/migration/import` | Confirmed import of legacy browser `localStorage` data. |
 
 ## Verification

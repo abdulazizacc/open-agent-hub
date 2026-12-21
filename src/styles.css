@@ -667,6 +667,73 @@ h3 {
   white-space: nowrap;
 }
 
+.badge-success {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success);
+}
+
+.badge-danger {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.checkbox-row input[type='checkbox'] {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  accent-color: var(--primary);
+}
+
+.routing-attempt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+  list-style: none;
+}
+
+.routing-attempt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-muted);
+}
+
+.routing-outcome {
+  font-size: 0.78rem;
+  font-weight: 750;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.routing-outcome-succeeded {
+  color: var(--success);
+}
+
+.routing-outcome-failed {
+  color: var(--danger);
+}
+
+.routing-outcome-skipped,
+.routing-outcome-planned {
+  color: var(--text-muted);
+}
+
 .connection-grid {
   display: grid;
   gap: 0.65rem;

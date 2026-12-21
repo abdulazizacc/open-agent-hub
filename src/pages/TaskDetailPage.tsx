@@ -17,6 +17,71 @@ import type { Task, TaskStatus } from '../types'
 type ConfirmAction = 'cancel' | 'delete' | null
 type PendingAction = 'start' | 'cancel' | 'delete' | null
 
+function reasonLabel(reason: string): string {
+  const labels: Record<string, string> = {
+    rate_limit: 'Provider rate limit',
+    transient: 'Temporary provider error',
+    timeout: 'Attempt timed out',
+    model_unavailable: 'Model unavailable',
+    missing_key: 'Provider key missing',
+    authentication: 'Provider rejected the API key',
+    user_input: 'Prompt or input rejected',
+    agent_error: 'Agent failed',
+    completed: 'Completed',
+  }
+  return labels[reason] ?? reason.replace(/_/g, ' ')
+}
+
+function TaskModelRouting({ task }: { task: Task }) {
+  const routing = task.modelRouting
+  if (!routing || routing.attempts.length === 0) return null
+  const allFailed =
+    routing.selectedModel === null &&
+    routing.attempts.some((attempt) => attempt.outcome === 'failed')
+  return (
+    <section className="card" aria-labelledby="routing-heading">
+      <div className="card-heading">
+        <h2 id="routing-heading" className="card-title">
+          Model routing
+        </h2>
+        <span className="muted small">
+          {routing.attempts.length}{' '}
+          {routing.attempts.length === 1 ? 'attempt' : 'attempts'}
+        </span>
+      </div>
+      {routing.selectedModel ? (
+        <p className="muted">
+          Selected model: <code>{routing.selectedModel}</code>
+        </p>
+      ) : allFailed ? (
+        <p className="muted">
+          No model completed this task. Every eligible model attempt failed; see the attempts
+          below and the run error for details.
+        </p>
+      ) : (
+        <p className="muted">
+          Waiting for a model to complete. Planned models are attempted in order until one
+          succeeds.
+        </p>
+      )}
+      <ol className="routing-attempt-list">
+        {routing.attempts.map((attempt, index) => (
+          <li key={`${attempt.modelId}-${index}`} className="routing-attempt">
+            <code>{attempt.modelId}</code>
+            <span className="badge">{attempt.provider}</span>
+            <span className={`routing-outcome routing-outcome-${attempt.outcome}`}>
+              {attempt.outcome}
+            </span>
+            {attempt.reason ? (
+              <span className="muted small">{reasonLabel(attempt.reason)}</span>
+            ) : null}
+          </li>
+        ))}
+      </ol>
+    </section>
+  )
+}
+
 function TaskProgress({ task }: { task: Task }) {
   const steps: readonly TaskStatus[] =
     task.status === 'failed'
@@ -393,6 +458,8 @@ export default function TaskDetailPage() {
         </h2>
         <TaskProgress task={task} />
       </section>
+
+      <TaskModelRouting task={task} />
 
       <section className="card" aria-labelledby="logs-heading">
         <div className="card-heading">
