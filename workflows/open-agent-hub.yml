@@ -11,6 +11,7 @@ name: Open Agent Hub task runner
 #   Variable: OPEN_AGENT_HUB_URL
 #   Secrets:  OPEN_AGENT_HUB_RUNNER_SECRET
 #             OPEN_AGENT_HUB_CALLBACK_SECRET
+#             CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET when the hub is behind Cloudflare Access
 #             OPEN_AGENT_HUB_OPENCODE_API_KEY, OPEN_AGENT_HUB_OPENCODE_API_KEY_2, OPEN_AGENT_HUB_OPENCODE_API_KEY_3
 #             OPEN_AGENT_HUB_OPENROUTER_API_KEY, OPEN_AGENT_HUB_OPENROUTER_API_KEY_2, OPEN_AGENT_HUB_OPENROUTER_API_KEY_3
 #             OPEN_AGENT_HUB_GEMINI_API_KEY, OPEN_AGENT_HUB_GEMINI_API_KEY_2, OPEN_AGENT_HUB_GEMINI_API_KEY_3
@@ -47,6 +48,8 @@ jobs:
         env:
           HUB_URL: ${{ vars.OPEN_AGENT_HUB_URL }}
           RUNNER_SECRET: ${{ secrets.OPEN_AGENT_HUB_RUNNER_SECRET }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           TASK_ID: ${{ inputs.task_id }}
           RUN_ID: ${{ inputs.run_id }}
           TARGET_REPO: ${{ inputs.target_repository }}
@@ -121,6 +124,8 @@ jobs:
           if ! curl --fail --silent --show-error --max-time 30 --max-filesize 262144 \
             --header "Content-Type: application/json" \
             --header "x-execution-runner-secret: $RUNNER_SECRET" \
+            --header "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" \
+            --header "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
             --data-binary @"$STATE_DIR/context-request.json" \
             --output "$STATE_DIR/context.json" \
             "${HUB_URL}/api/execution/runner/context"; then
@@ -314,6 +319,8 @@ jobs:
         env:
           HUB_URL: ${{ vars.OPEN_AGENT_HUB_URL }}
           RUNNER_SECRET: ${{ secrets.OPEN_AGENT_HUB_RUNNER_SECRET }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           TASK_ID: ${{ inputs.task_id }}
           RUN_ID: ${{ inputs.run_id }}
           TARGET_REPO: ${{ inputs.target_repository }}
@@ -415,6 +422,8 @@ jobs:
           if ! curl --fail --silent --show-error --max-time 30 --max-filesize 65536 \
             --header "Content-Type: application/json" \
             --header "x-execution-runner-secret: $RUNNER_SECRET" \
+            --header "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" \
+            --header "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
             --data-binary @"$STATE_DIR/token-request.json" \
             --output "$STATE_DIR/token-response.json" \
             "${HUB_URL}/api/execution/runner/token"; then
@@ -608,6 +617,8 @@ jobs:
             'GH_TOKEN',
             'CALLBACK_SECRET',
             'RUNNER_SECRET',
+            'CF_ACCESS_CLIENT_ID',
+            'CF_ACCESS_CLIENT_SECRET',
             'HUB_URL',
             'STATE_DIR',
             'GITHUB_ENV',
@@ -812,7 +823,7 @@ jobs:
           umask 077
           export NODE_OPTIONS=''
           export BASH_ENV=''
-          unset GITHUB_TOKEN GH_TOKEN CALLBACK_SECRET RUNNER_SECRET HUB_URL TARGET_TOKEN GIT_ASKPASS SSH_ASKPASS 2>/dev/null || true
+          unset GITHUB_TOKEN GH_TOKEN CALLBACK_SECRET RUNNER_SECRET CF_ACCESS_CLIENT_ID CF_ACCESS_CLIENT_SECRET HUB_URL TARGET_TOKEN GIT_ASKPASS SSH_ASKPASS 2>/dev/null || true
           git config --local --unset-all http.extraHeader 2>/dev/null || true
           git config --local --unset-all credential.helper 2>/dev/null || true
           git config --global --unset-all http.extraHeader 2>/dev/null || true
@@ -827,7 +838,7 @@ jobs:
           fi
           set +e
           (
-            unset STATE_DIR HUB_URL RUNNER_SECRET CALLBACK_SECRET TARGET_TOKEN GITHUB_TOKEN GH_TOKEN
+            unset STATE_DIR HUB_URL RUNNER_SECRET CALLBACK_SECRET CF_ACCESS_CLIENT_ID CF_ACCESS_CLIENT_SECRET TARGET_TOKEN GITHUB_TOKEN GH_TOKEN
             bash -c "$CHECKS_COMMAND"
           )
           code=$?
@@ -849,6 +860,8 @@ jobs:
         env:
           HUB_URL: ${{ vars.OPEN_AGENT_HUB_URL }}
           RUNNER_SECRET: ${{ secrets.OPEN_AGENT_HUB_RUNNER_SECRET }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           TASK_ID: ${{ inputs.task_id }}
           RUN_ID: ${{ inputs.run_id }}
           TARGET_REPO: ${{ inputs.target_repository }}
@@ -958,6 +971,8 @@ jobs:
           if ! curl --fail --silent --show-error --max-time 30 --max-filesize 65536 \
             --header "Content-Type: application/json" \
             --header "x-execution-runner-secret: $RUNNER_SECRET" \
+            --header "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" \
+            --header "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
             --data-binary @"$STATE_DIR/token-request.json" \
             --output "$STATE_DIR/token-response.json" \
             "${HUB_URL}/api/execution/runner/token"; then
@@ -1039,6 +1054,8 @@ jobs:
         env:
           HUB_URL: ${{ vars.OPEN_AGENT_HUB_URL }}
           RUNNER_SECRET: ${{ secrets.OPEN_AGENT_HUB_RUNNER_SECRET }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           TASK_ID: ${{ inputs.task_id }}
           RUN_ID: ${{ inputs.run_id }}
           TARGET_REPO: ${{ inputs.target_repository }}
@@ -1140,6 +1157,8 @@ jobs:
           if ! curl --fail --silent --show-error --max-time 30 --max-filesize 65536 \
             --header "Content-Type: application/json" \
             --header "x-execution-runner-secret: $RUNNER_SECRET" \
+            --header "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" \
+            --header "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
             --data-binary @"$STATE_DIR/token-request.json" \
             --output "$STATE_DIR/token-response.json" \
             "${HUB_URL}/api/execution/runner/token"; then
@@ -1247,6 +1266,8 @@ jobs:
         env:
           HUB_URL: ${{ vars.OPEN_AGENT_HUB_URL }}
           CALLBACK_SECRET: ${{ secrets.OPEN_AGENT_HUB_CALLBACK_SECRET }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           RUN_ID: ${{ inputs.run_id }}
           TASK_ID: ${{ inputs.task_id }}
           TARGET_REPO: ${{ inputs.target_repository }}
@@ -1506,6 +1527,8 @@ jobs:
               key.startsWith('OPEN_AGENT_HUB_') ||
               key === 'CALLBACK_SECRET' ||
               key === 'RUNNER_SECRET' ||
+              key === 'CF_ACCESS_CLIENT_ID' ||
+              key === 'CF_ACCESS_CLIENT_SECRET' ||
               key === 'HUB_URL' ||
               key === 'STATE_DIR' ||
               key === 'GITHUB_TOKEN' ||
@@ -1607,5 +1630,7 @@ jobs:
           curl --fail-with-body --silent --show-error --max-time 30 \
             --header "Content-Type: application/json" \
             --header "x-execution-callback-secret: $CALLBACK_SECRET" \
+            --header "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" \
+            --header "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
             --data-binary @"$BODY_FILE" \
             "${HUB_URL}/api/execution/callback"

@@ -122,6 +122,10 @@ central-runner token endpoint returns only a short-lived repository-scoped token
    - `OPEN_AGENT_HUB_CALLBACK_SECRET`: same value as `HUB_EXECUTION_CALLBACK_SECRET`.
    - `OPEN_AGENT_HUB_RUNNER_SECRET`: same value as `HUB_EXECUTION_RUNNER_SECRET`.
    - `OPEN_AGENT_HUB_URL` (variable): hub HTTPS origin without trailing slash.
+   - If Cloudflare Access protects that origin, create an Access service token and a Service Auth
+     policy for this Worker. Store its client ID and secret as `CF_ACCESS_CLIENT_ID` and
+     `CF_ACCESS_CLIENT_SECRET` in the hub repository Actions secrets. The workflow sends both
+     headers to Access; the hub still verifies its own runner and callback secrets.
 5. In the hub's **API keys** page, manage the model pool:
    - Save up to three provider keys per provider (OpenCode, OpenRouter, or Google Gemini). Slot 1
      writes `OPEN_AGENT_HUB_OPENCODE_API_KEY` / `OPEN_AGENT_HUB_OPENROUTER_API_KEY` /
