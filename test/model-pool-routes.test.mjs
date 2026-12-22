@@ -6,6 +6,10 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { createGitHubProvider } from '../server/github-provider.mjs'
 import {
+  listModelProviders,
+  normalizeModelForProvider,
+} from '../server/model-providers.mjs'
+import {
   getAgentRouting,
   getModelCredential,
   listAgentModels,
@@ -22,6 +26,9 @@ import {
 } from './github-helpers.mjs'
 import { createClient, startTestServer } from './helpers.mjs'
 
+const OPENCODE_KEY = 'oc_sk_pool_opencode_secret_key_1234567890'
+const OPENCODE_SECRET_NAME = 'OPEN_AGENT_HUB_OPENCODE_API_KEY'
+const OPENCODE_MODEL = 'opencode/deepseek-v4.1-flash-free'
 const OPENROUTER_KEY = 'sk-or-v1-pool-openrouter-secret-key-1234567890'
 const OPENROUTER_KEY_2 = 'sk-or-v1-pool-openrouter-secret-key-2-abcdef123456'
 const OPENROUTER_KEY_3 = 'sk-or-v1-pool-openrouter-secret-key-3-fedcba654321'
@@ -199,8 +206,22 @@ test('credentials save up to three slots per provider without storing or returni
   try {
     const initial = await client.request('/api/github/model-pool')
     assert.equal(initial.status, 200, JSON.stringify(initial.body))
-    assert.equal(initial.body.providers.length, 2)
+    assert.equal(initial.body.providers.length, 3)
     assert.equal(initial.body.providers[0].maxCredentials, 3)
+    assert.deepEqual(initial.body.providers, listModelProviders())
+    const opencodeProvider = initial.body.providers.find((provider) => provider.id === 'opencode')
+    const openrouterProvider = initial.body.providers.find(
+      (provider) => provider.id === 'openrouter',
+    )
+    const geminiProvider = initial.body.providers.find((provider) => provider.id === 'gemini')
+    assert.ok(opencodeProvider.freeModels.length > 0)
+    assert.ok(opencodeProvider.freeModels.includes(OPENCODE_MODEL))
+    assert.ok(opencodeProvider.freeModels.every((modelId) => modelId.endsWith('-free')))
+    assert.equal(opencodeProvider.defaultModel, opencodeProvider.freeModels[0])
+    assert.ok(openrouterProvider.freeModels.length > 0)
+    assert.ok(openrouterProvider.freeModels.every((modelId) => modelId.endsWith(':free')))
+    assert.equal(openrouterProvider.defaultModel, openrouterProvider.freeModels[0])
+    assert.deepEqual(geminiProvider.freeModels, [GEMINI_MODEL])
     assert.deepEqual(initial.body.routing, {
       maxAttempts: 3,
       fallbackAcrossTags: true,
@@ -329,7 +350,8 @@ test('credential input validation rejects unsupported fields, providers, slots, 
   try {
     const cases = [
       [{ provider: 'openrouter', apiKey: OPENROUTER_KEY, extra: true }, '_form', 422],
-      [{ provider: 'opencode', apiKey: OPENROUTER_KEY }, 'provider', 422],
+      [{ provider: 'openai', apiKey: OPENROUTER_KEY }, 'provider', 422],
+      [{ provider: 'opencode', apiKey: OPENROUTER_KEY }, 'apiKey', 422],
       [{ provider: 'gemini', apiKey: OPENROUTER_KEY }, 'apiKey', 422],
       [{ provider: 'openrouter', apiKey: GEMINI_KEY }, 'apiKey', 422],
       [{ provider: 'openrouter', apiKey: 'short' }, 'apiKey', 422],
@@ -780,6 +802,123 @@ test('model connection test distinguishes config errors from temporary provider 
   }
 })
 
+test('OpenCode credentials use the OpenCode secret and connection test', async () => {
+  const calls = []
+  let nextResponse = null
+  const modelFetch = async (url, init) => {
+    calls.push({ url: String(url), init })
+    return nextResponse
+  }
+  const { server, client, mock, actionsKey, logs } = await setupPoolServer({ modelFetch })
+  try {
+    const credential = await saveCredential(client, {
+      provider: 'opencode',
+      apiKey: OPENCODE_KEY,
+    })
+    assert.equal(credential.status, 200, JSON.stringify(credential.body))
+    assert.equal(credential.body.credential.provider, 'opencode')
+    assert.equal(credential.body.credential.slot, 1)
+    assert.equal(credential.body.credential.secretName, OPENCODE_SECRET_NAME)
+    assert.equal(
+      credential.body.credential.keyHint,
+      `oc_sk_****${OPENCODE_KEY.slice(-4)}`,
+    )
+    assertNoSecrets(credential.body, [OPENCODE_KEY])
+    assert.equal(mock.state.calls.actionsSecretPut[0].secretName, OPENCODE_SECRET_NAME)
+    assert.equal(
+      actionsKey.decrypt(mock.state.calls.actionsSecretPut[0].payload.encrypted_value),
+      OPENCODE_KEY,
+    )
+
+    const model = await addModel(client, {
+      provider: 'opencode',
+      modelId: OPENCODE_MODEL,
+      displayName: 'DeepSeek V4.1 Flash Free',
+      credentialId: credential.body.credential.id,
+      tags: ['coding'],
+    })
+    assert.equal(model.status, 201, JSON.stringify(model.body))
+
+    nextResponse = mockProviderResponse(200, {
+      data: [{ id: 'deepseek-v4.1-flash-free' }],
+    })
+    const ok = await client.request('/api/github/model-pool/test', {
+      method: 'POST',
+      body: {
+        provider: 'opencode',
+        model: OPENCODE_MODEL,
+        apiKey: OPENCODE_KEY,
+        credentialId: credential.body.credential.id,
+        modelEntryId: model.body.model.id,
+      },
+    })
+    assert.equal(ok.status, 200, JSON.stringify(ok.body))
+    assert.equal(ok.body.ok, true)
+    assert.equal(ok.body.code, 'ok')
+    assert.equal(ok.body.provider, 'opencode')
+    assert.equal(ok.body.model, OPENCODE_MODEL)
+    assert.equal(calls.at(-1).url, 'https://opencode.ai/inference/v1/models')
+    assert.equal(calls.at(-1).init.method, 'GET')
+    assert.equal(calls.at(-1).init.headers.Authorization, `Bearer ${OPENCODE_KEY}`)
+    assertNoSecrets(ok.body, [OPENCODE_KEY])
+
+    nextResponse = mockProviderResponse(401, { error: 'invalid api key' })
+    const invalid = await client.request('/api/github/model-pool/test', {
+      method: 'POST',
+      body: {
+        provider: 'opencode',
+        model: OPENCODE_MODEL,
+        apiKey: OPENCODE_KEY,
+      },
+    })
+    assert.equal(invalid.status, 200)
+    assert.equal(invalid.body.ok, false)
+    assert.equal(invalid.body.code, 'invalid_key')
+    assert.equal(invalid.body.temporary, false)
+    assert.match(invalid.body.message, /rejected the API key/)
+    assertNoSecrets(invalid.body, [OPENCODE_KEY])
+    assertNoSecrets(logs.join('\n'), [OPENCODE_KEY])
+  } finally {
+    await server.close()
+  }
+})
+
+test('providers default to free models while still accepting custom model ids by hand', () => {
+  const providers = listModelProviders()
+  assert.deepEqual(
+    providers.map((provider) => provider.id),
+    ['opencode', 'openrouter', 'gemini'],
+  )
+  for (const provider of providers) {
+    assert.ok(Array.isArray(provider.freeModels) && provider.freeModels.length > 0)
+    assert.equal(provider.defaultModel, provider.freeModels[0])
+    for (const modelId of provider.freeModels) {
+      assert.equal(normalizeModelForProvider(provider.id, modelId), modelId)
+    }
+  }
+  const opencode = providers.find((provider) => provider.id === 'opencode')
+  assert.ok(opencode.freeModels.includes(OPENCODE_MODEL))
+  assert.ok(opencode.freeModels.every((modelId) => modelId.endsWith('-free')))
+  assert.ok(
+    providers
+      .find((provider) => provider.id === 'openrouter')
+      .freeModels.every((modelId) => modelId.endsWith(':free')),
+  )
+  // Manual model ids remain valid for users who want to override the free defaults.
+  assert.equal(
+    normalizeModelForProvider('opencode', 'opencode/custom-manual-model'),
+    'opencode/custom-manual-model',
+  )
+  assert.equal(
+    normalizeModelForProvider('openrouter', 'openrouter/custom/manual-model'),
+    'openrouter/custom/manual-model',
+  )
+  assert.equal(
+    normalizeModelForProvider('gemini', 'google/gemini-custom-model'),
+    'google/gemini-custom-model',
+  )
+})
+
 test('UI panels render configured and disabled states and separate configuration from temporary failures', () => {
   const panel = readFileSync(
     new URL('../src/components/ModelKeyPanel.tsx', import.meta.url),
@@ -794,6 +933,10 @@ test('UI panels render configured and disabled states and separate configuration
   assert.match(panel, /Temporary provider failure/)
   assert.match(panel, /type="password"/)
   assert.match(panel, /apiKey: ''/)
+  assert.match(panel, /Free models are listed by default/)
+  assert.match(panel, /Custom model id/)
+  assert.match(panel, /Use a free model/)
+  assert.match(panel, /freeModelsForProvider/)
   assert.equal(/localStorage|sessionStorage/.test(panel), false)
 
   const taskDetail = readFileSync(

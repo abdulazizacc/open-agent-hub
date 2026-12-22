@@ -275,10 +275,7 @@ export function validateModelKeyBody(body) {
     } else {
       model = normalizeModelForProvider(provider.id, body.model)
       if (!model) {
-        errors.model =
-          provider.id === 'gemini'
-            ? 'Use a Gemini model id with the google/ prefix, for example google/gemini-3.8-flash.'
-            : 'Use an OpenRouter model id starting with openrouter/, for example openrouter/deepseek/deepseek-v4.1-flash.'
+        errors.model = `Use a ${provider.label} model id such as ${provider.defaultModel}.`
       }
     }
   }
@@ -365,10 +362,7 @@ function validateStrictModelId(value, provider, errors, field = 'modelId') {
   }
   const model = normalizeModelForProvider(provider.id, value)
   if (!model) {
-    errors[field] =
-      provider.id === 'gemini'
-        ? 'Use a Google model id with the google/ prefix, for example google/gemini-3.8-flash.'
-        : 'Use an OpenRouter model id starting with openrouter/, for example openrouter/deepseek/deepseek-v4.1-flash.'
+    errors[field] = `Use a ${provider.label} model id such as ${provider.defaultModel}.`
     return null
   }
   return model

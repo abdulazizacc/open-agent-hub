@@ -77,7 +77,7 @@ jobs:
           }
           const raw = process.env.MODEL_PLAN || ''
           if (!raw) {
-            fail('No model routing plan was sent. Add an OpenRouter or Google Gemini API key and an enabled model in Open Agent Hub.')
+            fail('No model routing plan was sent. Add an OpenCode, OpenRouter, or Google Gemini API key and an enabled model in Open Agent Hub.')
           }
           if (raw.length > 20000) fail('The model routing plan is too large.')
           let plan
@@ -88,7 +88,7 @@ jobs:
           }
           const attempts = Array.isArray(plan && plan.attempts) ? plan.attempts : []
           if (attempts.length < 1) {
-            fail('No enabled model is available for this task. Add an OpenRouter or Google Gemini API key and an enabled model in Open Agent Hub.')
+            fail('No enabled model is available for this task. Add an OpenCode, OpenRouter, or Google Gemini API key and an enabled model in Open Agent Hub.')
           }
           if (attempts.length > 5) fail('The model routing plan has too many attempts.')
           const modelPattern = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,219}$/
@@ -101,11 +101,14 @@ jobs:
               fail(`Model plan attempt ${index + 1} has an invalid model id.`)
             }
             const provider = attempt.provider
-            if (provider !== 'openrouter' && provider !== 'gemini') {
-              fail(`Unsupported model provider '${String(provider).slice(0, 40)}' in the model plan. Supported providers: openrouter, google/gemini. OpenCode Console is not supported as a provider.`)
+            if (provider !== 'opencode' && provider !== 'openrouter' && provider !== 'gemini') {
+              fail(`Unsupported model provider '${String(provider).slice(0, 40)}' in the model plan. Supported providers: opencode, openrouter, google/gemini.`)
             }
             if (!Number.isInteger(attempt.slot) || attempt.slot < 1 || attempt.slot > 3) {
               fail(`Model plan attempt ${index + 1} has an invalid credential slot.`)
+            }
+            if (provider === 'opencode' && !attempt.modelId.startsWith('opencode/')) {
+              fail(`Model plan attempt ${index + 1} does not match its provider.`)
             }
             if (provider === 'openrouter' && !attempt.modelId.startsWith('openrouter/')) {
               fail(`Model plan attempt ${index + 1} does not match its provider.`)
@@ -142,6 +145,9 @@ jobs:
         id: agent
         env:
           TASK_PROMPT: ${{ inputs.prompt }}
+          OPEN_AGENT_HUB_OPENCODE_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY }}
+          OPEN_AGENT_HUB_OPENCODE_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY_2 }}
+          OPEN_AGENT_HUB_OPENCODE_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY_3 }}
           OPEN_AGENT_HUB_OPENROUTER_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_OPENROUTER_API_KEY }}
           OPEN_AGENT_HUB_OPENROUTER_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_OPENROUTER_API_KEY_2 }}
           OPEN_AGENT_HUB_OPENROUTER_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_OPENROUTER_API_KEY_3 }}
@@ -153,7 +159,10 @@ jobs:
           node <<'NODE'
           const fs = require('node:fs')
           const path = require('node:path')
-          const { spawn } = require('node:child_process')
+          const { execFileSync, spawn } = require('node:child_process')
+          // Each model attempt is a separate `opencode run --model ...` process.
+          // Model switching therefore happens only between complete attempts,
+          // never inside a single in-flight provider request.
 
           const stateDir = process.env.STATE_DIR
           const plan = JSON.parse(fs.readFileSync(path.join(stateDir, 'model-plan.json'), 'utf8'))
@@ -162,6 +171,15 @@ jobs:
           const attempts = []
           const RETRYABLE = new Set(['rate_limit', 'transient', 'timeout', 'model_unavailable', 'missing_key'])
           const providerSecrets = {
+            opencode: {
+              label: 'OpenCode',
+              keys: [
+                'OPEN_AGENT_HUB_OPENCODE_API_KEY_1',
+                'OPEN_AGENT_HUB_OPENCODE_API_KEY_2',
+                'OPEN_AGENT_HUB_OPENCODE_API_KEY_3',
+              ],
+              names: ['OPENCODE_API_KEY'],
+            },
             openrouter: {
               label: 'OpenRouter',
               keys: [
@@ -200,6 +218,12 @@ jobs:
             fs.writeFileSync(path.join(stateDir, 'agent-error'), message)
             console.error(`::error title=Open Agent Hub agent run failed::${message}`)
             process.exitCode = 1
+          }
+          const resetWorkspace = () => {
+            const baseSha = process.env.BASE_SHA
+            if (!baseSha) throw new Error('BASE_SHA is not available to reset the workspace.')
+            execFileSync('git', ['reset', '--hard', baseSha], { stdio: 'inherit' })
+            execFileSync('git', ['clean', '-fd'], { stdio: 'inherit' })
           }
           const classify = (text, timedOut, code) => {
             if (timedOut || code === 124) return 'timeout'
@@ -311,6 +335,14 @@ jobs:
               })
               writeAttempts()
               if (RETRYABLE.has(reason) && index < plan.attempts.length - 1) {
+                try {
+                  resetWorkspace()
+                } catch (error) {
+                  failState(
+                    `The workspace could not be reset before falling back from '${attempt.modelId}': ${error && error.message ? error.message : 'unknown error'}`,
+                  )
+                  return
+                }
                 console.log(
                   `::warning title=Open Agent Hub model fallback::${attempt.modelId} failed (${reason}); trying the next configured model.`,
                 )

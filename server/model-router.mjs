@@ -4,6 +4,12 @@
 // non-secret model ids and provider/slot references to GitHub Actions. Provider
 // keys stay in Actions secrets and are never part of a routing plan.
 
+import {
+  getModelProvider,
+  isValidCredentialSlot,
+  isValidModelForProvider,
+} from './model-providers.mjs'
+
 export const MODEL_TAGS = Object.freeze([
   'general',
   'coding',
@@ -121,10 +127,15 @@ function normalizeTags(tags) {
 /**
  * Build an ordered, bounded list of model attempts for one task.
  *
- * Enabled models whose credential exists and whose capability tags match the
- * task come first (by priority). Remaining enabled models follow only when
- * fallbackAcrossTags is enabled. `legacyConfig` keeps an already-saved
- * single-model setting usable until the model pool has models.
+ * Enabled models whose credential metadata is valid and whose capability tags
+ * match the task come first (by priority). Remaining enabled models follow
+ * only when fallbackAcrossTags is enabled. `legacyConfig` keeps an
+ * already-saved single-model setting usable until the model pool has models.
+ *
+ * The returned plan is a per-run snapshot: callers build it when a run starts
+ * and must not rebuild or mutate it for a run that is already executing.
+ * `diagnostics` explains why entries were skipped so callers can return
+ * actionable errors without exposing credential values.
  */
 export function buildRoutingPlan({
   models = [],
@@ -138,17 +149,71 @@ export function buildRoutingPlan({
   const credentialIds = new Set(credentials.map((credential) => credential.id))
   const credentialsById = new Map(credentials.map((credential) => [credential.id, credential]))
   const candidates = []
+  const diagnostics = {
+    totalModels: Array.isArray(models) ? models.length : 0,
+    enabledModels: 0,
+    eligibleModels: 0,
+    skipped: {
+      disabled: 0,
+      unsupported_provider: 0,
+      invalid_model: 0,
+      missing_credential: 0,
+      invalid_credential: 0,
+      invalid_credential_slot: 0,
+      provider_mismatch: 0,
+    },
+    invalidCredentials: [],
+  }
 
   for (const model of models) {
-    if (!model || model.enabled === false) continue
+    if (!model) continue
+    if (model.enabled === false || model.enabled === 0) {
+      diagnostics.skipped.disabled += 1
+      continue
+    }
+    diagnostics.enabledModels += 1
+    const provider = getModelProvider(model.provider)
+    if (!provider) {
+      diagnostics.skipped.unsupported_provider += 1
+      continue
+    }
+    if (!isValidModelForProvider(provider.id, model.modelId)) {
+      diagnostics.skipped.invalid_model += 1
+      continue
+    }
     const credential = credentialsById.get(model.credentialId)
-    if (!credential || !credentialIds.has(credential.id)) continue
-    if (credential.provider !== model.provider) continue
-    if (credential.validationStatus === 'invalid') continue
+    if (!credential || !credentialIds.has(credential.id)) {
+      diagnostics.skipped.missing_credential += 1
+      continue
+    }
+    if (credential.provider !== provider.id) {
+      diagnostics.skipped.provider_mismatch += 1
+      continue
+    }
+    if (!isValidCredentialSlot(credential.slot)) {
+      diagnostics.skipped.invalid_credential_slot += 1
+      continue
+    }
+    if (credential.validationStatus === 'invalid') {
+      diagnostics.skipped.invalid_credential += 1
+      if (
+        !diagnostics.invalidCredentials.some(
+          (entry) => entry.provider === provider.id && entry.slot === credential.slot,
+        )
+      ) {
+        diagnostics.invalidCredentials.push({
+          provider: provider.id,
+          label: provider.label,
+          slot: credential.slot,
+        })
+      }
+      continue
+    }
+    diagnostics.eligibleModels += 1
     const tags = normalizeTags(model.tags)
     candidates.push({
       modelId: model.modelId,
-      provider: model.provider,
+      provider: provider.id,
       slot: credential.slot,
       displayName: model.displayName || model.modelId,
       priority: Number.isFinite(model.priority) ? model.priority : 100,
@@ -177,14 +242,18 @@ export function buildRoutingPlan({
             : 'priority fallback',
   }))
 
-  if (attempts.length === 0 && models.length === 0 && legacyConfig?.provider && legacyConfig?.model) {
-    attempts.push({
-      modelId: legacyConfig.model,
-      provider: legacyConfig.provider,
-      slot: 1,
-      displayName: legacyConfig.model,
-      reason: 'legacy active model',
-    })
+  const usedLegacy = attempts.length === 0 && models.length === 0
+  if (usedLegacy && legacyConfig?.provider && legacyConfig?.model) {
+    const provider = getModelProvider(legacyConfig.provider)
+    if (provider && isValidModelForProvider(provider.id, legacyConfig.model)) {
+      attempts.push({
+        modelId: legacyConfig.model,
+        provider: provider.id,
+        slot: 1,
+        displayName: legacyConfig.model,
+        reason: 'legacy active model',
+      })
+    }
   }
 
   return {
@@ -192,7 +261,76 @@ export function buildRoutingPlan({
     maxAttempts: settings.maxAttempts,
     timeoutSeconds: settings.attemptTimeoutSeconds,
     attempts,
+    diagnostics,
   }
+}
+
+function pluralModels(count) {
+  return `${count} enabled model${count === 1 ? '' : 's'}`
+}
+
+/**
+ * Explain why a routing plan has no eligible attempts, in actionable terms.
+ * Never includes credential values or key hints.
+ */
+export function describeEmptyRoutingPlan(plan) {
+  const fallback =
+    'No enabled model with a saved provider API key is available. Add a provider key and at least one enabled model in API keys.'
+  const diagnostics = plan?.diagnostics
+  if (!diagnostics || typeof diagnostics !== 'object') return fallback
+  if (diagnostics.totalModels === 0) {
+    return 'No enabled model is configured in the model pool. Add at least one enabled model and save its provider API key in API keys, then start the run again.'
+  }
+  if (diagnostics.enabledModels === 0) {
+    return 'No enabled model is available. Enable at least one model in API keys, then start the run again.'
+  }
+  const skipped = diagnostics.skipped ?? {}
+  const issues = []
+  if (skipped.invalid_credential > 0) {
+    const targets =
+      Array.isArray(diagnostics.invalidCredentials) && diagnostics.invalidCredentials.length > 0
+        ? diagnostics.invalidCredentials
+            .map((entry) => `${entry.label} key slot ${entry.slot}`)
+            .join(', ')
+        : 'a saved provider key'
+    issues.push(`The ${targets} is marked invalid; save a valid API key in API keys`)
+  }
+  if (skipped.missing_credential > 0) {
+    issues.push(
+      `${pluralModels(skipped.missing_credential)} reference a missing credential; choose a saved provider credential for each model in API keys`,
+    )
+  }
+  if (skipped.provider_mismatch > 0) {
+    issues.push(
+      `${pluralModels(skipped.provider_mismatch)} use a credential from a different provider; choose a matching credential in API keys`,
+    )
+  }
+  if (skipped.invalid_credential_slot > 0) {
+    issues.push(
+      `${pluralModels(skipped.invalid_credential_slot)} use an invalid credential slot; save the provider key again in API keys`,
+    )
+  }
+  if (skipped.unsupported_provider > 0) {
+    issues.push(
+      `${pluralModels(skipped.unsupported_provider)} use an unsupported provider; reconfigure them in API keys`,
+    )
+  }
+  if (skipped.invalid_model > 0) {
+    issues.push(
+      `${pluralModels(skipped.invalid_model)} have an invalid model id; update the model in API keys`,
+    )
+  }
+  if (issues.length > 0 && diagnostics.eligibleModels === 0) {
+    return `No enabled model is eligible to run. ${issues.join('. ')}. Then start the run again.`
+  }
+  if (diagnostics.eligibleModels > 0) {
+    const tags =
+      Array.isArray(plan?.taskTags) && plan.taskTags.length > 0
+        ? plan.taskTags.join(', ')
+        : 'general'
+    return `No enabled model matches this task's capability tags (${tags}) and fallback across tags is disabled. Enable a model with a matching tag, turn on fallback across tags in API keys, or adjust routing.`
+  }
+  return fallback
 }
 
 export function classifyProviderFailure(input) {

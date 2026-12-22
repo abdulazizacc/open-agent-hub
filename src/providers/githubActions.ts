@@ -6,7 +6,7 @@ import {
   type StartTaskResult,
   type TaskRunSnapshot,
 } from './ExecutionProvider'
-import type { Task } from '../types'
+import type { Task, TaskModelRouting } from '../types'
 import { getApiCsrfToken } from '../api/client'
 
 const NOT_CONFIGURED_MESSAGE =
@@ -81,7 +81,7 @@ function requestHeaders(): Record<string, string> {
 
 interface RunResponse {
   task: Task
-  run: { runUrl?: string | null } | null
+  run: { runUrl?: string | null; modelRouting?: TaskModelRouting } | null
 }
 
 function snapshotFrom(task: Task, run: RunResponse['run']): TaskRunSnapshot {
@@ -94,6 +94,7 @@ function snapshotFrom(task: Task, run: RunResponse['run']): TaskRunSnapshot {
     pullRequest: task.pullRequest,
     approvalNote: task.approvalNote,
     errorMessage: task.errorMessage,
+    modelRouting: run?.modelRouting ?? task.modelRouting,
   }
 }
 

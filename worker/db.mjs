@@ -590,12 +590,26 @@ export async function insertExecutionRun(db, run) {
   ])
 }
 
+async function attachExecutionRunRouting(db, run) {
+  if (!run) return run
+  const routing = await getExecutionRunRouting(db, run.id)
+  if (routing) {
+    run.modelRouting = {
+      selectedModel: routing.selectedModel,
+      attempts: routing.attempts,
+    }
+  }
+  return run
+}
+
 export async function getExecutionRun(db, id) {
   const { results } = await db
     .prepare('SELECT * FROM execution_runs WHERE id = ?')
     .bind(id)
     .all()
-  return results && results.length > 0 ? toExecutionRun(results[0]) : null
+  return results && results.length > 0
+    ? attachExecutionRunRouting(db, toExecutionRun(results[0]))
+    : null
 }
 
 export async function listExecutionRuns(db, taskId) {
@@ -603,7 +617,7 @@ export async function listExecutionRuns(db, taskId) {
     .prepare('SELECT * FROM execution_runs WHERE task_id = ? ORDER BY created_at ASC, rowid ASC')
     .bind(taskId)
     .all()
-  return (results ?? []).map(toExecutionRun)
+  return Promise.all((results ?? []).map((row) => attachExecutionRunRouting(db, toExecutionRun(row))))
 }
 
 export async function updateExecutionRun(db, id, patch) {

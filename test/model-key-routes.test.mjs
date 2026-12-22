@@ -16,12 +16,14 @@ import {
 } from './github-helpers.mjs'
 import { createClient, startTestServer } from './helpers.mjs'
 
+const OPENCODE_KEY = 'oc_sk_test_opencode_secret_key_1234567890'
 const OPENROUTER_KEY = 'sk-or-v1-test-openrouter-secret-key-1234567890'
 const ROTATED_OPENROUTER_KEY = 'sk-or-v1-rotated-openrouter-key-abcdef0123456789'
 const GEMINI_KEY = 'AIzaTestGeminiSecretKey1234567890'
 const OPENROUTER_MODEL = 'openrouter/deepseek/deepseek-v4.1-flash'
 const GEMINI_MODEL = 'google/gemini-3.8-flash'
 const MODEL_CONFIG_SECRET_NAME = 'OPEN_AGENT_HUB_MODEL_CONFIG'
+const OPENCODE_SECRET_NAME = 'OPEN_AGENT_HUB_OPENCODE_API_KEY'
 const OPENROUTER_SECRET_NAME = 'OPEN_AGENT_HUB_OPENROUTER_API_KEY'
 const GEMINI_SECRET_NAME = 'OPEN_AGENT_HUB_GEMINI_API_KEY'
 
@@ -215,7 +217,11 @@ test('model key route validates strict provider engine input without echoing the
       [{ apiKey: 'short' }, ['provider', 'apiKey']],
       [
         { provider: 'opencode', model: 'opencode/deepseek-v4.1-flash', apiKey: OPENROUTER_KEY },
-        'provider',
+        'apiKey',
+      ],
+      [
+        { provider: 'opencode', model: 'opencode/deepseek-v4.1-flash', apiKey: GEMINI_KEY },
+        'apiKey',
       ],
       [{ provider: 'openai', model: 'openai/gpt-5-mini', apiKey: OPENROUTER_KEY }, 'provider'],
       [{ provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: '' }, 'apiKey'],
@@ -299,7 +305,7 @@ test('provider key is sealed for each repository, stored write-only, and never r
     const expectedProviders = listModelProviders()
     assert.deepEqual(
       expectedProviders.map((provider) => provider.id),
-      ['openrouter', 'gemini'],
+      ['opencode', 'openrouter', 'gemini'],
     )
 
     const initial = await client.request('/api/github/model-key')
@@ -322,10 +328,14 @@ test('provider key is sealed for each repository, stored write-only, and never r
       repositoryUrl: 'https://github.com/acme-org/internal-tools',
       providers: expectedProviders.map((provider) => ({ ...provider, configured: false })),
     })
-    assert.equal(mock.state.calls.actionsSecretGet.length, 4)
+    assert.equal(mock.state.calls.actionsSecretGet.length, 6)
     for (const call of mock.state.calls.actionsSecretGet) {
       assert.equal(call.auth, `Bearer ${MOCK_GITHUB_SECRETS.installationToken}`)
-      assert.ok([OPENROUTER_SECRET_NAME, GEMINI_SECRET_NAME].includes(call.secretName))
+      assert.ok(
+        [OPENCODE_SECRET_NAME, OPENROUTER_SECRET_NAME, GEMINI_SECRET_NAME].includes(
+          call.secretName,
+        ),
+      )
     }
     assertNoSecrets(initial, knownSecrets(actionsKey))
 
@@ -428,8 +438,10 @@ test('provider key is sealed for each repository, stored write-only, and never r
     assert.equal(status.status, 200)
     assert.deepEqual(status.body.current, save.body.config)
     for (const project of status.body.projects) {
+      const opencode = project.providers.find((provider) => provider.id === 'opencode')
       const openrouter = project.providers.find((provider) => provider.id === 'openrouter')
       const gemini = project.providers.find((provider) => provider.id === 'gemini')
+      assert.equal(opencode.configured, false)
       assert.equal(openrouter.configured, true)
       assert.equal(typeof openrouter.updatedAt, 'string')
       assert.equal(openrouter.error, undefined)

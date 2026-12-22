@@ -121,14 +121,19 @@ never stores or returns GitHub tokens, client secrets, or private keys.
    - `OPEN_AGENT_HUB_CALLBACK_SECRET` (secret): same value as the hub's `HUB_EXECUTION_CALLBACK_SECRET`.
    - `OPEN_AGENT_HUB_URL` (variable): hub origin without trailing slash.
 5. In the hub's **API keys** page, manage the model pool:
-   - Save up to three provider keys per provider (OpenRouter or Google Gemini). Slot 1 writes
-     `OPEN_AGENT_HUB_OPENROUTER_API_KEY` / `OPEN_AGENT_HUB_GEMINI_API_KEY`; slots 2 and 3 write the
-     same names with `_2` / `_3` suffixes. Saving an existing slot rotates that slot's key. Raw keys
-     are written to each registered project's GitHub Actions secrets, never returned to the browser,
-     and only metadata plus a masked key hint are stored in D1.
+   - Save up to three provider keys per provider (OpenCode, OpenRouter, or Google Gemini). Slot 1
+     writes `OPEN_AGENT_HUB_OPENCODE_API_KEY` / `OPEN_AGENT_HUB_OPENROUTER_API_KEY` /
+     `OPEN_AGENT_HUB_GEMINI_API_KEY`; slots 2 and 3 write the same names with `_2` / `_3` suffixes.
+     Saving an existing slot rotates that slot's key. Raw keys are written to each registered
+     project's GitHub Actions secrets, never returned to the browser, and only metadata plus a
+     masked key hint are stored in D1.
    - Add multiple model entries per provider with a display name, enabled flag, priority (lower runs
      first), and capability tags (`general`, `coding`, `planning`, `fast`, `simple`, `review`,
-     `docs`). Enabled models with a valid saved credential participate in routing.
+     `docs`). The model picker lists free models by default: OpenCode free models such as
+     `opencode/deepseek-v4.1-flash-free`, OpenRouter `:free` models, and Gemini Flash's free tier.
+     Choose **Custom model id** to enter any other valid provider model id by hand. Free model
+     catalogs can change over time; refresh the picker or use a custom model id if one is retired.
+     Enabled models with a valid saved credential participate in routing.
    - Adjust routing limits: maximum attempts (1–5), attempt timeout (30–3600 seconds), and whether
      to fall back across enabled models that do not match the task's capability tags.
    - Use **Test connection** with a pasted key to validate a provider key/model without revealing
@@ -137,7 +142,10 @@ never stores or returns GitHub tokens, client secrets, or private keys.
    Task dispatch sends a non-secret `model_plan` input with the ordered attempts, and the workflow
    tries each attempt within the timeout, falling back on rate limits, transient provider errors,
    timeouts, unavailable models, and missing keys. Authentication, user-input, and agent errors stop
-   fallback immediately. Selected model and attempt outcomes are reported back to the hub as
+   fallback immediately. Model switching happens only between complete attempts: each attempt is a
+   separate `opencode run --model ...` process, never a model change inside one in-flight request,
+   and the workspace is reset to the base commit before each retry so partial edits from a failed
+   model do not carry over. Selected model and attempt outcomes are reported back to the hub as
    `modelRouting` in the callback.
 6. Open a queued task (it starts automatically) or call `POST /api/tasks/:id/runs`. Dispatch sends
    only non-secret inputs; callbacks are authenticated with the shared secret and replay-protected
@@ -177,8 +185,11 @@ the existing Secrets permission for provider keys.
 | `VITE_APP_NAME` | Public browser UI title. Never put secrets in `VITE_*`. |
 
 Model API keys are not Worker/Node env vars: they are saved from the hub UI and stored only as the
-provider-specific GitHub Actions secrets (`OPEN_AGENT_HUB_OPENROUTER_API_KEY`,
-`OPEN_AGENT_HUB_GEMINI_API_KEY`, plus `_2`/`_3` for additional credential slots) per repository.
+provider-specific GitHub Actions secrets (`OPEN_AGENT_HUB_OPENCODE_API_KEY`,
+`OPEN_AGENT_HUB_OPENROUTER_API_KEY`, `OPEN_AGENT_HUB_GEMINI_API_KEY`, plus `_2`/`_3` for additional
+credential slots) per repository. In the workflow, the OpenCode provider key is passed to the
+OpenCode CLI as `OPENCODE_API_KEY`, OpenRouter as `OPENROUTER_API_KEY`, and Gemini as
+`GEMINI_API_KEY` (plus its Google aliases).
 D1 stores the provider credential slots, model entries, routing settings, and execution run routing
 metadata; the workflow receives the ordered, non-secret `model_plan` at dispatch time and needs no
 manual edits or legacy `OPEN_AGENT_HUB_MODEL_CONFIG` secret.

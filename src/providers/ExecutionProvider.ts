@@ -3,6 +3,7 @@ import type {
   PullRequestInfo,
   Task,
   TaskLogEntry,
+  TaskModelRouting,
   TaskStatus,
   TestResult,
 } from '../types'
@@ -38,6 +39,7 @@ export interface TaskRunSnapshot {
   pullRequest?: PullRequestInfo
   approvalNote?: string
   errorMessage?: string
+  modelRouting?: TaskModelRouting
 }
 
 export interface ExecutionProvider {

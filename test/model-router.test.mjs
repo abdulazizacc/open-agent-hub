@@ -6,6 +6,7 @@ import {
   buildRoutingPlan,
   classifyProviderFailure,
   deriveTaskTags,
+  describeEmptyRoutingPlan,
   isRetryableAttemptReason,
   normalizeRouting,
   runModelPlan,
@@ -384,4 +385,56 @@ test('runModelPlan caps attempts at the plan maxAttempts and catches thrown atte
   })
   assert.equal(overLimitCalls, MAX_ATTEMPTS_LIMIT)
   assert.equal(capped.attempts.length, MAX_ATTEMPTS_LIMIT)
+})
+
+test('routing diagnostics explain invalid credentials and empty eligible pools', () => {
+  const invalidCredentialPlan = buildRoutingPlan({
+    prompt: 'Implement the feature',
+    credentials: [
+      { id: 'mcr_bad', provider: 'openrouter', slot: 2, validationStatus: 'invalid' },
+    ],
+    models: [
+      model({
+        modelId: 'openrouter/z-ai/glm-5.3:free',
+        credentialId: 'mcr_bad',
+        tags: ['general'],
+      }),
+    ],
+  })
+  assert.equal(invalidCredentialPlan.attempts.length, 0)
+  assert.equal(invalidCredentialPlan.diagnostics.eligibleModels, 0)
+  assert.equal(invalidCredentialPlan.diagnostics.skipped.invalid_credential, 1)
+  assert.deepEqual(invalidCredentialPlan.diagnostics.invalidCredentials, [
+    { provider: 'openrouter', label: 'OpenRouter', slot: 2 },
+  ])
+  const invalidMessage = describeEmptyRoutingPlan(invalidCredentialPlan)
+  assert.match(invalidMessage, /OpenRouter key slot 2/)
+  assert.match(invalidMessage, /invalid/i)
+  assert.match(invalidMessage, /API keys/)
+
+  const missingCredentialPlan = buildRoutingPlan({
+    credentials: [],
+    models: [model({ credentialId: 'mcr_missing' })],
+  })
+  assert.match(describeEmptyRoutingPlan(missingCredentialPlan), /missing credential/i)
+
+  const disabledPlan = buildRoutingPlan({
+    models: [model({ enabled: false })],
+  })
+  assert.match(describeEmptyRoutingPlan(disabledPlan), /Enable at least one model/)
+
+  const emptyPlan = buildRoutingPlan({ models: [] })
+  assert.match(describeEmptyRoutingPlan(emptyPlan), /No enabled model is configured/)
+
+  const tagMismatchPlan = buildRoutingPlan({
+    prompt: 'Implement the coding feature and add tests',
+    credentials: CREDENTIALS,
+    routing: { maxAttempts: 3, fallbackAcrossTags: false, attemptTimeoutSeconds: 1800 },
+    models: [model({ tags: ['planning'] })],
+  })
+  assert.equal(tagMismatchPlan.diagnostics.eligibleModels, 1)
+  const tagMessage = describeEmptyRoutingPlan(tagMismatchPlan)
+  assert.match(tagMessage, /capability tags/)
+  assert.match(tagMessage, /fallback across tags/i)
+  assert.match(tagMessage, /coding/)
 })

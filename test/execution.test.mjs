@@ -444,16 +444,26 @@ test('the workflow validates a non-secret model plan and falls back across bound
     'utf8',
   )
   assert.equal(copy, workflow)
-  assert.equal(workflow.includes('opencode/*-free'), false)
   assert.equal(/keyless/i.test(workflow), false)
   assert.equal(/OPEN_AGENT_HUB_MODEL_KEY/.test(workflow), false)
   assert.equal(/vars\.OPEN_AGENT_HUB_MODEL\b/.test(workflow), false)
   assert.equal(/OPEN_AGENT_HUB_MODEL_CONFIGURED/.test(workflow), false)
-  assert.equal(/["'\s]opencode\//.test(workflow), false)
   assert.match(workflow, /model_plan:/)
   assert.match(workflow, /const plan = JSON\.parse/)
   assert.match(workflow, /No enabled model is available for this task/)
-  assert.match(workflow, /OpenCode Console is not supported as a provider/)
+  assert.match(workflow, /Supported providers: opencode, openrouter, google\/gemini/)
+  assert.match(
+    workflow,
+    /OPEN_AGENT_HUB_OPENCODE_API_KEY_1: \$\{\{ secrets\.OPEN_AGENT_HUB_OPENCODE_API_KEY \}\}/,
+  )
+  assert.match(
+    workflow,
+    /OPEN_AGENT_HUB_OPENCODE_API_KEY_2: \$\{\{ secrets\.OPEN_AGENT_HUB_OPENCODE_API_KEY_2 \}\}/,
+  )
+  assert.match(
+    workflow,
+    /OPEN_AGENT_HUB_OPENCODE_API_KEY_3: \$\{\{ secrets\.OPEN_AGENT_HUB_OPENCODE_API_KEY_3 \}\}/,
+  )
   assert.match(
     workflow,
     /OPEN_AGENT_HUB_OPENROUTER_API_KEY_1: \$\{\{ secrets\.OPEN_AGENT_HUB_OPENROUTER_API_KEY \}\}/,
@@ -478,6 +488,7 @@ test('the workflow validates a non-secret model plan and falls back across bound
     workflow,
     /OPEN_AGENT_HUB_GEMINI_API_KEY_3: \$\{\{ secrets\.OPEN_AGENT_HUB_GEMINI_API_KEY_3 \}\}/,
   )
+  assert.match(workflow, /OPENCODE_API_KEY/)
   assert.match(workflow, /OPENROUTER_API_KEY/)
   assert.match(workflow, /GEMINI_API_KEY/)
   assert.match(workflow, /GOOGLE_GENERATIVE_AI_API_KEY/)
@@ -841,6 +852,159 @@ test('startTaskRun refuses to dispatch when no enabled model has a credential', 
       return true
     },
   )
+  assert.equal(github.calls.dispatchWorkflow.length, 0)
+})
+
+test('startTaskRun builds a fresh plan per run and leaves earlier run routing snapshots untouched', async () => {
+  const credentials = [
+    { id: 'mcr_or', provider: 'openrouter', slot: 1, validationStatus: 'unknown' },
+  ]
+  const routing = { maxAttempts: 2, fallbackAcrossTags: true, attemptTimeoutSeconds: 300 }
+  const models = [
+    {
+      id: 'mdl_free_one',
+      provider: 'openrouter',
+      modelId: 'openrouter/z-ai/glm-5.3:free',
+      displayName: 'Free One',
+      credentialId: 'mcr_or',
+      enabled: true,
+      priority: 10,
+      tags: ['coding'],
+    },
+    {
+      id: 'mdl_free_two',
+      provider: 'openrouter',
+      modelId: 'openrouter/nvidia/nemotron-3.5-lightning:free',
+      displayName: 'Free Two',
+      credentialId: 'mcr_or',
+      enabled: true,
+      priority: 20,
+      tags: ['coding'],
+    },
+  ]
+  const github = createFakeGithub({ workflow: { id: '42', path: 'open-agent-hub.yml' } })
+  const firstTask = createTask({ prompt: 'Implement the feature and add tests' })
+  const firstStore = createModelPoolStore({
+    task: firstTask,
+    credentials,
+    models,
+    routing,
+  })
+  const firstRun = await startTaskRun(firstStore, github, firstTask.id)
+  const firstPlan = JSON.parse(github.calls.dispatchWorkflow[0].inputs.model_plan)
+  assert.deepEqual(
+    firstPlan.attempts.map((attempt) => attempt.modelId),
+    ['openrouter/z-ai/glm-5.3:free', 'openrouter/nvidia/nemotron-3.5-lightning:free'],
+  )
+  assert.deepEqual(
+    firstRun.run.modelRouting.attempts.map((attempt) => ({
+      modelId: attempt.modelId,
+      outcome: attempt.outcome,
+    })),
+    [
+      { modelId: 'openrouter/z-ai/glm-5.3:free', outcome: 'planned' },
+      { modelId: 'openrouter/nvidia/nemotron-3.5-lightning:free', outcome: 'planned' },
+    ],
+  )
+
+  // Change routing/model pool after the first run started; a new run uses the
+  // fresh plan while the first run's stored snapshot stays intact.
+  models.splice(0, models.length, {
+    id: 'mdl_custom',
+    provider: 'openrouter',
+    modelId: 'openrouter/custom/manual-model',
+    displayName: 'Custom',
+    credentialId: 'mcr_or',
+    enabled: true,
+    priority: 1,
+    tags: ['coding'],
+  })
+  routing.maxAttempts = 1
+  routing.fallbackAcrossTags = false
+  const secondTask = createTask({ prompt: 'Implement the feature and add tests' })
+  const secondStore = createModelPoolStore({
+    task: secondTask,
+    credentials,
+    models,
+    routing,
+  })
+  const secondRun = await startTaskRun(secondStore, github, secondTask.id)
+  const secondPlan = JSON.parse(github.calls.dispatchWorkflow[1].inputs.model_plan)
+  assert.deepEqual(secondPlan, {
+    attempts: [
+      {
+        modelId: 'openrouter/custom/manual-model',
+        provider: 'openrouter',
+        slot: 1,
+        displayName: 'Custom',
+        reason: 'capability:coding',
+      },
+    ],
+    maxAttempts: 1,
+    timeoutSeconds: 300,
+  })
+  assert.equal(secondRun.run.modelRouting.attempts[0].modelId, 'openrouter/custom/manual-model')
+  assert.equal(
+    firstStore.routingByRun.get(firstRun.run.id).attempts[0].modelId,
+    'openrouter/z-ai/glm-5.3:free',
+  )
+})
+
+test('startTaskRun returns actionable errors for invalid credentials and unmatched capability pools', async () => {
+  const github = createFakeGithub({ workflow: { id: '42', path: 'open-agent-hub.yml' } })
+  const invalidTask = createTask()
+  const invalidStore = createModelPoolStore({
+    task: invalidTask,
+    credentials: [
+      { id: 'mcr_bad', provider: 'openrouter', slot: 1, validationStatus: 'invalid' },
+    ],
+    models: [
+      {
+        id: 'mdl_invalid',
+        provider: 'openrouter',
+        modelId: 'openrouter/z-ai/glm-5.3:free',
+        displayName: 'Invalid key model',
+        credentialId: 'mcr_bad',
+        enabled: true,
+        priority: 1,
+        tags: ['coding'],
+      },
+    ],
+  })
+  await assert.rejects(startTaskRun(invalidStore, github, invalidTask.id), (error) => {
+    assert.ok(error instanceof ExecutionRunnerError)
+    assert.equal(error.code, 'model_pool_empty')
+    assert.equal(error.status, 409)
+    assert.match(error.message, /OpenRouter key slot 1/)
+    assert.match(error.message, /invalid/i)
+    return true
+  })
+
+  const unmatchedTask = createTask({ prompt: 'Implement the coding feature and add tests' })
+  const unmatchedStore = createModelPoolStore({
+    task: unmatchedTask,
+    credentials: [{ id: 'mcr_or', provider: 'openrouter', slot: 1, validationStatus: 'unknown' }],
+    models: [
+      {
+        id: 'mdl_planning',
+        provider: 'openrouter',
+        modelId: 'openrouter/z-ai/glm-5.3:free',
+        displayName: 'Planner',
+        credentialId: 'mcr_or',
+        enabled: true,
+        priority: 1,
+        tags: ['planning'],
+      },
+    ],
+    routing: { maxAttempts: 3, fallbackAcrossTags: false, attemptTimeoutSeconds: 1800 },
+  })
+  await assert.rejects(startTaskRun(unmatchedStore, github, unmatchedTask.id), (error) => {
+    assert.ok(error instanceof ExecutionRunnerError)
+    assert.equal(error.code, 'model_pool_empty')
+    assert.match(error.message, /capability tags/)
+    assert.match(error.message, /fallback across tags/i)
+    return true
+  })
   assert.equal(github.calls.dispatchWorkflow.length, 0)
 })
 

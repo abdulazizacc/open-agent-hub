@@ -5,7 +5,7 @@
 // SQLite-backed store (createExecutionStore in server/db.mjs) and a GitHub
 // provider adapter; the Worker wires its own D1-backed store.
 
-import { buildRoutingPlan } from './model-router.mjs'
+import { buildRoutingPlan, describeEmptyRoutingPlan } from './model-router.mjs'
 
 const CALLBACK_STATUSES = ['running', 'completed', 'failed', 'cancelled']
 const LOG_LEVELS = ['info', 'success', 'warning', 'error']
@@ -29,10 +29,8 @@ function isRecord(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function hasOnlyKeys(record, keys) {
-  const recordKeys = Object.keys(record)
-  if (recordKeys.length !== keys.length) return false
-  return keys.every((key) => Object.prototype.hasOwnProperty.call(record, key))
+function hasOnlyAllowedKeys(record, keys) {
+  return Object.keys(record).every((key) => keys.includes(key))
 }
 
 function createId(prefix) {
@@ -125,7 +123,7 @@ function validateModelRouting(routing) {
   if (!isRecord(routing)) {
     throw new ExecutionRunnerError('invalid_callback', 'modelRouting must be an object.')
   }
-  if (!hasOnlyKeys(routing, ['selectedModel', 'attempts'])) {
+  if (!hasOnlyAllowedKeys(routing, ['selectedModel', 'attempts'])) {
     throw new ExecutionRunnerError(
       'invalid_callback',
       'modelRouting contains an unsupported field.',
@@ -152,7 +150,7 @@ function validateModelRouting(routing) {
         `modelRouting attempt ${index} must be an object.`,
       )
     }
-    if (!hasOnlyKeys(attempt, ['modelId', 'provider', 'outcome', 'reason'])) {
+    if (!hasOnlyAllowedKeys(attempt, ['modelId', 'provider', 'outcome', 'reason'])) {
       throw new ExecutionRunnerError(
         'invalid_callback',
         `modelRouting attempt ${index} contains an unsupported field.`,
@@ -331,7 +329,7 @@ export async function startTaskRun(store, github, taskId) {
     if (routingPlan.attempts.length === 0) {
       throw new ExecutionRunnerError(
         'model_pool_empty',
-        'No enabled model with a saved provider API key is available. Add a provider key and at least one enabled model in API keys.',
+        describeEmptyRoutingPlan(routingPlan),
         409,
       )
     }
@@ -351,8 +349,11 @@ export async function startTaskRun(store, github, taskId) {
   }
   await store.insertExecutionRun(run)
 
-  if (routingPlan && typeof store.setExecutionRunRouting === 'function') {
-    await store.setExecutionRunRouting(run.id, {
+  // Snapshot the dynamically built plan for this run. Model-pool or routing
+  // changes made later only affect newly started runs, never this executing run.
+  let plannedRouting = null
+  if (routingPlan) {
+    plannedRouting = {
       selectedModel: null,
       attempts: routingPlan.attempts.map((attempt) => ({
         modelId: attempt.modelId,
@@ -360,7 +361,10 @@ export async function startTaskRun(store, github, taskId) {
         outcome: 'planned',
         reason: attempt.reason,
       })),
-    })
+    }
+    if (typeof store.setExecutionRunRouting === 'function') {
+      await store.setExecutionRunRouting(run.id, plannedRouting)
+    }
   }
 
   const inputs = {
@@ -371,7 +375,13 @@ export async function startTaskRun(store, github, taskId) {
   }
   if (routingPlan) {
     inputs.model_plan = JSON.stringify({
-      attempts: routingPlan.attempts,
+      attempts: routingPlan.attempts.map((attempt) => ({
+        modelId: attempt.modelId,
+        provider: attempt.provider,
+        slot: attempt.slot,
+        displayName: attempt.displayName,
+        reason: attempt.reason,
+      })),
       maxAttempts: routingPlan.maxAttempts,
       timeoutSeconds: routingPlan.timeoutSeconds,
     })
@@ -466,7 +476,11 @@ export async function startTaskRun(store, github, taskId) {
     ],
   })
 
-  return { run: await store.getExecutionRun(run.id), task: await store.getTask(task.id) }
+  const storedRun = await store.getExecutionRun(run.id)
+  if (storedRun && plannedRouting && !storedRun.modelRouting) {
+    storedRun.modelRouting = plannedRouting
+  }
+  return { run: storedRun, task: await store.getTask(task.id) }
 }
 
 export async function applyExecutionCallback(store, payload) {
@@ -546,7 +560,10 @@ export async function applyExecutionCallback(store, payload) {
   }
   await store.updateExecutionRun(run.id, runPatch)
   if (payload.modelRouting && typeof store.setExecutionRunRouting === 'function') {
-    await store.setExecutionRunRouting(run.id, payload.modelRouting)
+    await store.setExecutionRunRouting(run.id, {
+      selectedModel: payload.modelRouting.selectedModel ?? null,
+      attempts: payload.modelRouting.attempts.map((attempt) => ({ ...attempt })),
+    })
   }
 
   return { task: await store.getTask(task.id) }

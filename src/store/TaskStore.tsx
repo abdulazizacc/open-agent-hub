@@ -26,6 +26,7 @@ function mergeTaskSnapshot(task: Task, snapshot: TaskRunSnapshot): Task {
     pullRequest: snapshot.pullRequest,
     approvalNote: snapshot.approvalNote,
     errorMessage: snapshot.errorMessage,
+    modelRouting: snapshot.modelRouting ?? task.modelRouting,
   }
 }
 

@@ -124,6 +124,7 @@ export interface ModelProviderInfo {
   label: string
   secretName: string
   defaultModel: string
+  freeModels?: string[]
   envNames: string[]
   keyHint: string
   maxCredentials?: number

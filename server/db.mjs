@@ -530,16 +530,28 @@ function toExecutionRun(row) {
   return run
 }
 
+function attachExecutionRunRouting(db, run) {
+  if (!run) return run
+  const routing = getExecutionRunRouting(db, run.id)
+  if (routing) {
+    run.modelRouting = {
+      selectedModel: routing.selectedModel,
+      attempts: routing.attempts,
+    }
+  }
+  return run
+}
+
 export function getExecutionRun(db, id) {
   const row = db.prepare('SELECT * FROM execution_runs WHERE id = ?').get(id)
-  return row ? toExecutionRun(row) : null
+  return row ? attachExecutionRunRouting(db, toExecutionRun(row)) : null
 }
 
 export function listExecutionRuns(db, taskId) {
   return db
     .prepare('SELECT * FROM execution_runs WHERE task_id = ? ORDER BY created_at ASC, rowid ASC')
     .all(taskId)
-    .map(toExecutionRun)
+    .map((row) => attachExecutionRunRouting(db, toExecutionRun(row)))
 }
 
 export function updateExecutionRunRows(db, id, patch) {

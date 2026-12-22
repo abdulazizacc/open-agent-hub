@@ -1135,6 +1135,9 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
       details.body.run.runUrl,
       'https://github.com/octocat/private-notes/actions/runs/9001',
     )
+    assert.equal(details.body.run.modelRouting.selectedModel, modelId)
+    assert.equal(details.body.run.modelRouting.attempts.length, 2)
+    assert.equal(details.body.run.modelRouting.attempts[0].reason, 'rate_limit')
 
     const replay = await client.request('/api/execution/callback', {
       method: 'POST',
@@ -1306,11 +1309,12 @@ test('Worker saves a sealed model key to GitHub Actions without storing or retur
     assert.equal(before.status, 200, JSON.stringify(before.body))
     assert.equal(before.body.modelSecretName, 'OPEN_AGENT_HUB_MODEL_CONFIG')
     assert.equal(before.body.current, null)
-    assert.equal(before.body.providers.length, 2)
+    assert.equal(before.body.providers.length, 3)
+    assert.ok(before.body.providers.some((provider) => provider.id === 'opencode'))
     assert.equal(before.body.projects.length, 1)
     assert.equal(before.body.projects[0].projectId, project.id)
     assert.equal(before.body.projects[0].configured, undefined)
-    assert.equal(before.body.projects[0].providers.length, 2)
+    assert.equal(before.body.projects[0].providers.length, 3)
     for (const provider of before.body.projects[0].providers) {
       assert.equal(provider.configured, false)
     }
@@ -1436,7 +1440,7 @@ test('Worker persists the model pool, multiple slots, and routing in D1 without 
 
     const empty = await client.request('/api/github/model-pool')
     assert.equal(empty.status, 200, JSON.stringify(empty.body))
-    assert.equal(empty.body.providers.length, 2)
+    assert.equal(empty.body.providers.length, 3)
     assert.equal(empty.body.credentials.length, 0)
     assert.equal(empty.body.projects[0].credentials.length, 0)
 

@@ -105,6 +105,86 @@ export async function probeProviderModel({
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
+    if (provider.id === 'opencode') {
+      const response = await fetchImpl('https://opencode.ai/inference/v1/models', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${apiKey.trim()}`,
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      })
+      if (response.status === 401 || response.status === 403) {
+        return result({
+          ...base,
+          ok: false,
+          code: PROVIDER_TEST_CODES.invalidKey,
+          message: `${provider.label} rejected the API key. Check the key and try again.`,
+          checkedAt,
+        })
+      }
+      if (response.status === 429) {
+        return result({
+          ...base,
+          ok: false,
+          code: PROVIDER_TEST_CODES.rateLimited,
+          temporary: true,
+          message: `${provider.label} is rate limiting requests right now. Try again later.`,
+          checkedAt,
+        })
+      }
+      if (!response.ok) {
+        return result({
+          ...base,
+          ok: false,
+          code: PROVIDER_TEST_CODES.unreachable,
+          temporary: response.status >= 500 || response.status === 408,
+          message:
+            response.status >= 500
+              ? `${provider.label} is temporarily unavailable (HTTP ${response.status}).`
+              : `${provider.label} rejected the connection check (HTTP ${response.status}).`,
+          checkedAt,
+        })
+      }
+      let body = null
+      try {
+        body = await response.json()
+      } catch {
+        body = null
+      }
+      const ids = Array.isArray(body?.data)
+        ? body.data
+            .map((entry) => (entry && typeof entry.id === 'string' ? entry.id : null))
+            .filter(Boolean)
+        : null
+      if (!ids) {
+        return result({
+          ...base,
+          ok: false,
+          code: PROVIDER_TEST_CODES.providerError,
+          temporary: true,
+          message: `${provider.label} returned an unexpected model list. Try again later.`,
+          checkedAt,
+        })
+      }
+      if (!ids.includes(bare)) {
+        return result({
+          ...base,
+          ok: false,
+          code: PROVIDER_TEST_CODES.modelUnavailable,
+          message: `${provider.label} does not list the model '${model}'. Check the model id.`,
+          checkedAt,
+        })
+      }
+      return result({
+        ...base,
+        ok: true,
+        code: PROVIDER_TEST_CODES.ok,
+        message: `${provider.label} accepted the key and lists ${model}.`,
+        checkedAt,
+      })
+    }
+
     if (provider.id === 'openrouter') {
       const response = await fetchImpl('https://openrouter.ai/api/v1/models', {
         method: 'GET',

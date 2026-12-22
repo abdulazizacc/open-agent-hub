@@ -12,6 +12,7 @@ import {
   insertExecutionRunRows,
   listExecutionRuns,
   saveGitHubConnection,
+  setExecutionRunRouting,
   setTaskResultRows,
   updateExecutionRunRows,
   openDatabase,
@@ -53,6 +54,9 @@ function makeStore(db) {
     },
     async setTaskResult(taskId, data) {
       setTaskResultRows(db, taskId, data)
+    },
+    async setExecutionRunRouting(runId, routing) {
+      setExecutionRunRouting(db, runId, routing)
     },
   }
 }
@@ -173,6 +177,16 @@ test('execution endpoints start a run, accept an authenticated callback, and rej
         tests: [{ id: 'tst_1', name: 'unit', outcome: 'passed', durationMs: 5 }],
         changedFiles: [{ path: 'src/a.ts', change: 'modified', additions: 1, deletions: 0 }],
         pullRequest: { url: 'https://github.com/example/notes-app/pull/1', number: 1, title: 'Add keyboard shortcuts.' },
+        modelRouting: {
+          selectedModel: 'openrouter/z-ai/glm-5.3:free',
+          attempts: [
+            {
+              modelId: 'openrouter/z-ai/glm-5.3:free',
+              provider: 'openrouter',
+              outcome: 'succeeded',
+            },
+          ],
+        },
       },
       csrf: false,
       headers: { 'x-execution-callback-secret': CALLBACK_SECRET },
@@ -183,6 +197,10 @@ test('execution endpoints start a run, accept an authenticated callback, and rej
     assert.equal(callbackResponse.body.task.tests.length, 1)
     assert.equal(callbackResponse.body.task.changedFiles.length, 1)
     assert.equal(callbackResponse.body.task.pullRequest.number, 1)
+    assert.equal(
+      callbackResponse.body.task.modelRouting.selectedModel,
+      'openrouter/z-ai/glm-5.3:free',
+    )
 
     // Replaying the same nonce is rejected.
     const replay = await client.request('/api/execution/callback', {
@@ -204,11 +222,20 @@ test('execution endpoints start a run, accept an authenticated callback, and rej
     assert.equal(runResponse.status, 200)
     assert.equal(runResponse.body.run.status, 'completed')
     assert.equal(runResponse.body.run.runUrl, 'https://github.com/example/notes-app/actions/runs/1')
+    assert.equal(
+      runResponse.body.run.modelRouting.selectedModel,
+      'openrouter/z-ai/glm-5.3:free',
+    )
+    assert.equal(runResponse.body.run.modelRouting.attempts.length, 1)
 
     const taskRunResponse = await client.request(`/api/tasks/${task.id}/run`)
     assert.equal(taskRunResponse.status, 200)
     assert.equal(taskRunResponse.body.run.id, runId)
     assert.equal(taskRunResponse.body.task.status, 'completed')
+    assert.equal(
+      taskRunResponse.body.task.modelRouting.selectedModel,
+      'openrouter/z-ai/glm-5.3:free',
+    )
   } finally {
     await server.close()
   }
