@@ -738,6 +738,7 @@ function validateStoredModelPlan(plan) {
   }
   return {
     attempts: attempts.slice(0, plan.maxAttempts),
+    maxAttempts: plan.maxAttempts,
     timeoutSeconds: plan.timeoutSeconds,
   }
 }

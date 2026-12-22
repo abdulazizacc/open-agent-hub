@@ -846,6 +846,7 @@ test('central runner serves stored context and only mints a token for the regist
   assert.equal(context.targetRepository, 'o/r')
   assert.equal(context.checksCommand, PROJECT.checksCommand)
   assert.equal(context.modelPlan.attempts[0].modelId, 'openrouter/example/model')
+  assert.equal(context.modelPlan.maxAttempts, 1)
   const calls = []
   const token = await getRunnerTargetToken(store, {
     async createTargetToken(target) {

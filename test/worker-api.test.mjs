@@ -1074,6 +1074,7 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
           reason: 'capability:coding',
         },
       ],
+      maxAttempts: 1,
       timeoutSeconds: 1800,
     })
     // Blank checks commands are omitted so GitHub accepts the dispatch.
