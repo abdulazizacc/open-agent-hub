@@ -958,6 +958,7 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
   mock.state.appInstallations = [mock.state.installation]
   const mockServer = await startMockGitHubHttpServer(mock)
   const callbackSecret = 'worker-test-execution-callback-secret'
+  const runnerSecret = 'worker-test-execution-runner-secret'
   const providerKey = 'sk-or-v1-worker-dispatch-secret-key-123456'
   const modelId = 'openrouter/deepseek/deepseek-v4.1-flash'
   let server
@@ -972,6 +973,7 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
         HUB_GITHUB_API_BASE_URL: mockServer.baseUrl,
         HUB_GITHUB_WEB_BASE_URL: mockServer.baseUrl,
         HUB_EXECUTION_CALLBACK_SECRET: callbackSecret,
+        HUB_EXECUTION_RUNNER_SECRET: runnerSecret,
       },
     })
     const client = await signedInClient(server)
@@ -1024,7 +1026,7 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
     assert.equal(startRun.body.task.status, 'running')
     assert.equal(
       startRun.body.task.runUrl,
-      'https://github.com/octocat/private-notes/actions/runs/9001',
+      'https://github.com/abdulazizacc/open-agent-hub/actions/runs/9001',
     )
     assert.equal(startRun.body.task.modelRouting.selectedModel, null)
     assert.deepEqual(
@@ -1034,11 +1036,34 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
 
     assert.equal(mock.state.calls.dispatchWorkflow.length, 1)
     const dispatched = mock.state.calls.dispatchWorkflow[0]
-    assert.equal(dispatched.owner, 'octocat')
-    assert.equal(dispatched.repo, 'private-notes')
+    assert.equal(dispatched.owner, 'abdulazizacc')
+    assert.equal(dispatched.repo, 'open-agent-hub')
     assert.equal(dispatched.workflowId, '42')
-    assert.equal(dispatched.ref, 'develop')
-    const plan = JSON.parse(dispatched.inputs.model_plan)
+    assert.equal(dispatched.ref, 'master')
+    assert.deepEqual(dispatched.inputs, {
+      task_id: task.id,
+      run_id: run.id,
+      target_repository: 'octocat/private-notes',
+    })
+    const runnerRequest = { taskId: task.id, runId: run.id, targetRepository: 'octocat/private-notes' }
+    const deniedContext = await client.request('/api/execution/runner/context', {
+      method: 'POST', body: runnerRequest, csrf: false,
+      headers: { 'x-execution-runner-secret': 'wrong' },
+    })
+    assert.equal(deniedContext.status, 401)
+    const context = await client.request('/api/execution/runner/context', {
+      method: 'POST', body: runnerRequest, csrf: false,
+      headers: { 'x-execution-runner-secret': runnerSecret },
+    })
+    assert.equal(context.status, 200, JSON.stringify(context.body))
+    assert.equal(context.body.prompt, task.prompt)
+    const alteredTarget = await client.request('/api/execution/runner/context', {
+      method: 'POST', body: { ...runnerRequest, targetRepository: 'attacker/repo' }, csrf: false,
+      headers: { 'x-execution-runner-secret': runnerSecret },
+    })
+    assert.equal(alteredTarget.status, 403)
+    assert.equal(alteredTarget.body.error.code, 'target_repository_not_allowed')
+    const plan = context.body.modelPlan
     assert.deepEqual(plan, {
       attempts: [
         {
@@ -1049,16 +1074,7 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
           reason: 'capability:coding',
         },
       ],
-      maxAttempts: 3,
       timeoutSeconds: 1800,
-    })
-    const { model_plan: modelPlan, ...otherInputs } = dispatched.inputs
-    assert.ok(modelPlan)
-    assert.deepEqual(otherInputs, {
-      task_id: task.id,
-      run_id: run.id,
-      branch: task.branchName,
-      prompt: task.prompt,
     })
     // Blank checks commands are omitted so GitHub accepts the dispatch.
     assert.equal('checks_command' in dispatched.inputs, false)
@@ -1125,7 +1141,7 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
     assert.equal(callback.body.task.modelRouting.attempts[0].reason, 'rate_limit')
     assert.equal(
       callback.body.task.runUrl,
-      'https://github.com/octocat/private-notes/actions/runs/9001',
+      'https://github.com/abdulazizacc/open-agent-hub/actions/runs/9001',
     )
 
     const details = await client.request(`/api/execution/runs/${run.id}`)
@@ -1133,7 +1149,7 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
     assert.equal(details.body.run.status, 'completed')
     assert.equal(
       details.body.run.runUrl,
-      'https://github.com/octocat/private-notes/actions/runs/9001',
+      'https://github.com/abdulazizacc/open-agent-hub/actions/runs/9001',
     )
     assert.equal(details.body.run.modelRouting.selectedModel, modelId)
     assert.equal(details.body.run.modelRouting.attempts.length, 2)
@@ -1347,8 +1363,8 @@ test('Worker saves a sealed model key to GitHub Actions without storing or retur
 
     assert.equal(mock.state.calls.actionsSecretPut.length, 2)
     const put = mock.state.calls.actionsSecretPut[0]
-    assert.equal(put.owner, 'octocat')
-    assert.equal(put.repo, 'hello-world')
+    assert.equal(put.owner, 'abdulazizacc')
+    assert.equal(put.repo, 'open-agent-hub')
     assert.equal(put.secretName, 'OPEN_AGENT_HUB_OPENROUTER_API_KEY')
     assert.equal(put.auth, `Bearer ${MOCK_GITHUB_SECRETS.installationToken}`)
     assert.equal(put.payload.key_id, actionsKey.keyId)

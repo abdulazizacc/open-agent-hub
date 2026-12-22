@@ -813,6 +813,14 @@ export async function insertModelCredential(db, credential) {
     .run()
 }
 
+export async function deleteModelCredential(db, id) {
+  const result = await db
+    .prepare('DELETE FROM model_credentials WHERE id = ?')
+    .bind(id)
+    .run()
+  return result && result.meta ? result.meta.changes > 0 : false
+}
+
 export async function updateModelCredential(db, credential) {
   await db
     .prepare(
@@ -1014,6 +1022,37 @@ export async function getExecutionRunRouting(db, runId) {
   }
 }
 
+export async function setExecutionRunPlan(
+  db,
+  runId,
+  plan,
+  createdAt = new Date().toISOString(),
+) {
+  await db
+    .prepare(
+      `INSERT INTO execution_run_plans (run_id, plan_json, created_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(run_id) DO UPDATE SET
+         plan_json = excluded.plan_json,
+         created_at = excluded.created_at`,
+    )
+    .bind(runId, JSON.stringify(plan), createdAt)
+    .run()
+}
+
+export async function getExecutionRunPlan(db, runId) {
+  const row = await db
+    .prepare('SELECT plan_json FROM execution_run_plans WHERE run_id = ?')
+    .bind(runId)
+    .first()
+  if (!row) return null
+  try {
+    return JSON.parse(row.plan_json)
+  } catch {
+    return null
+  }
+}
+
 export function createExecutionStore(db) {
   return {
     async getAgentConfig() {
@@ -1030,6 +1069,12 @@ export function createExecutionStore(db) {
     },
     async setExecutionRunRouting(runId, routing) {
       await setExecutionRunRouting(db, runId, routing)
+    },
+    async setExecutionRunPlan(runId, plan, createdAt) {
+      await setExecutionRunPlan(db, runId, plan, createdAt)
+    },
+    async getExecutionRunPlan(runId) {
+      return getExecutionRunPlan(db, runId)
     },
     async getTask(id) {
       return getTask(db, id)

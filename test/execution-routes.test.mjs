@@ -101,6 +101,7 @@ test('execution endpoints start a run, accept an authenticated callback, and rej
     dbPath,
     executionStore: makeStore(db),
     executionCallbackSecret: CALLBACK_SECRET,
+    executionRunnerSecret: 'test-execution-runner-secret',
     githubActions: makeFakeGithub(),
   })
   try {

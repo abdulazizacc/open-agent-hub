@@ -5,7 +5,27 @@
 // SQLite-backed store (createExecutionStore in server/db.mjs) and a GitHub
 // provider adapter; the Worker wires its own D1-backed store.
 
-import { buildRoutingPlan, describeEmptyRoutingPlan } from './model-router.mjs'
+import {
+  buildRoutingPlan,
+  describeEmptyRoutingPlan,
+  MAX_ATTEMPTS_LIMIT,
+  MAX_ATTEMPT_TIMEOUT_SECONDS,
+  MIN_ATTEMPT_TIMEOUT_SECONDS,
+} from './model-router.mjs'
+import {
+  getModelProvider,
+  isValidCredentialSlot,
+  isValidModelForProvider,
+} from './model-providers.mjs'
+import {
+  isValidGitBranchName,
+  isValidRunnerIdentifier,
+  parseRepositoryCoordinates,
+  parseRepositoryUrl,
+  resolveRunnerConfig,
+} from './repository-policy.mjs'
+
+export { parseRepositoryUrl } from './repository-policy.mjs'
 
 const CALLBACK_STATUSES = ['running', 'completed', 'failed', 'cancelled']
 const LOG_LEVELS = ['info', 'success', 'warning', 'error']
@@ -15,6 +35,10 @@ const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,219}$/
 const PROVIDER_ID_PATTERN = /^[a-z0-9_-]{1,40}$/
 const ATTEMPT_OUTCOMES = ['succeeded', 'failed', 'skipped', 'planned']
 const ATTEMPT_REASON_PATTERN = /^[A-Za-z0-9_.:-]{1,80}$/
+const PLAN_REASON_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:, -]{0,79}$/
+const RUNNER_REQUEST_KEYS = ['taskId', 'runId', 'targetRepository']
+const MODEL_PLAN_KEYS = ['attempts', 'maxAttempts', 'timeoutSeconds']
+const PLAN_ATTEMPT_KEYS = ['modelId', 'provider', 'slot', 'displayName', 'reason']
 
 export class ExecutionRunnerError extends Error {
   constructor(code, message, status = 409) {
@@ -43,20 +67,6 @@ function createId(prefix) {
 
 function nowIso() {
   return new Date().toISOString()
-}
-
-export function parseRepositoryUrl(url) {
-  if (typeof url !== 'string') return null
-  let parsed
-  try {
-    parsed = new URL(url)
-  } catch {
-    return null
-  }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null
-  const parts = parsed.pathname.split('/').filter(Boolean)
-  if (parts.length < 2) return null
-  return { owner: parts[0], repo: parts[1] }
 }
 
 export function isTerminalStatus(status) {
@@ -222,6 +232,23 @@ export function validateExecutionCallbackPayload(payload) {
       )
     }
   }
+  if (!isValidRunnerIdentifier(payload.taskId) || !isValidRunnerIdentifier(payload.runId)) {
+    throw new ExecutionRunnerError(
+      'invalid_callback',
+      'Execution callback taskId and runId must be valid identifiers.',
+    )
+  }
+  if (
+    typeof payload.nonce !== 'string' ||
+    payload.nonce.length < 1 ||
+    payload.nonce.length > 500 ||
+    /[\u0000-\u001f\u007f]/.test(payload.nonce)
+  ) {
+    throw new ExecutionRunnerError(
+      'invalid_callback',
+      'Execution callback nonce must be a valid string.',
+    )
+  }
   if (!CALLBACK_STATUSES.includes(payload.status)) {
     throw new ExecutionRunnerError(
       'invalid_callback',
@@ -268,7 +295,24 @@ export function validateExecutionCallbackPayload(payload) {
   }
 }
 
-export async function startTaskRun(store, github, taskId) {
+function resolveExecutionRunnerConfig(github, config = {}) {
+  try {
+    return resolveRunnerConfig({
+      repository: config.runnerRepository ?? github?.runnerRepository,
+      ref: config.runnerRef ?? github?.runnerRef,
+    })
+  } catch (error) {
+    throw new ExecutionRunnerError(
+      'invalid_runner_config',
+      error instanceof Error
+        ? error.message
+        : 'Execution runner configuration is invalid.',
+      500,
+    )
+  }
+}
+
+export async function startTaskRun(store, github, taskId, config = {}) {
   const task = await store.getTask(taskId)
   if (!task) {
     throw new ExecutionRunnerError('task_not_found', 'Task not found.', 404)
@@ -292,19 +336,34 @@ export async function startTaskRun(store, github, taskId) {
       503,
     )
   }
-  const repository = parseRepositoryUrl(project.repositoryUrl)
-  if (!repository) {
+  const target = parseRepositoryUrl(project.repositoryUrl)
+  if (!target) {
     throw new ExecutionRunnerError(
       'invalid_repository_url',
       'Project repository URL is invalid.',
       400,
     )
   }
-  const workflow = await github.findWorkflow({ owner: repository.owner, repo: repository.repo })
+  if (!isValidGitBranchName(task.branchName)) {
+    throw new ExecutionRunnerError(
+      'invalid_branch_name',
+      'The task branch name is invalid.',
+      400,
+    )
+  }
+  if (!isValidGitBranchName(project.defaultBranch)) {
+    throw new ExecutionRunnerError(
+      'invalid_default_branch',
+      'The project default branch is invalid.',
+      400,
+    )
+  }
+  const runner = resolveExecutionRunnerConfig(github, config)
+  const workflow = await github.findWorkflow({ owner: runner.owner, repo: runner.repo })
   if (!workflow) {
     throw new ExecutionRunnerError(
       'github_actions_workflow_missing',
-      'The open-agent-hub GitHub Actions workflow is missing from the project repository.',
+      'The open-agent-hub GitHub Actions workflow is missing from the runner repository.',
       404,
     )
   }
@@ -353,6 +412,17 @@ export async function startTaskRun(store, github, taskId) {
   // changes made later only affect newly started runs, never this executing run.
   let plannedRouting = null
   if (routingPlan) {
+    const fullPlan = {
+      attempts: routingPlan.attempts.map((attempt) => ({
+        modelId: attempt.modelId,
+        provider: attempt.provider,
+        slot: attempt.slot,
+        displayName: attempt.displayName,
+        reason: attempt.reason,
+      })),
+      maxAttempts: Math.min(routingPlan.maxAttempts, routingPlan.attempts.length),
+      timeoutSeconds: routingPlan.timeoutSeconds,
+    }
     plannedRouting = {
       selectedModel: null,
       attempts: routingPlan.attempts.map((attempt) => ({
@@ -365,39 +435,23 @@ export async function startTaskRun(store, github, taskId) {
     if (typeof store.setExecutionRunRouting === 'function') {
       await store.setExecutionRunRouting(run.id, plannedRouting)
     }
+    await store.setExecutionRunPlan?.(run.id, fullPlan)
   }
 
+  // The central runner fetches prompt, checks, branch, and model plan from the
+  // hub API using the per-run IDs, so dispatch inputs stay minimal.
   const inputs = {
     task_id: task.id,
     run_id: run.id,
-    branch: task.branchName,
-    prompt: task.prompt,
-  }
-  if (routingPlan) {
-    inputs.model_plan = JSON.stringify({
-      attempts: routingPlan.attempts.map((attempt) => ({
-        modelId: attempt.modelId,
-        provider: attempt.provider,
-        slot: attempt.slot,
-        displayName: attempt.displayName,
-        reason: attempt.reason,
-      })),
-      maxAttempts: routingPlan.maxAttempts,
-      timeoutSeconds: routingPlan.timeoutSeconds,
-    })
-  }
-  // GitHub rejects an empty value for a required dispatch input, so the
-  // optional checks command is only sent when the project defines one.
-  if (typeof project.checksCommand === 'string' && project.checksCommand.trim()) {
-    inputs.checks_command = project.checksCommand
+    target_repository: `${target.owner}/${target.repo}`,
   }
   let dispatch
   try {
     dispatch = await github.dispatchWorkflow({
-      owner: repository.owner,
-      repo: repository.repo,
+      owner: runner.owner,
+      repo: runner.repo,
       workflowId: workflow.id,
-      ref: project.defaultBranch,
+      ref: runner.ref,
       inputs,
     })
   } catch (error) {
@@ -417,14 +471,14 @@ export async function startTaskRun(store, github, taskId) {
     if (code === 'github_actions_workflow_missing') {
       throw new ExecutionRunnerError(
         'github_actions_workflow_missing',
-        'The workflow or default branch could not be found in the project repository.',
+        'The workflow or ref could not be found in the runner repository.',
         404,
       )
     }
     if (code === 'github_actions_dispatch_rejected') {
       throw new ExecutionRunnerError(
         'workflow_dispatch_rejected',
-        'GitHub rejected the workflow dispatch. Check the workflow inputs and project default branch.',
+        'GitHub rejected the workflow dispatch. Check the workflow inputs and runner ref.',
         502,
       )
     }
@@ -481,6 +535,296 @@ export async function startTaskRun(store, github, taskId) {
     storedRun.modelRouting = plannedRouting
   }
   return { run: storedRun, task: await store.getTask(task.id) }
+}
+
+export function validateRunnerRequestPayload(payload) {
+  if (!isRecord(payload)) {
+    throw new ExecutionRunnerError(
+      'invalid_runner_request',
+      'Execution runner request must be an object.',
+      400,
+    )
+  }
+  if (!hasOnlyAllowedKeys(payload, RUNNER_REQUEST_KEYS)) {
+    throw new ExecutionRunnerError(
+      'invalid_runner_request',
+      'Execution runner request contains an unsupported field.',
+      400,
+    )
+  }
+  for (const key of RUNNER_REQUEST_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(payload, key)) {
+      throw new ExecutionRunnerError(
+        'invalid_runner_request',
+        'Execution runner request is missing required fields.',
+        400,
+      )
+    }
+  }
+  if (
+    !isValidRunnerIdentifier(payload.taskId) ||
+    !isValidRunnerIdentifier(payload.runId)
+  ) {
+    throw new ExecutionRunnerError(
+      'invalid_runner_request',
+      'Execution runner taskId or runId is invalid.',
+      400,
+    )
+  }
+  const target = parseRepositoryCoordinates(payload.targetRepository)
+  if (!target) {
+    throw new ExecutionRunnerError(
+      'invalid_runner_request',
+      'Execution runner targetRepository is invalid.',
+      400,
+    )
+  }
+  return {
+    taskId: payload.taskId,
+    runId: payload.runId,
+    targetRepository: target.fullName,
+  }
+}
+
+async function loadRunnerTargetContext(store, input) {
+  const request = validateRunnerRequestPayload(input)
+  const task = await store.getTask(request.taskId)
+  if (!task) {
+    throw new ExecutionRunnerError('task_not_found', 'Task not found.', 404)
+  }
+  const run = await store.getExecutionRun(request.runId)
+  if (!run) {
+    throw new ExecutionRunnerError('run_not_found', 'Execution run not found.', 404)
+  }
+  if (run.taskId !== task.id) {
+    throw new ExecutionRunnerError(
+      'run_task_mismatch',
+      'The run does not belong to this task.',
+      409,
+    )
+  }
+  const project = await store.getProject(task.projectId)
+  if (!project) {
+    throw new ExecutionRunnerError('project_not_found', 'Project not found.', 404)
+  }
+  const repository = parseRepositoryUrl(project.repositoryUrl)
+  if (!repository) {
+    throw new ExecutionRunnerError(
+      'invalid_repository_url',
+      'Project repository URL is invalid.',
+      400,
+    )
+  }
+  const allowedTarget = `${repository.owner}/${repository.repo}`
+  if (request.targetRepository !== allowedTarget) {
+    throw new ExecutionRunnerError(
+      'target_repository_not_allowed',
+      'The target repository is not allowed for this run.',
+      403,
+    )
+  }
+  if (run.repositoryUrl !== project.repositoryUrl) {
+    throw new ExecutionRunnerError(
+      'repository_mismatch',
+      'The run repository does not match the task project repository.',
+      409,
+    )
+  }
+  if (run.status !== 'running' || task.status !== 'running') {
+    throw new ExecutionRunnerError(
+      'run_not_running',
+      'The execution run is not running.',
+      409,
+    )
+  }
+  if (task.branchName !== run.branchName) {
+    throw new ExecutionRunnerError(
+      'branch_mismatch',
+      'The run branch does not match the task branch.',
+      409,
+    )
+  }
+  if (!isValidGitBranchName(task.branchName)) {
+    throw new ExecutionRunnerError(
+      'invalid_branch_name',
+      'The task branch name is invalid.',
+      409,
+    )
+  }
+  if (!isValidGitBranchName(project.defaultBranch)) {
+    throw new ExecutionRunnerError(
+      'invalid_default_branch',
+      'The project default branch is invalid.',
+      409,
+    )
+  }
+  return {
+    task,
+    run,
+    project,
+    owner: repository.owner,
+    repo: repository.repo,
+    targetRepository: allowedTarget,
+    branchName: task.branchName,
+    defaultBranch: project.defaultBranch,
+  }
+}
+
+function validateStoredModelPlan(plan) {
+  if (!isRecord(plan)) return null
+  if (!hasOnlyAllowedKeys(plan, MODEL_PLAN_KEYS)) return null
+  for (const key of MODEL_PLAN_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(plan, key)) return null
+  }
+  if (
+    !Array.isArray(plan.attempts) ||
+    plan.attempts.length < 1 ||
+    plan.attempts.length > MAX_ATTEMPTS_LIMIT
+  ) {
+    return null
+  }
+  if (
+    !Number.isInteger(plan.maxAttempts) ||
+    plan.maxAttempts < 1 ||
+    plan.maxAttempts > plan.attempts.length
+  ) {
+    return null
+  }
+  if (
+    !Number.isInteger(plan.timeoutSeconds) ||
+    plan.timeoutSeconds < MIN_ATTEMPT_TIMEOUT_SECONDS ||
+    plan.timeoutSeconds > MAX_ATTEMPT_TIMEOUT_SECONDS
+  ) {
+    return null
+  }
+  const attempts = []
+  for (const attempt of plan.attempts) {
+    if (!isRecord(attempt)) return null
+    if (!hasOnlyAllowedKeys(attempt, PLAN_ATTEMPT_KEYS)) return null
+    for (const key of PLAN_ATTEMPT_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(attempt, key)) return null
+    }
+    if (typeof attempt.modelId !== 'string' || !MODEL_ID_PATTERN.test(attempt.modelId)) {
+      return null
+    }
+    if (
+      typeof attempt.provider !== 'string' ||
+      !PROVIDER_ID_PATTERN.test(attempt.provider)
+    ) {
+      return null
+    }
+    const provider = getModelProvider(attempt.provider)
+    if (!provider || provider.id !== attempt.provider) return null
+    if (!isValidModelForProvider(attempt.provider, attempt.modelId)) return null
+    if (!isValidCredentialSlot(attempt.slot)) return null
+    if (
+      typeof attempt.displayName !== 'string' ||
+      !attempt.displayName.trim() ||
+      attempt.displayName.length > 220 ||
+      /[\u0000-\u001f\u007f]/.test(attempt.displayName)
+    ) {
+      return null
+    }
+    if (typeof attempt.reason !== 'string' || !PLAN_REASON_PATTERN.test(attempt.reason)) {
+      return null
+    }
+    attempts.push({
+      modelId: attempt.modelId,
+      provider: attempt.provider,
+      slot: attempt.slot,
+      displayName: attempt.displayName,
+      reason: attempt.reason,
+    })
+  }
+  return {
+    attempts: attempts.slice(0, plan.maxAttempts),
+    timeoutSeconds: plan.timeoutSeconds,
+  }
+}
+
+export async function getRunnerContext(store, input, _config = {}) {
+  const context = await loadRunnerTargetContext(store, input)
+  let storedPlan
+  try {
+    storedPlan =
+      typeof store.getExecutionRunPlan === 'function'
+        ? await store.getExecutionRunPlan(context.run.id)
+        : null
+  } catch {
+    throw new ExecutionRunnerError(
+      'model_plan_invalid',
+      'The model plan for this run is invalid.',
+      409,
+    )
+  }
+  if (storedPlan === null || storedPlan === undefined) {
+    throw new ExecutionRunnerError(
+      'model_plan_missing',
+      'The model plan for this run is missing.',
+      409,
+    )
+  }
+  const modelPlan = validateStoredModelPlan(storedPlan)
+  if (!modelPlan) {
+    throw new ExecutionRunnerError(
+      'model_plan_invalid',
+      'The model plan for this run is invalid.',
+      409,
+    )
+  }
+  return {
+    taskId: context.task.id,
+    runId: context.run.id,
+    prompt: context.task.prompt,
+    targetRepository: context.targetRepository,
+    defaultBranch: context.defaultBranch,
+    branchName: context.branchName,
+    checksCommand:
+      typeof context.project.checksCommand === 'string'
+        ? context.project.checksCommand.trim()
+        : '',
+    modelPlan,
+  }
+}
+
+export async function getRunnerTargetToken(store, github, input, _config = {}) {
+  const context = await loadRunnerTargetContext(store, input)
+  if (!github || typeof github.createTargetToken !== 'function') {
+    throw new ExecutionRunnerError(
+      'target_token_unavailable',
+      'A repository token could not be created for this run.',
+      502,
+    )
+  }
+  let result
+  try {
+    result = await github.createTargetToken({
+      owner: context.owner,
+      repo: context.repo,
+    })
+  } catch {
+    throw new ExecutionRunnerError(
+      'target_token_unavailable',
+      'A repository token could not be created for this run.',
+      502,
+    )
+  }
+  if (!result || typeof result.token !== 'string' || !result.token) {
+    throw new ExecutionRunnerError(
+      'target_token_unavailable',
+      'A repository token could not be created for this run.',
+      502,
+    )
+  }
+  return {
+    token: result.token,
+    expiresAt: result.expiresAt ?? null,
+    repository: context.targetRepository,
+    permissions:
+      result.permissions && typeof result.permissions === 'object'
+        ? result.permissions
+        : { contents: 'write', pull_requests: 'write' },
+  }
 }
 
 export async function applyExecutionCallback(store, payload) {
@@ -593,16 +937,16 @@ export function parseWorkflowRunId(url) {
 
 // Reconciles a running task with the real GitHub Actions run state when the
 // workflow could not call back (for example when the job never started).
-export async function syncTaskRun(store, github, taskId) {
+export async function syncTaskRun(store, github, taskId, config = {}) {
   const current = await getTaskRun(store, taskId)
   if (!current || !current.task || !current.run) return current
   const { task, run } = current
   if (task.status !== 'running' || run.status !== 'running' || !run.runUrl) return current
   if (!github || typeof github.getWorkflowRun !== 'function') return current
 
-  const repository = parseRepositoryUrl(run.repositoryUrl)
   const runId = parseWorkflowRunId(run.runUrl)
-  if (!repository || !runId) return current
+  if (!runId) return current
+  const runner = resolveExecutionRunnerConfig(github, config)
 
   const key = `${run.id}:${runId}`
   const nowMs = Date.now()
@@ -613,8 +957,8 @@ export async function syncTaskRun(store, github, taskId) {
   let state
   try {
     state = await github.getWorkflowRun({
-      owner: repository.owner,
-      repo: repository.repo,
+      owner: runner.owner,
+      repo: runner.repo,
       runId,
     })
   } catch {
@@ -681,8 +1025,14 @@ export function isOpenAgentHubWorkflow(workflow) {
   )
 }
 
-export function createExecutionGithubAdapter(provider) {
+export function createExecutionGithubAdapter(provider, config = {}) {
+  const runner = resolveRunnerConfig({
+    repository: config.runnerRepository ?? config.repository,
+    ref: config.runnerRef ?? config.ref,
+  })
   return {
+    runnerRepository: runner.repository,
+    runnerRef: runner.ref,
     async findWorkflow({ owner, repo }) {
       const workflows = await provider.listWorkflows({ owner, repo })
       if (!Array.isArray(workflows)) return null
@@ -693,6 +1043,9 @@ export function createExecutionGithubAdapter(provider) {
     },
     async getWorkflowRun({ owner, repo, runId }) {
       return provider.getWorkflowRun({ owner, repo, runId })
+    },
+    async createTargetToken({ owner, repo }) {
+      return provider.createRepositoryToken({ owner, repo })
     },
   }
 }

@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs'
 import {
   applyExecutionCallback,
   ExecutionRunnerError,
+  getRunnerContext,
+  getRunnerTargetToken,
   startTaskRun,
   syncTaskRun,
 } from '../server/execution-runner.mjs'
@@ -121,17 +123,15 @@ test('startTaskRun creates a run, dispatches the workflow, and moves the task to
   const result = await startTaskRun(store, github, task.id)
 
   assert.equal(github.calls.findWorkflow.length, 1)
-  assert.equal(github.calls.findWorkflow[0].owner, 'o')
-  assert.equal(github.calls.findWorkflow[0].repo, 'r')
+  assert.equal(github.calls.findWorkflow[0].owner, 'abdulazizacc')
+  assert.equal(github.calls.findWorkflow[0].repo, 'open-agent-hub')
   assert.equal(github.calls.dispatchWorkflow.length, 1)
-  assert.equal(github.calls.dispatchWorkflow[0].ref, PROJECT.defaultBranch)
+  assert.equal(github.calls.dispatchWorkflow[0].ref, 'master')
   assert.equal(github.calls.dispatchWorkflow[0].workflowId, '42')
   assert.deepEqual(github.calls.dispatchWorkflow[0].inputs, {
     task_id: task.id,
     run_id: github.calls.dispatchWorkflow[0].inputs.run_id,
-    branch: task.branchName,
-    prompt: task.prompt,
-    checks_command: PROJECT.checksCommand,
+    target_repository: 'o/r',
   })
   assert.ok(github.calls.dispatchWorkflow[0].inputs.run_id.startsWith('run_'))
 
@@ -448,10 +448,13 @@ test('the workflow validates a non-secret model plan and falls back across bound
   assert.equal(/OPEN_AGENT_HUB_MODEL_KEY/.test(workflow), false)
   assert.equal(/vars\.OPEN_AGENT_HUB_MODEL\b/.test(workflow), false)
   assert.equal(/OPEN_AGENT_HUB_MODEL_CONFIGURED/.test(workflow), false)
-  assert.match(workflow, /model_plan:/)
-  assert.match(workflow, /const plan = JSON\.parse/)
-  assert.match(workflow, /No enabled model is available for this task/)
-  assert.match(workflow, /Supported providers: opencode, openrouter, google\/gemini/)
+  assert.match(workflow, /target_repository:/)
+  assert.match(workflow, /api\/execution\/runner\/context/)
+  assert.match(workflow, /api\/execution\/runner\/token/)
+  assert.match(workflow, /permissions: \{\}/)
+  assert.match(workflow, /unset GITHUB_TOKEN GH_TOKEN CALLBACK_SECRET RUNNER_SECRET/)
+  assert.doesNotMatch(workflow, /target\.write\(text\)/)
+  assert.match(workflow, /model-plan\.json/)
   assert.match(
     workflow,
     /OPEN_AGENT_HUB_OPENCODE_API_KEY_1: \$\{\{ secrets\.OPEN_AGENT_HUB_OPENCODE_API_KEY \}\}/,
@@ -549,8 +552,7 @@ test('startTaskRun omits a blank checks command from dispatch inputs', async () 
   assert.deepEqual(github.calls.dispatchWorkflow[0].inputs, {
     task_id: task.id,
     run_id: github.calls.dispatchWorkflow[0].inputs.run_id,
-    branch: task.branchName,
-    prompt: task.prompt,
+    target_repository: 'o/r',
   })
 })
 
@@ -654,9 +656,17 @@ function createModelPoolStore({
 }) {
   const store = createFakeStore({ task, project, connection })
   const routingByRun = new Map()
+  const plansByRun = new Map()
   return {
     ...store,
     routingByRun,
+    plansByRun,
+    async setExecutionRunPlan(runId, value) {
+      plansByRun.set(runId, value)
+    },
+    async getExecutionRunPlan(runId) {
+      return plansByRun.get(runId) ?? null
+    },
     async listAgentModels() {
       return models
     },
@@ -732,7 +742,7 @@ test('startTaskRun dispatches a priority and capability routing plan and records
 
   const started = await startTaskRun(store, github, task.id)
 
-  const plan = JSON.parse(github.calls.dispatchWorkflow[0].inputs.model_plan)
+  const plan = await store.getExecutionRunPlan(started.run.id)
   assert.deepEqual(plan, {
     attempts: [
       {
@@ -822,6 +832,34 @@ test('startTaskRun dispatches a priority and capability routing plan and records
   )
 })
 
+test('central runner serves stored context and only mints a token for the registered target', async () => {
+  const task = createTask()
+  const store = createModelPoolStore({
+    task,
+    legacyConfig: { provider: 'openrouter', model: 'openrouter/example/model' },
+  })
+  const github = createFakeGithub({ workflow: { id: '42', path: '.github/workflows/open-agent-hub.yml' } })
+  const started = await startTaskRun(store, github, task.id)
+  const request = { taskId: task.id, runId: started.run.id, targetRepository: 'o/r' }
+  const context = await getRunnerContext(store, request)
+  assert.equal(context.prompt, task.prompt)
+  assert.equal(context.targetRepository, 'o/r')
+  assert.equal(context.checksCommand, PROJECT.checksCommand)
+  assert.equal(context.modelPlan.attempts[0].modelId, 'openrouter/example/model')
+  const calls = []
+  const token = await getRunnerTargetToken(store, {
+    async createTargetToken(target) {
+      calls.push(target)
+      return { token: 'short-lived-token', repository: 'o/r', permissions: { contents: 'write', pull_requests: 'write' } }
+    },
+  }, request)
+  assert.equal(token.token, 'short-lived-token')
+  assert.deepEqual(calls, [{ owner: 'o', repo: 'r' }])
+  await assert.rejects(getRunnerContext(store, { ...request, targetRepository: 'attacker/repo' }), { code: 'target_repository_not_allowed' })
+  await assert.rejects(getRunnerTargetToken(store, { createTargetToken() { throw new Error('called') } }, { ...request, targetRepository: 'attacker/repo' }), { code: 'target_repository_not_allowed' })
+  assert.deepEqual(calls, [{ owner: 'o', repo: 'r' }])
+})
+
 test('startTaskRun refuses to dispatch when no enabled model has a credential', async () => {
   const task = createTask()
   const store = createModelPoolStore({
@@ -891,7 +929,7 @@ test('startTaskRun builds a fresh plan per run and leaves earlier run routing sn
     routing,
   })
   const firstRun = await startTaskRun(firstStore, github, firstTask.id)
-  const firstPlan = JSON.parse(github.calls.dispatchWorkflow[0].inputs.model_plan)
+  const firstPlan = await firstStore.getExecutionRunPlan(firstRun.run.id)
   assert.deepEqual(
     firstPlan.attempts.map((attempt) => attempt.modelId),
     ['openrouter/z-ai/glm-5.3:free', 'openrouter/nvidia/nemotron-3.5-lightning:free'],
@@ -929,7 +967,7 @@ test('startTaskRun builds a fresh plan per run and leaves earlier run routing sn
     routing,
   })
   const secondRun = await startTaskRun(secondStore, github, secondTask.id)
-  const secondPlan = JSON.parse(github.calls.dispatchWorkflow[1].inputs.model_plan)
+  const secondPlan = await secondStore.getExecutionRunPlan(secondRun.run.id)
   assert.deepEqual(secondPlan, {
     attempts: [
       {
@@ -1020,9 +1058,9 @@ test('startTaskRun keeps an existing legacy model config usable until pool model
   })
   const github = createFakeGithub({ workflow: { id: '42', path: 'open-agent-hub.yml' } })
 
-  await startTaskRun(store, github, task.id)
+  const started = await startTaskRun(store, github, task.id)
 
-  const plan = JSON.parse(github.calls.dispatchWorkflow[0].inputs.model_plan)
+  const plan = await store.getExecutionRunPlan(started.run.id)
   assert.deepEqual(plan, {
     attempts: [
       {
@@ -1033,7 +1071,7 @@ test('startTaskRun keeps an existing legacy model config usable until pool model
         reason: 'legacy active model',
       },
     ],
-    maxAttempts: 3,
+    maxAttempts: 1,
     timeoutSeconds: 1800,
   })
 })

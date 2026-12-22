@@ -181,6 +181,12 @@ CREATE TABLE IF NOT EXISTS execution_run_routing (
   attempts_json TEXT NOT NULL DEFAULT '[]',
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS execution_run_plans (
+  run_id TEXT PRIMARY KEY REFERENCES execution_runs(id) ON DELETE CASCADE,
+  plan_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 `
 
 export function openDatabase(dbPath) {
@@ -745,6 +751,10 @@ export function insertModelCredential(db, credential) {
   )
 }
 
+export function deleteModelCredential(db, id) {
+  return db.prepare('DELETE FROM model_credentials WHERE id = ?').run(id).changes > 0
+}
+
 export function updateModelCredential(db, credential) {
   db.prepare(
     `UPDATE model_credentials
@@ -920,6 +930,28 @@ export function getExecutionRunRouting(db, runId) {
   }
 }
 
+export function setExecutionRunPlan(db, runId, plan, createdAt = new Date().toISOString()) {
+  db.prepare(
+    `INSERT INTO execution_run_plans (run_id, plan_json, created_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(run_id) DO UPDATE SET
+       plan_json = excluded.plan_json,
+       created_at = excluded.created_at`,
+  ).run(runId, JSON.stringify(plan), createdAt)
+}
+
+export function getExecutionRunPlan(db, runId) {
+  const row = db
+    .prepare('SELECT plan_json FROM execution_run_plans WHERE run_id = ?')
+    .get(runId)
+  if (!row) return null
+  try {
+    return JSON.parse(row.plan_json)
+  } catch {
+    return null
+  }
+}
+
 export function createExecutionStore(db) {
   return {
     async getAgentConfig() {
@@ -936,6 +968,12 @@ export function createExecutionStore(db) {
     },
     async setExecutionRunRouting(runId, routing) {
       setExecutionRunRouting(db, runId, routing)
+    },
+    async setExecutionRunPlan(runId, plan, createdAt) {
+      setExecutionRunPlan(db, runId, plan, createdAt)
+    },
+    async getExecutionRunPlan(runId) {
+      return getExecutionRunPlan(db, runId)
     },
     async getTask(id) {
       return getTask(db, id)

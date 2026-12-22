@@ -11,6 +11,40 @@ import {
 } from './github-helpers.mjs'
 import { VALID_PROJECT, createClient, startTestServer } from './helpers.mjs'
 
+test('repository token requests are limited to the exact target and write permissions', async () => {
+  const keys = createTestGitHubKeyPair('pkcs8')
+  const mock = createMockGitHub({ publicKey: keys.publicKey })
+  mock.state.appInstallations = [mock.state.installation]
+  const tokenRequests = []
+  const fetchImpl = async (input, init = {}) => {
+    const url = new URL(typeof input === 'string' ? input : input.url)
+    if (url.pathname === '/repos/octocat/private-notes') {
+      return new Response(JSON.stringify({ id: 102, full_name: 'octocat/private-notes' }), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (url.pathname === '/app/installations/4242/access_tokens' && init.body) {
+      const request = JSON.parse(init.body)
+      if (!request.repository_ids) return mock.fetchImpl(input, init)
+      tokenRequests.push(request)
+      return new Response(JSON.stringify({
+        token: 'scoped-token', repositories: [{ id: 102 }],
+        expires_at: '2026-12-23T00:00:00Z',
+      }), { status: 201, headers: { 'content-type': 'application/json' } })
+    }
+    return mock.fetchImpl(input, init)
+  }
+  const provider = createGitHubProvider({ ...MOCK_GITHUB_CONFIG,
+    privateKey: keys.privateKeyPem, apiBaseUrl: 'https://api.github.test',
+  }, { fetch: fetchImpl })
+  const result = await provider.createRepositoryToken({ owner: 'octocat', repo: 'private-notes' })
+  assert.equal(result.token, 'scoped-token')
+  assert.equal(result.repository, 'octocat/private-notes')
+  assert.deepEqual(tokenRequests, [{ repository_ids: [102], permissions: {
+    contents: 'write', pull_requests: 'write',
+  } }])
+})
+
 async function setupGitHub({ now, keyFormat = 'pkcs1' } = {}) {
   const keyPair = createTestGitHubKeyPair(keyFormat)
   const mock = createMockGitHub({ publicKey: keyPair.publicKey })

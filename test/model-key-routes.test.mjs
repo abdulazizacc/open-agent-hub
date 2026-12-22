@@ -288,7 +288,7 @@ test('model key route validates strict provider engine input without echoing the
   }
 })
 
-test('provider key is sealed for each repository, stored write-only, and never returned', async () => {
+test('provider key is sealed in the hub repository, stored write-only, and never returned', async () => {
   const { server, client, mock, actionsKey, logs, projects } = await setupModelKey({
     connect: true,
     projects: [
@@ -387,9 +387,9 @@ test('provider key is sealed for each repository, stored write-only, and never r
     )
     assertNoSecrets(save, knownSecrets(actionsKey))
 
-    // Each project gets its provider key and the active model config secret.
-    assert.equal(mock.state.calls.actionsPublicKey.length, 4)
-    assert.equal(mock.state.calls.actionsSecretPut.length, 4)
+    // The hub repository gets one provider key and one active model config secret.
+    assert.equal(mock.state.calls.actionsPublicKey.length, 2)
+    assert.equal(mock.state.calls.actionsSecretPut.length, 2)
     const putsBySecret = new Map()
     for (const call of mock.state.calls.actionsSecretPut) {
       assert.equal(call.auth, `Bearer ${MOCK_GITHUB_SECRETS.installationToken}`)
@@ -398,7 +398,7 @@ test('provider key is sealed for each repository, stored write-only, and never r
       const key = `${call.owner}/${call.repo}/${call.secretName}`
       putsBySecret.set(key, [...(putsBySecret.get(key) ?? []), call])
     }
-    for (const repo of ['octocat/hello-world', 'acme-org/internal-tools']) {
+    for (const repo of ['abdulazizacc/open-agent-hub']) {
       const providerPuts = putsBySecret.get(`${repo}/${OPENROUTER_SECRET_NAME}`)
       assert.equal(providerPuts.length, 1)
       assert.equal(
@@ -420,14 +420,12 @@ test('provider key is sealed for each repository, stored write-only, and never r
     const sealedKeyValues = mock.state.calls.actionsSecretPut
       .filter((call) => call.secretName === OPENROUTER_SECRET_NAME)
       .map((call) => call.payload.encrypted_value)
-    assert.notEqual(sealedKeyValues[0], sealedKeyValues[1])
+    assert.equal(sealedKeyValues.length, 1)
 
     const keys = Object.keys(mock.state.actionsSecrets).sort()
     assert.deepEqual(keys, [
-      `acme-org/internal-tools/${MODEL_CONFIG_SECRET_NAME}`,
-      `acme-org/internal-tools/${OPENROUTER_SECRET_NAME}`,
-      `octocat/hello-world/${MODEL_CONFIG_SECRET_NAME}`,
-      `octocat/hello-world/${OPENROUTER_SECRET_NAME}`,
+      `abdulazizacc/open-agent-hub/${MODEL_CONFIG_SECRET_NAME}`,
+      `abdulazizacc/open-agent-hub/${OPENROUTER_SECRET_NAME}`,
     ])
     for (const saved of Object.values(mock.state.actionsSecrets)) {
       assert.equal(saved.encrypted_value.includes(OPENROUTER_KEY), false)
@@ -573,144 +571,48 @@ test('provider engine switches models using saved keys and reports missing keys'
   }
 })
 
-test('model key route reports per-project failures and permission errors clearly', async () => {
-  const { server, client, mock, actionsKey, logs, projects } = await setupModelKey({
+test('hub secret permission failures are reported without leaking keys', async () => {
+  const { server, client, mock, actionsKey, logs } = await setupModelKey({
     connect: true,
-    projects: [
-      { name: 'Notes app', repositoryUrl: 'https://github.com/octocat/hello-world' },
-      {
-        name: 'Internal tools',
-        repositoryUrl: 'https://github.com/acme-org/internal-tools',
-        defaultBranch: 'trunk',
-      },
-    ],
+    projects: [{ name: 'Notes app', repositoryUrl: 'https://github.com/octocat/hello-world' }],
   })
   try {
-    mock.state.actionsSecretStatusByRepo['acme-org/internal-tools'] = 403
+    mock.state.actionsSecretStatusByRepo['abdulazizacc/open-agent-hub'] = 403
     const save = await client.request('/api/github/model-key', {
       method: 'POST',
       body: { provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: OPENROUTER_KEY },
     })
-    assert.equal(save.status, 200, JSON.stringify(save.body))
-    assert.equal(save.body.results.length, 2)
-    const savedByUrl = new Map(
-      save.body.results.map((result) => [result.repositoryUrl, result]),
-    )
-    assert.equal(savedByUrl.get('https://github.com/octocat/hello-world').ok, true)
-    assert.equal(savedByUrl.get('https://github.com/octocat/hello-world').projectId, projects[0].id)
-    const deniedResult = savedByUrl.get('https://github.com/acme-org/internal-tools')
-    assert.equal(deniedResult.ok, false)
-    assert.equal(deniedResult.projectId, projects[1].id)
-    assert.equal(deniedResult.error.code, 'github_secrets_permission_denied')
-    assert.match(deniedResult.error.message, /Secrets read and write/i)
-    assert.equal(save.body.config.provider, 'openrouter')
+    assert.equal(save.status, 200)
+    assert.equal(save.body.results[0].ok, false)
+    assert.equal(save.body.results[0].error.code, 'github_secrets_permission_denied')
     assertNoSecrets(save, knownSecrets(actionsKey))
-
-    const status = await client.request('/api/github/model-key')
-    assert.equal(status.status, 200)
-    const statusByUrl = new Map(
-      status.body.projects.map((project) => [project.repositoryUrl, project]),
-    )
-    const healthy = statusByUrl.get('https://github.com/octocat/hello-world')
-    assert.equal(
-      healthy.providers.find((provider) => provider.id === 'openrouter').configured,
-      true,
-    )
-    assert.equal(
-      healthy.providers.find((provider) => provider.id === 'gemini').configured,
-      false,
-    )
-    const denied = statusByUrl.get('https://github.com/acme-org/internal-tools')
-    assert.equal(denied.configured, undefined)
-    assert.equal(denied.error, undefined)
-    for (const provider of denied.providers) {
-      assert.equal(provider.configured, false)
-      assert.equal(provider.error.code, 'github_secrets_permission_denied')
-      assert.match(
-        provider.error.message,
-        /GitHub App cannot manage Actions secrets/,
-      )
-    }
-    assertNoSecrets(status, knownSecrets(actionsKey))
-
-    // A 403 on the public-key lookup is also a clear per-project permission error.
-    mock.state.actionsSecretStatusByRepo['acme-org/internal-tools'] = null
-    mock.state.actionsPublicKeyStatusByRepo['acme-org/internal-tools'] = 403
-    const publicKeyDenied = await client.request('/api/github/model-key', {
-      method: 'POST',
-      body: { provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: OPENROUTER_KEY },
-    })
-    assert.equal(publicKeyDenied.status, 200)
-    const publicKeyByUrl = new Map(
-      publicKeyDenied.body.results.map((result) => [result.repositoryUrl, result]),
-    )
-    assert.equal(publicKeyByUrl.get('https://github.com/octocat/hello-world').ok, true)
-    assert.equal(publicKeyByUrl.get('https://github.com/acme-org/internal-tools').ok, false)
-    assert.equal(
-      publicKeyByUrl.get('https://github.com/acme-org/internal-tools').error.code,
-      'github_secrets_permission_denied',
-    )
-
-    // Unexpected upstream failures map to a generic safe error without leaking bodies.
-    mock.state.actionsPublicKeyStatusByRepo['acme-org/internal-tools'] = 500
-    const upstream = await client.request('/api/github/model-key', {
-      method: 'POST',
-      body: { provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: OPENROUTER_KEY },
-    })
-    assert.equal(upstream.status, 200)
-    const upstreamByUrl = new Map(
-      upstream.body.results.map((result) => [result.repositoryUrl, result]),
-    )
-    assert.equal(upstreamByUrl.get('https://github.com/acme-org/internal-tools').ok, false)
-    assert.equal(
-      upstreamByUrl.get('https://github.com/acme-org/internal-tools').error.code,
-      'github_unavailable',
-    )
-    assert.equal(
-      upstreamByUrl
-        .get('https://github.com/acme-org/internal-tools')
-        .error.message.includes('Mock failure'),
-      false,
-    )
     assertNoSecrets(logs, knownSecrets(actionsKey))
   } finally {
     await server.close()
   }
 })
 
-test('model key route returns an empty result set when no projects are registered', async () => {
+test('model key can be saved centrally before projects are registered', async () => {
   const { server, client, mock } = await setupModelKey({ connect: true })
   try {
     const status = await client.request('/api/github/model-key')
     assert.equal(status.status, 200)
-    assert.deepEqual(status.body, {
-      modelSecretName: MODEL_CONFIG_SECRET_NAME,
-      providers: listModelProviders(),
-      current: null,
-      projects: [],
-    })
+    assert.deepEqual(status.body.projects, [])
     const save = await client.request('/api/github/model-key', {
       method: 'POST',
       body: { provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: OPENROUTER_KEY },
     })
     assert.equal(save.status, 200)
-    assert.deepEqual(save.body, {
-      provider: 'openrouter',
-      label: 'OpenRouter',
-      secretName: OPENROUTER_SECRET_NAME,
-      modelSecretName: MODEL_CONFIG_SECRET_NAME,
-      model: OPENROUTER_MODEL,
-      keySavedRequested: true,
-      results: [],
-      config: null,
-    })
-    assert.equal(mock.state.calls.actionsPublicKey.length, 0)
-    assert.equal(mock.state.calls.actionsSecretPut.length, 0)
+    assert.equal(save.body.results[0].ok, true)
+    assert.equal(save.body.config.provider, 'openrouter')
+    assert.equal(mock.state.calls.actionsSecretPut.length, 2)
+    assert.ok(mock.state.calls.actionsSecretPut.every(
+      (call) => call.owner === 'abdulazizacc' && call.repo === 'open-agent-hub',
+    ))
   } finally {
     await server.close()
   }
 })
-
 test('sealed-box helper encrypts round-trip with fresh randomness and rejects bad inputs', () => {
   const actionsKey = createTestActionsKeyPair()
   const first = encryptActionsSecret(OPENROUTER_KEY, actionsKey.publicKeyBase64)

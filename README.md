@@ -106,26 +106,28 @@ npx wrangler secret put HUB_GITHUB_APP_PRIVATE_KEY
 ```
 
 Then apply migrations and redeploy (`npm run db:migrate:remote && npm run worker:deploy`). The hub
-never stores or returns GitHub tokens, client secrets, or private keys.
+never stores GitHub tokens, client secrets, or private keys. The authenticated
+central-runner token endpoint returns only a short-lived repository-scoped token.
 
 ## GitHub Actions execution
 
 1. Generate a long random secret and store it on the hub as `HUB_EXECUTION_CALLBACK_SECRET`
    (`npx wrangler secret put HUB_EXECUTION_CALLBACK_SECRET` or `.env`/`.dev.vars` locally).
-2. Apply migrations (`0003_execution_runs.sql`, `0004_execution_callback_nonces.sql`,
-   `0005_agent_config.sql`, `0006_model_pool.sql`). Migrations are repeatable; `0006` preserves any
+2. Apply migrations (`0003_execution_runs.sql` through `0007_execution_run_plans.sql`). `0006` preserves any
    existing `agent_config` row and does not read or migrate old GitHub Actions secret values.
-3. Copy `workflows/open-agent-hub.yml` to `.github/workflows/open-agent-hub.yml` on the project's
-   default branch.
-4. Configure the callback in each target repository:
-   - `OPEN_AGENT_HUB_CALLBACK_SECRET` (secret): same value as the hub's `HUB_EXECUTION_CALLBACK_SECRET`.
-   - `OPEN_AGENT_HUB_URL` (variable): hub origin without trailing slash.
+3. Keep `.github/workflows/open-agent-hub.yml` on the hub repository's default branch.
+   Target repositories do not need a workflow. Existing copies can be removed manually after
+   confirming central runs work; the hub does not delete them.
+4. Configure the hub repository Actions secrets and variable:
+   - `OPEN_AGENT_HUB_CALLBACK_SECRET`: same value as `HUB_EXECUTION_CALLBACK_SECRET`.
+   - `OPEN_AGENT_HUB_RUNNER_SECRET`: same value as `HUB_EXECUTION_RUNNER_SECRET`.
+   - `OPEN_AGENT_HUB_URL` (variable): hub HTTPS origin without trailing slash.
 5. In the hub's **API keys** page, manage the model pool:
    - Save up to three provider keys per provider (OpenCode, OpenRouter, or Google Gemini). Slot 1
      writes `OPEN_AGENT_HUB_OPENCODE_API_KEY` / `OPEN_AGENT_HUB_OPENROUTER_API_KEY` /
      `OPEN_AGENT_HUB_GEMINI_API_KEY`; slots 2 and 3 write the same names with `_2` / `_3` suffixes.
-     Saving an existing slot rotates that slot's key. Raw keys are written to each registered
-     project's GitHub Actions secrets, never returned to the browser, and only metadata plus a
+     Saving an existing slot rotates that slot's key. Raw keys are written to the hub repository's
+     GitHub Actions secrets, never returned to the browser, and only metadata plus a
      masked key hint are stored in D1.
    - Add multiple model entries per provider with a display name, enabled flag, priority (lower runs
      first), and capability tags (`general`, `coding`, `planning`, `fast`, `simple`, `review`,
@@ -139,7 +141,8 @@ never stores or returns GitHub tokens, client secrets, or private keys.
    - Use **Test connection** with a pasted key to validate a provider key/model without revealing
      the key; configuration errors (invalid key, unavailable model) are reported separately from
      temporary provider failures (rate limits, timeouts, service errors).
-   Task dispatch sends a non-secret `model_plan` input with the ordered attempts, and the workflow
+   Task dispatch sends task and run identifiers plus the registered repository name. The workflow
+   fetches the model plan and task details from the hub before checkout, then
    tries each attempt within the timeout, falling back on rate limits, transient provider errors,
    timeouts, unavailable models, and missing keys. Authentication, user-input, and agent errors stop
    fallback immediately. Model switching happens only between complete attempts: each attempt is a
@@ -148,12 +151,13 @@ never stores or returns GitHub tokens, client secrets, or private keys.
    model do not carry over. Selected model and attempt outcomes are reported back to the hub as
    `modelRouting` in the callback.
 6. Open a queued task (it starts automatically) or call `POST /api/tasks/:id/runs`. Dispatch sends
-   only non-secret inputs; callbacks are authenticated with the shared secret and replay-protected
+   only minimal inputs; callbacks are authenticated with the shared secret and replay-protected
    nonces. If a callback is missed, the hub reconciles status from the real GitHub Actions run.
    Existing legacy model configuration stays usable as a fallback attempt until pool models exist;
    the legacy `/api/github/model-key` routes remain available for backward compatibility.
 
-The workflow requires the GitHub App's **Actions** and **Secrets** read/write permissions; approve
+The workflow requires the GitHub App's **Actions** and **Secrets** read/write permissions on the
+hub repository, and **Contents** and **Pull requests** write permissions on target repositories; approve
 installation updates after changing them. No Variables permission is needed because the hub uses
 the existing Secrets permission for provider keys.
 
@@ -161,11 +165,17 @@ the existing Secrets permission for provider keys.
 
 - HTTPS is required in production; put Cloudflare Access (or another access proxy) in front of the
   Worker if the deployment should not be reachable by URL alone.
-- Passwords, password hashes, session tokens, cookies, provider API keys, GitHub tokens, and callback
-  secrets never appear in responses, logs, workflow inputs, or stored database rows. The hub stores
+- Passwords, password hashes, session tokens, cookies, provider API keys, and callback
+  secrets never appear in owner-facing responses, logs, workflow inputs, or stored database rows.
+  The runner token endpoint returns a short-lived scoped GitHub token only to the authenticated
+  central workflow. The hub stores
   only credential metadata and masked key hints in D1; raw provider keys are written write-only to
   GitHub Actions secrets.
 - `.env`, `.dev.vars`, `data/`, `backups/`, and `.wrangler/` are ignored by Git.
+- The agent reads target repository content while a provider key is available to its process.
+  Treat registered repositories and task prompts as trusted for agent execution; a malicious
+  repository can try to induce the agent to reveal its key. Project checks run in a later step
+  without provider keys, runner credentials, or GitHub tokens in their environment.
 - One owner account, no public sign-up, teams, or password recovery. One GitHub connection; no
   webhooks or background sync. Rotating the password replaces `HUB_PASSWORD_HASH`.
 - Back up SQLite/D1 exports and `.env` separately in a secret manager.
@@ -182,16 +192,18 @@ the existing Secrets permission for provider keys.
 | `HUB_GITHUB_APP_ID`, `HUB_GITHUB_CLIENT_ID`, `HUB_GITHUB_APP_SLUG` | Public GitHub App identifiers. |
 | `HUB_GITHUB_CLIENT_SECRET`, `HUB_GITHUB_APP_PRIVATE_KEY` | **Secrets.** GitHub App credentials; server-side only. |
 | `HUB_EXECUTION_CALLBACK_SECRET` | **Secret.** Authenticates GitHub Actions callbacks. |
+| `HUB_EXECUTION_RUNNER_SECRET` | **Secret.** Authenticates central runner context and token requests. |
+| `HUB_RUNNER_REPOSITORY`, `HUB_RUNNER_REF` | Central workflow repository and branch. |
 | `VITE_APP_NAME` | Public browser UI title. Never put secrets in `VITE_*`. |
 
 Model API keys are not Worker/Node env vars: they are saved from the hub UI and stored only as the
 provider-specific GitHub Actions secrets (`OPEN_AGENT_HUB_OPENCODE_API_KEY`,
 `OPEN_AGENT_HUB_OPENROUTER_API_KEY`, `OPEN_AGENT_HUB_GEMINI_API_KEY`, plus `_2`/`_3` for additional
-credential slots) per repository. In the workflow, the OpenCode provider key is passed to the
+credential slots) in the hub repository. In the workflow, the OpenCode provider key is passed to the
 OpenCode CLI as `OPENCODE_API_KEY`, OpenRouter as `OPENROUTER_API_KEY`, and Gemini as
 `GEMINI_API_KEY` (plus its Google aliases).
 D1 stores the provider credential slots, model entries, routing settings, and execution run routing
-metadata; the workflow receives the ordered, non-secret `model_plan` at dispatch time and needs no
+metadata; the workflow fetches the ordered, non-secret model plan from the hub and needs no
 manual edits or legacy `OPEN_AGENT_HUB_MODEL_CONFIG` secret.
 
 ## API overview
@@ -204,6 +216,7 @@ manual edits or legacy `OPEN_AGENT_HUB_MODEL_CONFIG` secret.
 | `GET/POST /api/tasks`, `GET/PATCH/DELETE /api/tasks/:id` | Tasks; cancel queued/running tasks, delete terminal tasks. |
 | `POST /api/tasks/:id/runs`, `GET /api/tasks/:id/run`, `GET /api/execution/runs/:id` | Start a run and read real run state. |
 | `POST /api/execution/callback`, `GET /api/execution/config` | Workflow callback and provider config. |
+| `POST /api/execution/runner/context`, `POST /api/execution/runner/token` | Authenticated central workflow context and scoped target token. |
 | `GET /api/github/status`, `POST /api/github/connect/{start,install,complete}` | GitHub App connection flow. |
 | `GET /api/github/repositories`, `POST /api/github/projects`, `POST /api/github/disconnect` | Repository selection and project creation. |
 | `GET/POST /api/github/model-key` | Legacy provider key statuses, active model selection, and per-provider key save (kept for compatibility). |

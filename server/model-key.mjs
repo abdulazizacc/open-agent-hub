@@ -7,6 +7,7 @@ import {
   publicModelProvider,
 } from './model-providers.mjs'
 import { parseRepositoryUrl } from './execution-runner.mjs'
+import { resolveRunnerConfig } from './repository-policy.mjs'
 
 const PUBLIC_ERROR_MESSAGES = {
   github_secrets_permission_denied:
@@ -60,9 +61,11 @@ function publicConfig(config) {
 export async function listModelKeyStatuses({
   githubProvider,
   projects,
+  runnerRepository,
   agentConfig = null,
   logger = console,
 }) {
+  const runner = resolveRunnerConfig({ repository: runnerRepository })
   const providerInfo = listModelProviders()
   const results = []
   for (const project of projects) {
@@ -84,8 +87,8 @@ export async function listModelKeyStatuses({
       const publicProvider = publicModelProvider(provider)
       try {
         const status = await githubProvider.getActionsSecret({
-          owner: parsed.owner,
-          repo: parsed.repo,
+          owner: runner.owner,
+          repo: runner.repo,
           secretName: provider.secretName,
         })
         providerStatuses.push({
@@ -117,16 +120,32 @@ export async function listModelKeyStatuses({
 export async function saveModelKey({
   githubProvider,
   projects,
+  runnerRepository,
   providerId,
   apiKey,
   model,
   logger = console,
 }) {
+  const runner = resolveRunnerConfig({ repository: runnerRepository })
   const provider = getModelProvider(providerId)
   if (!provider) {
     throw new Error('Unsupported model provider.')
   }
   const results = []
+  let centralError = null
+  let keySaved = false
+  try {
+    if (apiKey !== undefined) {
+      await githubProvider.setActionsSecret({ owner: runner.owner, repo: runner.repo, secretName: provider.secretName, value: apiKey })
+      keySaved = true
+    } else {
+      const status = await githubProvider.getActionsSecret({ owner: runner.owner, repo: runner.repo, secretName: provider.secretName })
+      if (!status?.configured) centralError = { code: 'model_key_missing', message: `No ${provider.label} API key is saved in the hub repository yet.` }
+    }
+    if (!centralError) await githubProvider.setActionsSecret({ owner: runner.owner, repo: runner.repo, secretName: MODEL_CONFIG_SECRET_NAME, value: model })
+  } catch (error) {
+    centralError = projectError(error, logger)
+  }
   for (const project of projects) {
     const base = projectBase(project)
     const parsed = parseRepositoryUrl(project.repositoryUrl)
@@ -141,61 +160,11 @@ export async function saveModelKey({
       })
       continue
     }
-    let keySaved = false
-    try {
-      if (apiKey !== undefined) {
-        await githubProvider.setActionsSecret({
-          owner: parsed.owner,
-          repo: parsed.repo,
-          secretName: provider.secretName,
-          value: apiKey,
-        })
-        keySaved = true
-      } else {
-        const status = await githubProvider.getActionsSecret({
-          owner: parsed.owner,
-          repo: parsed.repo,
-          secretName: provider.secretName,
-        })
-        if (!status?.configured) {
-          results.push({
-            ...base,
-            provider: provider.id,
-            model,
-            keySaved: false,
-            ok: false,
-            error: {
-              code: 'model_key_missing',
-              message: `No ${provider.label} API key is saved for this project yet. Save the API key first.`,
-            },
-          })
-          continue
-        }
-      }
-      await githubProvider.setActionsSecret({
-        owner: parsed.owner,
-        repo: parsed.repo,
-        secretName: MODEL_CONFIG_SECRET_NAME,
-        value: model,
-      })
-      results.push({
-        ...base,
-        provider: provider.id,
-        model,
-        keySaved,
-        ok: true,
-      })
-    } catch (error) {
-      results.push({
-        ...base,
-        provider: provider.id,
-        model,
-        keySaved,
-        ok: false,
-        error: projectError(error, logger),
-      })
-    }
+    results.push({ ...base, provider: provider.id, model, keySaved, ok: !centralError,
+      ...(centralError ? { error: centralError } : {}) })
   }
+  if (results.length === 0) results.push({ provider: provider.id, model, keySaved, ok: !centralError,
+    ...(centralError ? { error: centralError } : {}) })
   return {
     provider: provider.id,
     label: provider.label,

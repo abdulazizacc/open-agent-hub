@@ -56,9 +56,12 @@ import {
   applyExecutionCallback,
   createExecutionGithubAdapter,
   ExecutionRunnerError,
+  getRunnerContext,
+  getRunnerTargetToken,
   startTaskRun,
   syncTaskRun,
 } from './execution-runner.mjs'
+import { resolveRunnerConfig } from './repository-policy.mjs'
 import {
   SESSION_COOKIE_NAME,
   assertValidPasswordHash,
@@ -196,9 +199,37 @@ export function createHubApp(options = {}) {
   const executionStore = options.executionStore ?? createExecutionStore(db)
   const modelFetch = options.modelFetch ?? globalThis.fetch
   const executionCallbackSecret = options.executionCallbackSecret ?? null
+  const envRunnerSecret =
+    typeof process.env.HUB_EXECUTION_RUNNER_SECRET === 'string' &&
+    process.env.HUB_EXECUTION_RUNNER_SECRET.trim()
+      ? process.env.HUB_EXECUTION_RUNNER_SECRET.trim()
+      : null
+  const executionRunnerSecret =
+    (typeof options.executionRunnerSecret === 'string' && options.executionRunnerSecret
+      ? options.executionRunnerSecret
+      : null) ??
+    envRunnerSecret
+  const runnerConfig = resolveRunnerConfig({
+    repository:
+      options.runnerRepository ??
+      (typeof process.env.HUB_RUNNER_REPOSITORY === 'string' &&
+      process.env.HUB_RUNNER_REPOSITORY.trim()
+        ? process.env.HUB_RUNNER_REPOSITORY.trim()
+        : undefined),
+    ref:
+      options.runnerRef ??
+      (typeof process.env.HUB_RUNNER_REF === 'string' && process.env.HUB_RUNNER_REF.trim()
+        ? process.env.HUB_RUNNER_REF.trim()
+        : undefined),
+  })
   const githubActions =
     options.githubActions ??
-    (githubProvider ? createExecutionGithubAdapter(githubProvider) : null)
+    (githubProvider
+      ? createExecutionGithubAdapter(githubProvider, {
+          runnerRepository: runnerConfig.repository,
+          runnerRef: runnerConfig.ref,
+        })
+      : null)
 
   const loginLimiter = createRateLimiter({
     ...DEFAULT_LOGIN_RATE_LIMIT,
@@ -551,6 +582,55 @@ export function createHubApp(options = {}) {
       return
     }
 
+    if (
+      pathname === '/api/execution/runner/context' ||
+      pathname === '/api/execution/runner/token'
+    ) {
+      if (method !== 'POST') {
+        methodNotAllowed(res, ['POST'])
+        return
+      }
+      if (!executionStore || !githubActions || !executionRunnerSecret) {
+        throw new HttpError(
+          503,
+          'execution_not_configured',
+          'Execution runner is not configured on this server.',
+        )
+      }
+      const providedSecret = req.headers['x-execution-runner-secret']
+      if (
+        typeof providedSecret !== 'string' ||
+        !safeEqualText(providedSecret, executionRunnerSecret)
+      ) {
+        throw new HttpError(
+          401,
+          'invalid_execution_runner_secret',
+          'Invalid execution runner secret.',
+        )
+      }
+      const body = await readJsonBody(req, 64 * 1024)
+      const runnerRequestConfig = {
+        runnerRepository: runnerConfig.repository,
+        runnerRef: runnerConfig.ref,
+      }
+      let result
+      try {
+        result =
+          pathname === '/api/execution/runner/context'
+            ? await getRunnerContext(executionStore, body, runnerRequestConfig)
+            : await getRunnerTargetToken(
+                executionStore,
+                githubActions,
+                body,
+                runnerRequestConfig,
+              )
+      } catch (error) {
+        throw runnerErrorToHttpError(error)
+      }
+      sendJson(res, 200, result)
+      return
+    }
+
     const session = requireAuth(req)
     const mutating = method !== 'GET' && method !== 'HEAD'
     if (mutating) {
@@ -566,7 +646,7 @@ export function createHubApp(options = {}) {
       if (!executionStore) {
         throw new HttpError(503, 'execution_not_configured', 'Execution provider is not configured on this server.')
       }
-      const configured = Boolean(githubActions && executionCallbackSecret)
+      const configured = Boolean(githubActions && executionCallbackSecret && executionRunnerSecret)
       sendJson(res, 200, { configured })
       return
     }
@@ -1048,6 +1128,7 @@ export function createHubApp(options = {}) {
       if (method === 'GET') {
         const status = await listModelKeyStatuses({
           githubProvider,
+          runnerRepository: runnerConfig.repository,
           projects: listProjects(db),
           agentConfig: getAgentConfig(db),
           logger,
@@ -1063,6 +1144,7 @@ export function createHubApp(options = {}) {
       }
       const saved = await saveModelKey({
         githubProvider,
+        runnerRepository: runnerConfig.repository,
         projects: listProjects(db),
         providerId: values.provider,
         apiKey: values.apiKey,
@@ -1107,6 +1189,7 @@ export function createHubApp(options = {}) {
         }
         const status = await buildModelPoolStatus({
           githubProvider,
+          runnerRepository: runnerConfig.repository,
           projects,
           credentials: listModelCredentials(db),
           models: listAgentModels(db),
@@ -1149,6 +1232,7 @@ export function createHubApp(options = {}) {
         })
         const results = await saveCredentialSecretToProjects({
           githubProvider,
+          runnerRepository: runnerConfig.repository,
           projects,
           providerId: values.provider,
           slot: planned.slot,
@@ -1428,11 +1512,20 @@ export function createHubApp(options = {}) {
       if (!executionCallbackSecret) {
         throw new HttpError(503, 'execution_not_configured', 'Execution callback secret is not configured on this server.')
       }
+      if (!executionRunnerSecret) {
+        throw new HttpError(503, 'execution_not_configured', 'Execution runner secret is not configured on this server.')
+      }
+      if (!githubActions) {
+        throw new HttpError(503, 'execution_not_configured', 'Execution provider is not configured on this server.')
+      }
       const task = getTask(db, taskId)
       if (!task) throw taskNotFound()
       let result
       try {
-        result = await startTaskRun(executionStore, githubActions, taskId)
+        result = await startTaskRun(executionStore, githubActions, taskId, {
+          runnerRepository: runnerConfig.repository,
+          runnerRef: runnerConfig.ref,
+        })
       } catch (error) {
         throw runnerErrorToHttpError(error)
       }
@@ -1452,7 +1545,10 @@ export function createHubApp(options = {}) {
       }
       let result
       try {
-        result = await syncTaskRun(executionStore, githubActions, taskId)
+        result = await syncTaskRun(executionStore, githubActions, taskId, {
+          runnerRepository: runnerConfig.repository,
+          runnerRef: runnerConfig.ref,
+        })
       } catch (error) {
         throw runnerErrorToHttpError(error)
       }

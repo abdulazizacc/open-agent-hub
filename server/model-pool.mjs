@@ -15,6 +15,7 @@ import {
 } from './model-providers.mjs'
 import { MODEL_TAGS, normalizeRouting } from './model-router.mjs'
 import { maskApiKey, probeProviderModel } from './model-validation.mjs'
+import { parseRepositoryCoordinates, resolveRunnerConfig } from './repository-policy.mjs'
 
 const PUBLIC_ERROR_MESSAGES = {
   github_secrets_permission_denied:
@@ -187,6 +188,7 @@ export function buildCredentialRecord({
 export async function saveCredentialSecretToProjects({
   githubProvider,
   projects = [],
+  runnerRepository,
   providerId,
   slot,
   apiKey,
@@ -195,7 +197,16 @@ export async function saveCredentialSecretToProjects({
   const provider = getModelProvider(providerId)
   if (!provider) throw new Error('Unsupported model provider.')
   const secretName = secretNameForSlot(provider, slot)
+  const runner = parseRepositoryCoordinates(resolveRunnerConfig({ repository: runnerRepository }).repository)
   const results = []
+  let saved = false
+  let saveError = null
+  try {
+    await githubProvider.setActionsSecret({ owner: runner.owner, repo: runner.repo, secretName, value: apiKey })
+    saved = true
+  } catch (error) {
+    saveError = projectError(error, logger)
+  }
   for (const project of projects) {
     const base = projectBase(project)
     const parsed = parseRepositoryUrlSafe(project.repositoryUrl)
@@ -210,31 +221,11 @@ export async function saveCredentialSecretToProjects({
       })
       continue
     }
-    try {
-      await githubProvider.setActionsSecret({
-        owner: parsed.owner,
-        repo: parsed.repo,
-        secretName,
-        value: apiKey,
-      })
-      results.push({
-        ...base,
-        provider: provider.id,
-        secretName,
-        keySaved: true,
-        ok: true,
-      })
-    } catch (error) {
-      results.push({
-        ...base,
-        provider: provider.id,
-        secretName,
-        keySaved: false,
-        ok: false,
-        error: projectError(error, logger),
-      })
-    }
+    results.push({ ...base, provider: provider.id, secretName, keySaved: saved, ok: saved,
+      ...(saveError ? { error: saveError } : {}) })
   }
+  if (results.length === 0) results.push({ provider: provider.id, secretName, keySaved: saved, ok: saved,
+    ...(saveError ? { error: saveError } : {}) })
   return results
 }
 
@@ -342,11 +333,13 @@ export function mergeAgentRouting(current, input) {
 export async function buildModelPoolStatus({
   githubProvider,
   projects = [],
+  runnerRepository,
   credentials = [],
   models = [],
   routing = null,
   logger = console,
 }) {
+  const runner = parseRepositoryCoordinates(resolveRunnerConfig({ repository: runnerRepository }).repository)
   const projectStatuses = []
   for (const project of projects) {
     const base = projectBase(project)
@@ -365,8 +358,8 @@ export async function buildModelPoolStatus({
         credential.secretName ?? secretNameForSlot(credential.provider, credential.slot)
       try {
         const status = await githubProvider.getActionsSecret({
-          owner: parsed.owner,
-          repo: parsed.repo,
+          owner: runner.owner,
+          repo: runner.repo,
           secretName,
         })
         credentialStatuses.push({

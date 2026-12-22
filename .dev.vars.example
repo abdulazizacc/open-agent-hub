@@ -23,7 +23,11 @@ HUB_PASSWORD_HASH=pbkdf2-sha256$100000$replace-with-generated-salt-and-hash
 
 # Optional GitHub Actions execution provider. Set a long random secret here
 # locally (or `wrangler secret put HUB_EXECUTION_CALLBACK_SECRET` remotely) and
-# configure the same value as OPEN_AGENT_HUB_CALLBACK_SECRET in each target
+# configure the same value as OPEN_AGENT_HUB_CALLBACK_SECRET in the hub
 # repository's GitHub Actions secrets. GitHub App needs Actions read/write to
-# list and dispatch workflows.
+# list and dispatch the central workflow.
 # HUB_EXECUTION_CALLBACK_SECRET=replace-with-long-random-secret
+# Set a separate value in the hub repository as OPEN_AGENT_HUB_RUNNER_SECRET.
+# HUB_EXECUTION_RUNNER_SECRET=replace-with-another-long-random-secret
+# HUB_RUNNER_REPOSITORY=abdulazizacc/open-agent-hub
+# HUB_RUNNER_REF=master

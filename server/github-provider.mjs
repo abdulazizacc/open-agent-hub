@@ -3,6 +3,7 @@ import {
   encryptActionsSecret,
   isValidActionsSecretValue,
 } from './github-secrets.mjs'
+import { parseRepositoryCoordinates } from './repository-policy.mjs'
 
 const DEFAULT_API_BASE_URL = 'https://api.github.com'
 const DEFAULT_WEB_BASE_URL = 'https://github.com'
@@ -608,6 +609,115 @@ export function createGitHubProvider(config, options = {}) {
     return token
   }
 
+  async function createRepositoryToken({ owner, repo }) {
+    const coordinates = parseRepositoryCoordinates(
+      typeof owner === 'string' && typeof repo === 'string' ? `${owner}/${repo}` : '',
+    )
+    if (!coordinates) {
+      throw new GitHubProviderError(
+        'invalid_github_response',
+        'Repository coordinates are invalid.',
+      )
+    }
+    const targetFullNameLower = `${coordinates.owner}/${coordinates.repo}`.toLowerCase()
+    const installationId = await requireActiveInstallationId()
+    // Keep the broad installation token strictly local; only the scoped token
+    // returned by this method is ever exposed to callers.
+    const installationToken = await createInstallationToken(installationId)
+    const repositoryResponse = await request(
+      `${apiBaseUrl}/repos/${encodeURIComponent(coordinates.owner)}/${encodeURIComponent(coordinates.repo)}`,
+      { headers: apiHeaders(installationToken) },
+    )
+    if (repositoryResponse.status === 401) {
+      throw new GitHubProviderError(
+        'installation_unavailable',
+        'The GitHub App installation is no longer available.',
+      )
+    }
+    if (repositoryResponse.status === 404) {
+      throw new GitHubProviderError(
+        'github_repository_not_found',
+        'The GitHub repository is not available to the GitHub App installation.',
+      )
+    }
+    const repositoryPayload = await readJson(repositoryResponse)
+    if (!repositoryResponse.ok || !isRecord(repositoryPayload)) {
+      throw new GitHubProviderError(
+        'github_api_failed',
+        'GitHub could not read the repository.',
+      )
+    }
+    const repositoryId = repositoryPayload.id
+    const returnedFullName =
+      typeof repositoryPayload.full_name === 'string'
+        ? repositoryPayload.full_name.trim()
+        : ''
+    if (
+      typeof repositoryId !== 'number' ||
+      !Number.isSafeInteger(repositoryId) ||
+      repositoryId <= 0 ||
+      !returnedFullName ||
+      returnedFullName.toLowerCase() !== targetFullNameLower
+    ) {
+      throw new GitHubProviderError(
+        'invalid_github_response',
+        'GitHub returned invalid repository data.',
+      )
+    }
+
+    const jwt = await createAppJwt()
+    const scopedResponse = await request(
+      `${apiBaseUrl}/app/installations/${encodeURIComponent(installationId)}/access_tokens`,
+      {
+        method: 'POST',
+        headers: apiHeaders(jwt, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          repository_ids: [repositoryId],
+          permissions: { contents: 'write', pull_requests: 'write' },
+        }),
+      },
+    )
+    if (scopedResponse.status === 404 || scopedResponse.status === 422) {
+      throw new GitHubProviderError(
+        'installation_unavailable',
+        'The GitHub App installation is no longer available.',
+      )
+    }
+    const scopedPayload = await readJson(scopedResponse)
+    const token = isRecord(scopedPayload) ? scopedPayload.token : null
+    if (!scopedResponse.ok || typeof token !== 'string' || !token) {
+      throw new GitHubProviderError(
+        'github_api_failed',
+        'GitHub could not create a repository-scoped installation token.',
+      )
+    }
+    if (
+      isRecord(scopedPayload) &&
+      Array.isArray(scopedPayload.repositories) &&
+      !scopedPayload.repositories.some(
+        (entry) => isRecord(entry) && entry.id === repositoryId,
+      )
+    ) {
+      throw new GitHubProviderError(
+        'invalid_github_response',
+        'GitHub returned an invalid repository-scoped token response.',
+      )
+    }
+    const expiresAt =
+      isRecord(scopedPayload) &&
+      typeof scopedPayload.expires_at === 'string' &&
+      scopedPayload.expires_at
+        ? scopedPayload.expires_at
+        : null
+    return {
+      token,
+      expiresAt,
+      repository: returnedFullName,
+      repositoryId,
+      permissions: { contents: 'write', pull_requests: 'write' },
+    }
+  }
+
   async function listRepositories({ installationId }) {
     const installationToken = await createInstallationToken(installationId)
     const repositories = []
@@ -1025,6 +1135,24 @@ export function createGitHubProvider(config, options = {}) {
     return { configured: true }
   }
 
+  async function deleteActionsSecret({ owner, repo, secretName }) {
+    validateSecretRequest(owner, repo, secretName)
+    const installationId = await requireActiveInstallationId()
+    const installationToken = await createInstallationToken(installationId)
+    const response = await request(
+      `${apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/secrets/${encodeURIComponent(secretName)}`,
+      {
+        method: 'DELETE',
+        headers: apiHeaders(installationToken),
+      },
+    )
+    if (response.status === 204 || response.status === 404) {
+      return { deleted: true }
+    }
+    if (!response.ok) throwSecretPermissionError(response.status)
+    return { deleted: true }
+  }
+
   function buildInstallUrl({ state }) {
     if (typeof state !== 'string' || !state) {
       throw new GitHubProviderError('invalid_state', 'GitHub connection state is invalid.')
@@ -1065,8 +1193,10 @@ export function createGitHubProvider(config, options = {}) {
     listWorkflows,
     dispatchWorkflow,
     getWorkflowRun,
+    createRepositoryToken,
     getActionsSecret,
     setActionsSecret,
+    deleteActionsSecret,
   }
 }
 

@@ -509,13 +509,13 @@ export function ModelKeyPanel() {
           message:
             failed === 0
               ? `Saved ${response.credential?.label ?? 'the credential'} to GitHub Actions secrets. The raw key is not stored in the hub.`
-              : `${response.results.length - failed} of ${response.results.length} repositories were updated. Check the per-project results below.`,
+              : 'The hub secret was saved, but some project metadata could not be validated. Check the results below.',
         })
       } else {
         setNotice({
           tone: 'danger',
           title: 'Provider key not saved',
-          message: 'GitHub could not store the Actions secret. Check the per-project errors below.',
+          message: 'GitHub could not store the hub repository Actions secret. Check the error below.',
         })
       }
     } catch (error) {
@@ -971,8 +971,8 @@ export function ModelKeyPanel() {
                 ) : (
                   <ul>
                     {credentialResults.results.map((result) => (
-                      <li key={result.projectId}>
-                        {result.projectName}:{' '}
+                      <li key={result.projectId ?? result.secretName}>
+                        {result.projectName ?? 'Hub repository'}:{' '}
                         {result.ok
                           ? `${result.keySaved ? 'key saved' : 'existing key used'} to ${result.secretName}`
                           : result.error?.message ?? 'not updated'}
@@ -1543,8 +1543,8 @@ export function ModelKeyPanel() {
             </div>
             {status.projects.length === 0 ? (
               <p className="hint">
-                Register a project first; provider credentials are written to the GitHub Actions
-                secrets of every registered repository.
+                Provider credentials are stored as Actions secrets in the hub repository. Register
+                a project to use them for tasks.
               </p>
             ) : (
               <div className="project-list">

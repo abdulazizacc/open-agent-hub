@@ -54,9 +54,12 @@ import {
   applyExecutionCallback,
   createExecutionGithubAdapter,
   ExecutionRunnerError,
+  getRunnerContext,
+  getRunnerTargetToken,
   startTaskRun,
   syncTaskRun,
 } from '../server/execution-runner.mjs'
+import { resolveRunnerConfig } from '../server/repository-policy.mjs'
 import {
   SESSION_COOKIE_NAME,
   assertValidWorkerPasswordHash,
@@ -274,7 +277,16 @@ function resolveConfig(env, options) {
       env.HUB_EXECUTION_CALLBACK_SECRET.trim()
         ? env.HUB_EXECUTION_CALLBACK_SECRET.trim()
         : null),
-    githubActions: options.githubActions ?? (githubProvider ? createExecutionGithubAdapter(githubProvider) : null),
+    executionRunnerSecret:
+      options.executionRunnerSecret ?? env.HUB_EXECUTION_RUNNER_SECRET ?? null,
+    runnerConfig: resolveRunnerConfig({
+      repository: options.runnerRepository ?? env.HUB_RUNNER_REPOSITORY,
+      ref: options.runnerRef ?? env.HUB_RUNNER_REF,
+    }),
+    githubActions: options.githubActions ?? (githubProvider ? createExecutionGithubAdapter(githubProvider, {
+      runnerRepository: options.runnerRepository ?? env.HUB_RUNNER_REPOSITORY,
+      runnerRef: options.runnerRef ?? env.HUB_RUNNER_REF,
+    }) : null),
   }
 }
 
@@ -587,6 +599,26 @@ async function handleApi(request, url, method, config) {
     return jsonResponse(200, { task: result.task })
   }
 
+  if (pathname === '/api/execution/runner/context' || pathname === '/api/execution/runner/token') {
+    if (method !== 'POST') throw methodNotAllowed(['POST'])
+    if (!config.executionStore || !config.githubActions || !config.executionRunnerSecret) {
+      throw new HttpError(503, 'execution_not_configured', 'Execution runner is not configured on this server.')
+    }
+    const providedSecret = request.headers.get('x-execution-runner-secret')
+    if (typeof providedSecret !== 'string' || !safeEqualText(providedSecret, config.executionRunnerSecret)) {
+      throw new HttpError(401, 'invalid_execution_runner_secret', 'Invalid execution runner secret.')
+    }
+    const body = await readJsonBody(request, 64 * 1024)
+    try {
+      const result = pathname.endsWith('/context')
+        ? await getRunnerContext(config.executionStore, body, config.runnerConfig)
+        : await getRunnerTargetToken(config.executionStore, config.githubActions, body, config.runnerConfig)
+      return jsonResponse(200, result)
+    } catch (error) {
+      throw runnerErrorToHttpError(error)
+    }
+  }
+
   const session = await requireAuth(request, db, now)
   const mutating = method !== 'GET' && method !== 'HEAD'
   if (mutating) {
@@ -599,7 +631,7 @@ async function handleApi(request, url, method, config) {
     if (!config.executionStore) {
       throw new HttpError(503, 'execution_not_configured', 'Execution provider is not configured on this server.')
     }
-    const configured = Boolean(config.githubActions && config.executionCallbackSecret)
+    const configured = Boolean(config.githubActions && config.executionCallbackSecret && config.executionRunnerSecret)
     return jsonResponse(200, { configured })
   }
 
@@ -632,6 +664,9 @@ async function handleApi(request, url, method, config) {
     }
     if (!config.executionCallbackSecret) {
       throw new HttpError(503, 'execution_not_configured', 'Execution callback secret is not configured on this server.')
+    }
+    if (!config.executionRunnerSecret) {
+      throw new HttpError(503, 'execution_not_configured', 'Execution runner secret is not configured on this server.')
     }
     const taskId = taskRunsMatch[1]
     if (!await getTask(config.db, taskId)) throw taskNotFound()
@@ -1077,6 +1112,7 @@ async function handleApi(request, url, method, config) {
     if (method === 'GET') {
       const status = await listModelKeyStatuses({
         githubProvider: config.githubProvider,
+        runnerRepository: config.runnerConfig.repository,
         projects: await listProjects(db),
         agentConfig: await getAgentConfig(db),
         logger: config.logger,
@@ -1091,6 +1127,7 @@ async function handleApi(request, url, method, config) {
     }
     const saved = await saveModelKey({
       githubProvider: config.githubProvider,
+      runnerRepository: config.runnerConfig.repository,
       projects: await listProjects(db),
       providerId: values.provider,
       apiKey: values.apiKey,
@@ -1131,6 +1168,7 @@ async function handleApi(request, url, method, config) {
       if (method !== 'GET') throw methodNotAllowed(['GET'])
       const status = await buildModelPoolStatus({
         githubProvider: config.githubProvider,
+        runnerRepository: config.runnerConfig.repository,
         projects,
         credentials: await listModelCredentials(db),
         models: await listAgentModels(db),
@@ -1169,6 +1207,7 @@ async function handleApi(request, url, method, config) {
       })
       const results = await saveCredentialSecretToProjects({
         githubProvider: config.githubProvider,
+        runnerRepository: config.runnerConfig.repository,
         projects,
         providerId: values.provider,
         slot: planned.slot,

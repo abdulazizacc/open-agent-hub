@@ -285,6 +285,9 @@ test('credentials save up to three slots per provider without storing or returni
     assert.equal(gemini.body.credential.keyHint, `AIza****${GEMINI_KEY.slice(-4)}`)
 
     assert.equal(mock.state.calls.actionsSecretPut.length, 4)
+    assert.ok(mock.state.calls.actionsSecretPut.every(
+      (put) => put.owner === 'abdulazizacc' && put.repo === 'open-agent-hub',
+    ))
     const savedKeys = mock.state.calls.actionsSecretPut.map((put) => [
       put.secretName,
       actionsKey.decrypt(put.payload.encrypted_value),

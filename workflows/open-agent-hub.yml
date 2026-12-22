@@ -1,7 +1,19 @@
 name: Open Agent Hub task runner
 
-# Copy this file to .github/workflows/open-agent-hub.yml in each registered
-# repository. The hub dispatches it with non-secret inputs only.
+# Central Open Agent Hub execution runner.
+#
+# This workflow lives in the hub repository (abdulazizacc/open-agent-hub) and
+# runs tasks for registered target repositories, including private ones.
+# Target repositories do not need a copy of this workflow, their own secrets,
+# or their own variables.
+#
+# Hub repository configuration:
+#   Variable: OPEN_AGENT_HUB_URL
+#   Secrets:  OPEN_AGENT_HUB_RUNNER_SECRET
+#             OPEN_AGENT_HUB_CALLBACK_SECRET
+#             OPEN_AGENT_HUB_OPENCODE_API_KEY, OPEN_AGENT_HUB_OPENCODE_API_KEY_2, OPEN_AGENT_HUB_OPENCODE_API_KEY_3
+#             OPEN_AGENT_HUB_OPENROUTER_API_KEY, OPEN_AGENT_HUB_OPENROUTER_API_KEY_2, OPEN_AGENT_HUB_OPENROUTER_API_KEY_3
+#             OPEN_AGENT_HUB_GEMINI_API_KEY, OPEN_AGENT_HUB_GEMINI_API_KEY_2, OPEN_AGENT_HUB_GEMINI_API_KEY_3
 on:
   workflow_dispatch:
     inputs:
@@ -13,138 +25,492 @@ on:
         description: Open Agent Hub execution run identifier
         required: true
         type: string
-      branch:
-        description: Isolated branch for this task
-        required: true
-        type: string
-      prompt:
-        description: Task prompt
-        required: true
-        type: string
-      checks_command:
-        description: Project checks command
-        required: false
-        default: ''
-        type: string
-      model_plan:
-        description: Non-secret JSON model routing plan
+      target_repository:
+        description: Target repository (exact owner/repo)
         required: true
         type: string
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   run:
     runs-on: ubuntu-latest
-    env:
-      HUB_EXECUTION_CALLBACK_URL: ${{ vars.OPEN_AGENT_HUB_URL }}
+    timeout-minutes: 180
+    permissions: {}
+    concurrency:
+      group: open-agent-hub-${{ inputs.target_repository }}-${{ inputs.run_id }}
+      cancel-in-progress: false
     steps:
-      - name: Checkout repository default branch
-        uses: actions/checkout@v4
-
-      - name: Prepare task branch and state
-        id: prepare
+      - name: Fetch execution context
+        id: context
+        timeout-minutes: 5
         env:
-          TASK_BRANCH: ${{ inputs.branch }}
+          HUB_URL: ${{ vars.OPEN_AGENT_HUB_URL }}
+          RUNNER_SECRET: ${{ secrets.OPEN_AGENT_HUB_RUNNER_SECRET }}
+          TASK_ID: ${{ inputs.task_id }}
+          RUN_ID: ${{ inputs.run_id }}
+          TARGET_REPO: ${{ inputs.target_repository }}
+          STATE_DIR: ${{ runner.temp }}/open-agent-hub
         run: |
           set -euo pipefail
-          STATE_DIR="$RUNNER_TEMP/open-agent-hub"
+          umask 077
           mkdir -p "$STATE_DIR"
-          echo "STATE_DIR=$STATE_DIR" >> "$GITHUB_ENV"
-          echo "BASE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          git checkout -B "$TASK_BRANCH"
-          git config user.name "open-agent-hub[bot]"
-          git config user.email "open-agent-hub[bot]@users.noreply.github.com"
+          chmod 700 "$STATE_DIR" 2>/dev/null || true
+          fail() {
+            printf '%s' "$1" > "$STATE_DIR/context-error"
+            chmod 600 "$STATE_DIR/context-error" 2>/dev/null || true
+            echo "::error title=Open Agent Hub context::$1" >&2
+            exit 1
+          }
+          trap 'rm -f "$STATE_DIR/context-request.json" "$STATE_DIR/context.json"' EXIT
+          [ -n "${HUB_URL:-}" ] || fail "The Open Agent Hub URL is not configured."
+          HUB_URL="${HUB_URL%/}"
+          node -e '
+          try {
+            const raw = process.argv[1]
+            const url = new URL(raw)
+            if (url.protocol !== "https:" || !url.hostname || /[\s\x00-\x1f\x7f]/.test(raw)) process.exit(1)
+          } catch {
+            process.exit(1)
+          }
+          ' "$HUB_URL" || fail "The Open Agent Hub URL must be a valid HTTPS URL."
+          [ -n "${RUNNER_SECRET:-}" ] || fail "The Open Agent Hub runner secret is not configured."
+          node <<'NODE'
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const stateDir = process.env.STATE_DIR
+          const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/
+          const REPO_PART_PATTERN = /^[A-Za-z0-9_.-]{1,100}$/
+          const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+          const fail = (message) => {
+            try {
+              const file = path.join(stateDir, 'context-error')
+              fs.writeFileSync(file, message, { mode: 0o600 })
+              fs.chmodSync(file, 0o600)
+            } catch {}
+            console.error(`::error title=Open Agent Hub context::${message}`)
+            process.exit(1)
+          }
+          const isValidRepository = (value) => {
+            if (typeof value !== 'string' || !REPOSITORY_PATTERN.test(value)) return false
+            const parts = value.split('/')
+            if (parts.length !== 2) return false
+            return parts.every(
+              (part) =>
+                REPO_PART_PATTERN.test(part) &&
+                part !== '.' &&
+                part !== '..' &&
+                !part.includes('..') &&
+                !part.startsWith('-'),
+            )
+          }
+          const taskId = process.env.TASK_ID || ''
+          const runId = process.env.RUN_ID || ''
+          const targetRepo = process.env.TARGET_REPO || ''
+          if (!ID_PATTERN.test(taskId)) fail('The task id is invalid.')
+          if (!ID_PATTERN.test(runId)) fail('The run id is invalid.')
+          if (!isValidRepository(targetRepo)) fail('The target repository must be an exact owner/repo name.')
+          NODE
+          jq -n \
+            --arg taskId "$TASK_ID" \
+            --arg runId "$RUN_ID" \
+            --arg targetRepository "$TARGET_REPO" \
+            '{taskId: $taskId, runId: $runId, targetRepository: $targetRepository}' \
+            > "$STATE_DIR/context-request.json"
+          chmod 600 "$STATE_DIR/context-request.json"
+          if ! curl --fail --silent --show-error --max-time 30 --max-filesize 262144 \
+            --header "Content-Type: application/json" \
+            --header "x-execution-runner-secret: $RUNNER_SECRET" \
+            --data-binary @"$STATE_DIR/context-request.json" \
+            --output "$STATE_DIR/context.json" \
+            "${HUB_URL}/api/execution/runner/context"; then
+            fail "Fetching the task execution context failed."
+          fi
+          chmod 600 "$STATE_DIR/context.json" 2>/dev/null || true
+          node <<'NODE'
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const stateDir = process.env.STATE_DIR
+          const contextPath = path.join(stateDir, 'context.json')
+          class ValidationError extends Error {}
+          const fail = (message) => {
+            throw new ValidationError(message)
+          }
+          const writeState = (name, value) => {
+            const file = path.join(stateDir, name)
+            fs.writeFileSync(file, value, { mode: 0o600 })
+            fs.chmodSync(file, 0o600)
+          }
+          const writeError = (message) => {
+            try {
+              const file = path.join(stateDir, 'context-error')
+              fs.writeFileSync(file, message, { mode: 0o600 })
+              fs.chmodSync(file, 0o600)
+            } catch {}
+            console.error(`::error title=Open Agent Hub context::${message}`)
+          }
+          const isRecord = (value) =>
+            typeof value === 'object' && value !== null && !Array.isArray(value)
+          const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/
+          const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,219}$/
+          const REPO_PART_PATTERN = /^[A-Za-z0-9_.-]{1,100}$/
+          const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+          const PROVIDER_PREFIXES = {
+            opencode: /^opencode\//,
+            openrouter: /^openrouter\//,
+            gemini: /^(google|gemini)\//,
+          }
+          const isValidRepository = (value) => {
+            if (typeof value !== 'string' || !REPOSITORY_PATTERN.test(value)) return false
+            const parts = value.split('/')
+            if (parts.length !== 2) return false
+            return parts.every(
+              (part) =>
+                REPO_PART_PATTERN.test(part) &&
+                part !== '.' &&
+                part !== '..' &&
+                !part.includes('..') &&
+                !part.startsWith('-'),
+            )
+          }
+          const isValidBranch = (value) => {
+            if (typeof value !== 'string') return false
+            if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(value)) return false
+            if (value.includes('..') || value.includes('@{') || value.includes('//')) return false
+            if (value.endsWith('/') || value.endsWith('.') || value.endsWith('.lock')) return false
+            const segments = value.split('/')
+            return segments.every(
+              (segment) =>
+                segment.length > 0 &&
+                segment !== '.' &&
+                segment !== '..' &&
+                !segment.startsWith('.') &&
+                !segment.endsWith('.lock'),
+            )
+          }
+          try {
+            let raw
+            try {
+              raw = fs.readFileSync(contextPath, 'utf8')
+            } catch {
+              fail('The execution context response could not be read.')
+            }
+            if (raw.length > 262144) fail('The execution context response is too large.')
+            let context
+            try {
+              context = JSON.parse(raw)
+            } catch {
+              fail('The execution context response is not valid JSON.')
+            }
+            if (!isRecord(context)) fail('The execution context response is invalid.')
+            const taskId = process.env.TASK_ID || ''
+            const runId = process.env.RUN_ID || ''
+            const targetRepo = process.env.TARGET_REPO || ''
+            if (!ID_PATTERN.test(taskId)) fail('The task id is invalid.')
+            if (!ID_PATTERN.test(runId)) fail('The run id is invalid.')
+            if (!isValidRepository(targetRepo)) fail('The target repository is invalid.')
+            if (context.taskId !== taskId || context.runId !== runId) {
+              fail('The execution context identifiers do not match this run.')
+            }
+            if (context.targetRepository !== targetRepo || !isValidRepository(context.targetRepository)) {
+              fail('The execution context target repository does not match this run.')
+            }
+            if (typeof context.prompt !== 'string' || context.prompt.length > 4000) {
+              fail('The task prompt is invalid.')
+            }
+            if (!isValidBranch(context.defaultBranch)) fail('The default branch is invalid.')
+            if (!isValidBranch(context.branchName)) fail('The task branch name is invalid.')
+            if (
+              typeof context.checksCommand !== 'string' ||
+              context.checksCommand.length > 500 ||
+              context.checksCommand.includes('\0')
+            ) {
+              fail('The checks command is invalid.')
+            }
+            const plan = context.modelPlan
+            if (!isRecord(plan)) fail('The model routing plan is invalid.')
+            if (!Array.isArray(plan.attempts) || plan.attempts.length < 1) {
+              fail(
+                'No enabled model is available for this task. Add an OpenCode, OpenRouter, or Google Gemini API key and an enabled model in Open Agent Hub.',
+              )
+            }
+            if (plan.attempts.length > 5) fail('The model routing plan has too many attempts.')
+            if (
+              !Number.isInteger(plan.maxAttempts) ||
+              plan.maxAttempts < 1 ||
+              plan.maxAttempts > plan.attempts.length
+            ) {
+              fail('The model routing plan maxAttempts is invalid.')
+            }
+            if (
+              !Number.isInteger(plan.timeoutSeconds) ||
+              plan.timeoutSeconds < 30 ||
+              plan.timeoutSeconds > 3600
+            ) {
+              fail('The model routing plan timeout is invalid.')
+            }
+            const normalized = plan.attempts.map((attempt, index) => {
+              if (!isRecord(attempt)) fail(`Model plan attempt ${index + 1} is invalid.`)
+              if (typeof attempt.modelId !== 'string' || !MODEL_PATTERN.test(attempt.modelId)) {
+                fail(`Model plan attempt ${index + 1} has an invalid model id.`)
+              }
+              const provider = attempt.provider
+              if (provider !== 'opencode' && provider !== 'openrouter' && provider !== 'gemini') {
+                fail(
+                  `Model plan attempt ${index + 1} has an unsupported provider. Supported providers: opencode, openrouter, google/gemini.`,
+                )
+              }
+              if (!Number.isInteger(attempt.slot) || attempt.slot < 1 || attempt.slot > 3) {
+                fail(`Model plan attempt ${index + 1} has an invalid credential slot.`)
+              }
+              if (!PROVIDER_PREFIXES[provider].test(attempt.modelId)) {
+                fail(`Model plan attempt ${index + 1} does not match its provider.`)
+              }
+              if (typeof attempt.displayName !== 'string') {
+                fail(`Model plan attempt ${index + 1} has an invalid display name.`)
+              }
+              if (typeof attempt.reason !== 'string') {
+                fail(`Model plan attempt ${index + 1} has an invalid reason.`)
+              }
+              return {
+                modelId: attempt.modelId,
+                provider,
+                slot: attempt.slot,
+                displayName: attempt.displayName.slice(0, 120),
+                reason: attempt.reason.slice(0, 120),
+              }
+            })
+            const modelPlan = {
+              attempts: normalized.slice(0, plan.maxAttempts),
+              timeoutSeconds: plan.timeoutSeconds,
+            }
+            writeState('model-plan.json', JSON.stringify(modelPlan))
+            writeState('prompt.txt', context.prompt)
+            writeState('checks-command.txt', context.checksCommand)
+            writeState('branch-name.txt', context.branchName)
+            writeState('default-branch.txt', context.defaultBranch)
+            writeState('target-repository.txt', context.targetRepository)
+            console.log('Execution context validated.')
+          } catch (error) {
+            const message =
+              error instanceof ValidationError
+                ? error.message
+                : 'The execution context response could not be validated.'
+            writeError(message)
+            process.exitCode = 1
+          } finally {
+            try {
+              fs.unlinkSync(contextPath)
+            } catch {}
+            try {
+              fs.unlinkSync(path.join(stateDir, 'context-request.json'))
+            } catch {}
+          }
+          NODE
 
-      - name: Validate model plan
-        id: config
+      - name: Checkout target repository
+        id: checkout
+        timeout-minutes: 10
         env:
-          MODEL_PLAN: ${{ inputs.model_plan }}
+          HUB_URL: ${{ vars.OPEN_AGENT_HUB_URL }}
+          RUNNER_SECRET: ${{ secrets.OPEN_AGENT_HUB_RUNNER_SECRET }}
+          TASK_ID: ${{ inputs.task_id }}
+          RUN_ID: ${{ inputs.run_id }}
+          TARGET_REPO: ${{ inputs.target_repository }}
+          STATE_DIR: ${{ runner.temp }}/open-agent-hub
         run: |
           set -euo pipefail
+          umask 077
+          fail() {
+            printf '%s' "$1" > "$STATE_DIR/checkout-error"
+            chmod 600 "$STATE_DIR/checkout-error" 2>/dev/null || true
+            echo "::error title=Open Agent Hub checkout::$1" >&2
+            exit 1
+          }
+          cleanup() {
+            rm -f "$STATE_DIR/token-request.json" "$STATE_DIR/token-response.json" "$STATE_DIR/token" 2>/dev/null || true
+            TARGET_TOKEN=''
+            AUTH_B64=''
+          }
+          trap cleanup EXIT
+          [ -d "$STATE_DIR" ] || fail "The execution context state is missing."
+          [ -n "${HUB_URL:-}" ] || fail "The Open Agent Hub URL is not configured."
+          HUB_URL="${HUB_URL%/}"
+          node -e '
+          try {
+            const raw = process.argv[1]
+            const url = new URL(raw)
+            if (url.protocol !== "https:" || !url.hostname || /[\s\x00-\x1f\x7f]/.test(raw)) process.exit(1)
+          } catch {
+            process.exit(1)
+          }
+          ' "$HUB_URL" || fail "The Open Agent Hub URL must be a valid HTTPS URL."
+          [ -n "${RUNNER_SECRET:-}" ] || fail "The Open Agent Hub runner secret is not configured."
+          TARGET_REPO=$(cat "$STATE_DIR/target-repository.txt") || fail "The validated target repository is missing."
+          DEFAULT_BRANCH=$(cat "$STATE_DIR/default-branch.txt") || fail "The validated default branch is missing."
+          TASK_BRANCH=$(cat "$STATE_DIR/branch-name.txt") || fail "The validated task branch is missing."
+          export TARGET_REPO DEFAULT_BRANCH TASK_BRANCH
+          node <<'NODE'
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const stateDir = process.env.STATE_DIR
+          const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/
+          const REPO_PART_PATTERN = /^[A-Za-z0-9_.-]{1,100}$/
+          const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+          const fail = (message) => {
+            try {
+              const file = path.join(stateDir, 'checkout-error')
+              fs.writeFileSync(file, message, { mode: 0o600 })
+              fs.chmodSync(file, 0o600)
+            } catch {}
+            console.error(`::error title=Open Agent Hub checkout::${message}`)
+            process.exit(1)
+          }
+          const isValidRepository = (value) => {
+            if (typeof value !== 'string' || !REPOSITORY_PATTERN.test(value)) return false
+            const parts = value.split('/')
+            if (parts.length !== 2) return false
+            return parts.every(
+              (part) =>
+                REPO_PART_PATTERN.test(part) &&
+                part !== '.' &&
+                part !== '..' &&
+                !part.includes('..') &&
+                !part.startsWith('-'),
+            )
+          }
+          const isValidBranch = (value) => {
+            if (typeof value !== 'string') return false
+            if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(value)) return false
+            if (value.includes('..') || value.includes('@{') || value.includes('//')) return false
+            if (value.endsWith('/') || value.endsWith('.') || value.endsWith('.lock')) return false
+            const segments = value.split('/')
+            return segments.every(
+              (segment) =>
+                segment.length > 0 &&
+                segment !== '.' &&
+                segment !== '..' &&
+                !segment.startsWith('.') &&
+                !segment.endsWith('.lock'),
+            )
+          }
+          const taskId = process.env.TASK_ID || ''
+          const runId = process.env.RUN_ID || ''
+          const targetRepo = process.env.TARGET_REPO || ''
+          const defaultBranch = process.env.DEFAULT_BRANCH || ''
+          const taskBranch = process.env.TASK_BRANCH || ''
+          if (!ID_PATTERN.test(taskId)) fail('The task id is invalid.')
+          if (!ID_PATTERN.test(runId)) fail('The run id is invalid.')
+          if (!isValidRepository(targetRepo)) fail('The target repository is invalid.')
+          if (!isValidBranch(defaultBranch)) fail('The default branch is invalid.')
+          if (!isValidBranch(taskBranch)) fail('The task branch name is invalid.')
+          NODE
+          jq -n \
+            --arg taskId "$TASK_ID" \
+            --arg runId "$RUN_ID" \
+            --arg targetRepository "$TARGET_REPO" \
+            '{taskId: $taskId, runId: $runId, targetRepository: $targetRepository}' \
+            > "$STATE_DIR/token-request.json"
+          chmod 600 "$STATE_DIR/token-request.json"
+          if ! curl --fail --silent --show-error --max-time 30 --max-filesize 65536 \
+            --header "Content-Type: application/json" \
+            --header "x-execution-runner-secret: $RUNNER_SECRET" \
+            --data-binary @"$STATE_DIR/token-request.json" \
+            --output "$STATE_DIR/token-response.json" \
+            "${HUB_URL}/api/execution/runner/token"; then
+            fail "Requesting a repository checkout token failed."
+          fi
+          chmod 600 "$STATE_DIR/token-response.json" 2>/dev/null || true
           node <<'NODE'
           const fs = require('node:fs')
           const path = require('node:path')
           const stateDir = process.env.STATE_DIR
           const fail = (message) => {
             try {
-              fs.writeFileSync(path.join(stateDir, 'config-error'), message)
+              const file = path.join(stateDir, 'checkout-error')
+              fs.writeFileSync(file, message, { mode: 0o600 })
+              fs.chmodSync(file, 0o600)
             } catch {}
-            console.error(`::error title=Open Agent Hub model configuration::${message}`)
+            console.error(`::error title=Open Agent Hub checkout::${message}`)
             process.exit(1)
           }
-          const raw = process.env.MODEL_PLAN || ''
-          if (!raw) {
-            fail('No model routing plan was sent. Add an OpenCode, OpenRouter, or Google Gemini API key and an enabled model in Open Agent Hub.')
-          }
-          if (raw.length > 20000) fail('The model routing plan is too large.')
-          let plan
+          let raw
           try {
-            plan = JSON.parse(raw)
+            raw = fs.readFileSync(path.join(stateDir, 'token-response.json'), 'utf8')
           } catch {
-            fail('The model routing plan is not valid JSON.')
+            fail('The checkout token response could not be read.')
           }
-          const attempts = Array.isArray(plan && plan.attempts) ? plan.attempts : []
-          if (attempts.length < 1) {
-            fail('No enabled model is available for this task. Add an OpenCode, OpenRouter, or Google Gemini API key and an enabled model in Open Agent Hub.')
+          if (raw.length > 65536) fail('The checkout token response is too large.')
+          let data
+          try {
+            data = JSON.parse(raw)
+          } catch {
+            fail('The checkout token response is not valid JSON.')
           }
-          if (attempts.length > 5) fail('The model routing plan has too many attempts.')
-          const modelPattern = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,219}$/
-          const normalized = []
-          attempts.forEach((attempt, index) => {
-            if (!attempt || typeof attempt !== 'object') {
-              fail(`Model plan attempt ${index + 1} is invalid.`)
-            }
-            if (typeof attempt.modelId !== 'string' || !modelPattern.test(attempt.modelId)) {
-              fail(`Model plan attempt ${index + 1} has an invalid model id.`)
-            }
-            const provider = attempt.provider
-            if (provider !== 'opencode' && provider !== 'openrouter' && provider !== 'gemini') {
-              fail(`Unsupported model provider '${String(provider).slice(0, 40)}' in the model plan. Supported providers: opencode, openrouter, google/gemini.`)
-            }
-            if (!Number.isInteger(attempt.slot) || attempt.slot < 1 || attempt.slot > 3) {
-              fail(`Model plan attempt ${index + 1} has an invalid credential slot.`)
-            }
-            if (provider === 'opencode' && !attempt.modelId.startsWith('opencode/')) {
-              fail(`Model plan attempt ${index + 1} does not match its provider.`)
-            }
-            if (provider === 'openrouter' && !attempt.modelId.startsWith('openrouter/')) {
-              fail(`Model plan attempt ${index + 1} does not match its provider.`)
-            }
-            if (provider === 'gemini' && !/^(google|gemini)\//.test(attempt.modelId)) {
-              fail(`Model plan attempt ${index + 1} does not match its provider.`)
-            }
-            normalized.push({
-              modelId: attempt.modelId,
-              provider,
-              slot: attempt.slot,
-              displayName: typeof attempt.displayName === 'string' ? attempt.displayName.slice(0, 120) : attempt.modelId,
-              reason: typeof attempt.reason === 'string' ? attempt.reason.slice(0, 120) : 'priority order',
-            })
-          })
-          const maxAttempts = Number.isInteger(plan.maxAttempts)
-            ? Math.min(normalized.length, Math.max(1, plan.maxAttempts))
-            : normalized.length
-          const timeoutSeconds = Number.isInteger(plan.timeoutSeconds)
-            ? Math.min(3600, Math.max(30, plan.timeoutSeconds))
-            : 1800
-          fs.writeFileSync(
-            path.join(stateDir, 'model-plan.json'),
-            JSON.stringify({ attempts: normalized.slice(0, maxAttempts), timeoutSeconds }),
-          )
-          console.log(`Model plan validated: ${normalized.slice(0, maxAttempts).map((attempt) => attempt.modelId).join(' -> ')}.`)
+          if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            fail('The checkout token response is invalid.')
+          }
+          if (
+            typeof data.token !== 'string' ||
+            data.token.length === 0 ||
+            data.token.length > 4096 ||
+            /[\s\x00-\x1f\x7f]/.test(data.token)
+          ) {
+            fail('The checkout token is invalid.')
+          }
+          if (data.repository !== process.env.TARGET_REPO) {
+            fail('The checkout token repository does not match the target repository.')
+          }
+          if (
+            !data.permissions ||
+            data.permissions.contents !== 'write' ||
+            data.permissions.pull_requests !== 'write'
+          ) {
+            fail('The checkout token does not have the required permissions.')
+          }
+          const tokenFile = path.join(stateDir, 'token')
+          fs.writeFileSync(tokenFile, data.token, { mode: 0o600 })
+          fs.chmodSync(tokenFile, 0o600)
           NODE
+          rm -f "$STATE_DIR/token-request.json" "$STATE_DIR/token-response.json"
+          TARGET_TOKEN=$(cat "$STATE_DIR/token") || fail "The checkout token is missing."
+          rm -f "$STATE_DIR/token"
+          [ -n "$TARGET_TOKEN" ] || fail "The checkout token is missing."
+          echo "::add-mask::$TARGET_TOKEN"
+          AUTH_B64=$(printf 'x-access-token:%s' "$TARGET_TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH_B64"
+          git -c http.extraHeader="AUTHORIZATION: basic ${AUTH_B64}" \
+            clone --depth 1 --single-branch --branch "$DEFAULT_BRANCH" \
+            "https://github.com/${TARGET_REPO}.git" .
+          unset TARGET_TOKEN AUTH_B64
+          git config --local --unset-all http.extraHeader 2>/dev/null || true
+          git config --local --unset-all credential.helper 2>/dev/null || true
+          git checkout -B "$TASK_BRANCH"
+          git config user.name "open-agent-hub[bot]"
+          git config user.email "open-agent-hub[bot]@users.noreply.github.com"
+          BASE_SHA=$(git rev-parse --verify HEAD) || fail "The checked out commit could not be resolved."
+          case "$BASE_SHA" in
+            *[!0-9a-fA-F]*|'') fail "The checked out commit is invalid." ;;
+          esac
+          if [ "${#BASE_SHA}" -lt 40 ] || [ "${#BASE_SHA}" -gt 64 ]; then
+            fail "The checked out commit is invalid."
+          fi
+          printf '%s' "$BASE_SHA" > "$STATE_DIR/base-sha"
+          chmod 600 "$STATE_DIR/base-sha"
+          echo "Target repository checked out."
 
       - name: Install OpenCode CLI
         id: install_agent
-        run: npm install --global @opencode/cli@2.0.32
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          npm install --global @opencode/cli@2.0.32
 
       - name: Run agent
         id: agent
+        timeout-minutes: 150
         env:
-          TASK_PROMPT: ${{ inputs.prompt }}
+          STATE_DIR: ${{ runner.temp }}/open-agent-hub
           OPEN_AGENT_HUB_OPENCODE_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY }}
           OPEN_AGENT_HUB_OPENCODE_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY_2 }}
           OPEN_AGENT_HUB_OPENCODE_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY_3 }}
@@ -156,6 +522,7 @@ jobs:
           OPEN_AGENT_HUB_GEMINI_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_GEMINI_API_KEY_3 }}
         run: |
           set -euo pipefail
+          umask 077
           node <<'NODE'
           const fs = require('node:fs')
           const path = require('node:path')
@@ -165,8 +532,44 @@ jobs:
           // never inside a single in-flight provider request.
 
           const stateDir = process.env.STATE_DIR
-          const plan = JSON.parse(fs.readFileSync(path.join(stateDir, 'model-plan.json'), 'utf8'))
-          const prompt = process.env.TASK_PROMPT || ''
+          const consoleError = (message) =>
+            console.error(`::error title=Open Agent Hub agent run failed::${message}`)
+          if (!stateDir) {
+            consoleError('The agent state directory is missing.')
+            process.exit(1)
+          }
+          let plan
+          let prompt
+          let baseSha
+          try {
+            plan = JSON.parse(fs.readFileSync(path.join(stateDir, 'model-plan.json'), 'utf8'))
+            prompt = fs.readFileSync(path.join(stateDir, 'prompt.txt'), 'utf8')
+            baseSha = fs.readFileSync(path.join(stateDir, 'base-sha'), 'utf8').trim()
+          } catch {
+            try {
+              fs.writeFileSync(path.join(stateDir, 'agent-error'), 'The agent task state could not be read.', {
+                mode: 0o600,
+              })
+              fs.chmodSync(path.join(stateDir, 'agent-error'), 0o600)
+            } catch {}
+            consoleError('The agent task state could not be read.')
+            process.exit(1)
+          }
+          if (
+            !plan ||
+            !Array.isArray(plan.attempts) ||
+            !Number.isInteger(plan.timeoutSeconds) ||
+            !/^[0-9a-f]{40,64}$/i.test(baseSha)
+          ) {
+            try {
+              fs.writeFileSync(path.join(stateDir, 'agent-error'), 'The agent task state is invalid.', {
+                mode: 0o600,
+              })
+              fs.chmodSync(path.join(stateDir, 'agent-error'), 0o600)
+            } catch {}
+            consoleError('The agent task state is invalid.')
+            process.exit(1)
+          }
           const timeoutMs = plan.timeoutSeconds * 1000
           const attempts = []
           const RETRYABLE = new Set(['rate_limit', 'transient', 'timeout', 'model_unavailable', 'missing_key'])
@@ -199,31 +602,48 @@ jobs:
               names: ['GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'GOOGLE_API_KEY'],
             },
           }
+          const SCRUB_ENV = new Set([
+            'TASK_PROMPT',
+            'GITHUB_TOKEN',
+            'GH_TOKEN',
+            'CALLBACK_SECRET',
+            'RUNNER_SECRET',
+            'HUB_URL',
+            'STATE_DIR',
+            'GITHUB_ENV',
+            'GITHUB_OUTPUT',
+            'GITHUB_PATH',
+            'GITHUB_STEP_SUMMARY',
+            'GITHUB_STATE',
+            'ACTIONS_RUNTIME_TOKEN',
+            'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
+            'ACTIONS_ID_TOKEN_REQUEST_URL',
+            'ACTIONS_RESULTS_URL',
+            'ACTIONS_CACHE_URL',
+            'NODE_OPTIONS',
+            'BASH_ENV',
+          ])
           const baseEnv = { ...process.env }
           for (const key of Object.keys(baseEnv)) {
-            if (
-              key.startsWith('OPEN_AGENT_HUB_') ||
-              key === 'TASK_PROMPT' ||
-              key === 'GITHUB_TOKEN' ||
-              key === 'GH_TOKEN' ||
-              key === 'CALLBACK_SECRET'
-            ) {
+            if (key.startsWith('OPEN_AGENT_HUB_') || SCRUB_ENV.has(key) || key.startsWith('ACTIONS_')) {
               delete baseEnv[key]
             }
           }
           const writeAttempts = () => {
-            fs.writeFileSync(path.join(stateDir, 'agent-attempts.json'), JSON.stringify(attempts))
+            const file = path.join(stateDir, 'agent-attempts.json')
+            fs.writeFileSync(file, JSON.stringify(attempts), { mode: 0o600 })
+            fs.chmodSync(file, 0o600)
           }
           const failState = (message) => {
-            fs.writeFileSync(path.join(stateDir, 'agent-error'), message)
+            const file = path.join(stateDir, 'agent-error')
+            fs.writeFileSync(file, message, { mode: 0o600 })
+            fs.chmodSync(file, 0o600)
             console.error(`::error title=Open Agent Hub agent run failed::${message}`)
             process.exitCode = 1
           }
           const resetWorkspace = () => {
-            const baseSha = process.env.BASE_SHA
-            if (!baseSha) throw new Error('BASE_SHA is not available to reset the workspace.')
-            execFileSync('git', ['reset', '--hard', baseSha], { stdio: 'inherit' })
-            execFileSync('git', ['clean', '-fd'], { stdio: 'inherit' })
+            execFileSync('git', ['reset', '--hard', baseSha], { stdio: 'inherit', env: baseEnv })
+            execFileSync('git', ['clean', '-fd'], { stdio: 'inherit', env: baseEnv })
           }
           const classify = (text, timedOut, code) => {
             if (timedOut || code === 124) return 'timeout'
@@ -255,13 +675,14 @@ jobs:
                 },
               )
               let output = ''
-              const append = (chunk, target) => {
+              const append = (chunk) => {
                 const text = chunk.toString()
-                target.write(text)
+                // Agent output is untrusted and may echo a provider key or
+                // repository secret. Keep only a bounded tail for classification.
                 output = (output + text).slice(-65536)
               }
-              child.stdout.on('data', (chunk) => append(chunk, process.stdout))
-              child.stderr.on('data', (chunk) => append(chunk, process.stderr))
+              child.stdout.on('data', append)
+              child.stderr.on('data', append)
               let timedOut = false
               let killTimer = null
               const timer = setTimeout(() => {
@@ -320,7 +741,10 @@ jobs:
                   reason: 'completed',
                 })
                 writeAttempts()
-                fs.writeFileSync(path.join(stateDir, 'agent-selected-model'), attempt.modelId)
+                fs.writeFileSync(path.join(stateDir, 'agent-selected-model'), attempt.modelId, {
+                  mode: 0o600,
+                })
+                fs.chmodSync(path.join(stateDir, 'agent-selected-model'), 0o600)
                 console.log(
                   `::notice title=Open Agent Hub model selected::${attempt.modelId} succeeded on attempt ${index + 1} of ${plan.attempts.length}.`,
                 )
@@ -378,106 +802,528 @@ jobs:
       - name: Run checks
         id: checks
         if: success()
+        timeout-minutes: 30
         env:
-          CHECKS_COMMAND: ${{ inputs.checks_command }}
+          STATE_DIR: ${{ runner.temp }}/open-agent-hub
+          NODE_OPTIONS: ''
+          BASH_ENV: ''
         run: |
           set -euo pipefail
+          umask 077
+          export NODE_OPTIONS=''
+          export BASH_ENV=''
+          unset GITHUB_TOKEN GH_TOKEN CALLBACK_SECRET RUNNER_SECRET HUB_URL TARGET_TOKEN GIT_ASKPASS SSH_ASKPASS 2>/dev/null || true
+          git config --local --unset-all http.extraHeader 2>/dev/null || true
+          git config --local --unset-all credential.helper 2>/dev/null || true
+          git config --global --unset-all http.extraHeader 2>/dev/null || true
+          git config --global --unset-all credential.helper 2>/dev/null || true
+          CHECKS_COMMAND=$(cat "$STATE_DIR/checks-command.txt")
+          RESULT_FILE="$STATE_DIR/checks-result"
           if [ -z "$CHECKS_COMMAND" ]; then
             echo "No checks command is configured for this project."
-            echo "skipped" > "$STATE_DIR/checks-result"
+            printf '%s' "skipped" > "$RESULT_FILE"
+            chmod 600 "$RESULT_FILE" 2>/dev/null || true
             exit 0
           fi
           set +e
-          bash -c "$CHECKS_COMMAND"
+          (
+            unset STATE_DIR HUB_URL RUNNER_SECRET CALLBACK_SECRET TARGET_TOKEN GITHUB_TOKEN GH_TOKEN
+            bash -c "$CHECKS_COMMAND"
+          )
           code=$?
           set -e
           if [ "$code" -eq 0 ]; then
-            echo "passed" > "$STATE_DIR/checks-result"
+            printf '%s' "passed" > "$RESULT_FILE"
+            chmod 600 "$RESULT_FILE" 2>/dev/null || true
             exit 0
           fi
-          echo "failed" > "$STATE_DIR/checks-result"
+          printf '%s' "failed" > "$RESULT_FILE"
+          chmod 600 "$RESULT_FILE" 2>/dev/null || true
           echo "Checks command failed with exit code $code." >&2
           exit "$code"
 
       - name: Commit and push changes
         id: commit
         if: success()
+        timeout-minutes: 10
         env:
-          TASK_BRANCH: ${{ inputs.branch }}
+          HUB_URL: ${{ vars.OPEN_AGENT_HUB_URL }}
+          RUNNER_SECRET: ${{ secrets.OPEN_AGENT_HUB_RUNNER_SECRET }}
           TASK_ID: ${{ inputs.task_id }}
+          RUN_ID: ${{ inputs.run_id }}
+          TARGET_REPO: ${{ inputs.target_repository }}
+          STATE_DIR: ${{ runner.temp }}/open-agent-hub
         run: |
           set -euo pipefail
+          umask 077
+          fail() {
+            printf '%s' "$1" > "$STATE_DIR/commit-error"
+            chmod 600 "$STATE_DIR/commit-error" 2>/dev/null || true
+            echo "::error title=Open Agent Hub commit::$1" >&2
+            exit 1
+          }
+          cleanup() {
+            rm -f "$STATE_DIR/token-request.json" "$STATE_DIR/token-response.json" "$STATE_DIR/token" 2>/dev/null || true
+            TARGET_TOKEN=''
+            AUTH_B64=''
+          }
+          trap cleanup EXIT
+          [ -d "$STATE_DIR" ] || fail "The execution state is missing."
+          [ -n "${HUB_URL:-}" ] || fail "The Open Agent Hub URL is not configured."
+          HUB_URL="${HUB_URL%/}"
+          node -e '
+          try {
+            const raw = process.argv[1]
+            const url = new URL(raw)
+            if (url.protocol !== "https:" || !url.hostname || /[\s\x00-\x1f\x7f]/.test(raw)) process.exit(1)
+          } catch {
+            process.exit(1)
+          }
+          ' "$HUB_URL" || fail "The Open Agent Hub URL must be a valid HTTPS URL."
+          [ -n "${RUNNER_SECRET:-}" ] || fail "The Open Agent Hub runner secret is not configured."
+          TARGET_REPO_FROM_STATE=$(cat "$STATE_DIR/target-repository.txt") || fail "The validated target repository is missing."
+          TASK_BRANCH=$(cat "$STATE_DIR/branch-name.txt") || fail "The validated task branch is missing."
+          TARGET_REPO="$TARGET_REPO_FROM_STATE"
+          export TARGET_REPO TASK_BRANCH
+          node <<'NODE'
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const stateDir = process.env.STATE_DIR
+          const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/
+          const REPO_PART_PATTERN = /^[A-Za-z0-9_.-]{1,100}$/
+          const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+          const fail = (message) => {
+            try {
+              const file = path.join(stateDir, 'commit-error')
+              fs.writeFileSync(file, message, { mode: 0o600 })
+              fs.chmodSync(file, 0o600)
+            } catch {}
+            console.error(`::error title=Open Agent Hub commit::${message}`)
+            process.exit(1)
+          }
+          const isValidRepository = (value) => {
+            if (typeof value !== 'string' || !REPOSITORY_PATTERN.test(value)) return false
+            const parts = value.split('/')
+            if (parts.length !== 2) return false
+            return parts.every(
+              (part) =>
+                REPO_PART_PATTERN.test(part) &&
+                part !== '.' &&
+                part !== '..' &&
+                !part.includes('..') &&
+                !part.startsWith('-'),
+            )
+          }
+          const isValidBranch = (value) => {
+            if (typeof value !== 'string') return false
+            if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(value)) return false
+            if (value.includes('..') || value.includes('@{') || value.includes('//')) return false
+            if (value.endsWith('/') || value.endsWith('.') || value.endsWith('.lock')) return false
+            const segments = value.split('/')
+            return segments.every(
+              (segment) =>
+                segment.length > 0 &&
+                segment !== '.' &&
+                segment !== '..' &&
+                !segment.startsWith('.') &&
+                !segment.endsWith('.lock'),
+            )
+          }
+          const taskId = process.env.TASK_ID || ''
+          const runId = process.env.RUN_ID || ''
+          const targetRepo = process.env.TARGET_REPO || ''
+          const taskBranch = process.env.TASK_BRANCH || ''
+          if (!ID_PATTERN.test(taskId)) fail('The task id is invalid.')
+          if (!ID_PATTERN.test(runId)) fail('The run id is invalid.')
+          if (!isValidRepository(targetRepo)) fail('The target repository is invalid.')
+          if (!isValidBranch(taskBranch)) fail('The task branch name is invalid.')
+          NODE
           if git diff --quiet && git diff --cached --quiet && [ -z "$(git ls-files --others --exclude-standard)" ]; then
             echo "No changes to commit."
-            echo "false" > "$STATE_DIR/branch-pushed"
-            echo "No changes were produced." > "$STATE_DIR/commit-message"
+            printf '%s' "false" > "$STATE_DIR/branch-pushed"
+            printf '%s' "No changes were produced." > "$STATE_DIR/commit-message"
+            chmod 600 "$STATE_DIR/branch-pushed" "$STATE_DIR/commit-message" 2>/dev/null || true
             echo "pushed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git add -A
           git commit -m "open-agent-hub: task ${TASK_ID}"
-          git push origin "HEAD:${TASK_BRANCH}"
-          echo "true" > "$STATE_DIR/branch-pushed"
-          echo "Pushed branch ${TASK_BRANCH}." > "$STATE_DIR/commit-message"
+          jq -n \
+            --arg taskId "$TASK_ID" \
+            --arg runId "$RUN_ID" \
+            --arg targetRepository "$TARGET_REPO" \
+            '{taskId: $taskId, runId: $runId, targetRepository: $targetRepository}' \
+            > "$STATE_DIR/token-request.json"
+          chmod 600 "$STATE_DIR/token-request.json"
+          if ! curl --fail --silent --show-error --max-time 30 --max-filesize 65536 \
+            --header "Content-Type: application/json" \
+            --header "x-execution-runner-secret: $RUNNER_SECRET" \
+            --data-binary @"$STATE_DIR/token-request.json" \
+            --output "$STATE_DIR/token-response.json" \
+            "${HUB_URL}/api/execution/runner/token"; then
+            fail "Requesting a push token failed."
+          fi
+          chmod 600 "$STATE_DIR/token-response.json" 2>/dev/null || true
+          node <<'NODE'
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const stateDir = process.env.STATE_DIR
+          const fail = (message) => {
+            try {
+              const file = path.join(stateDir, 'commit-error')
+              fs.writeFileSync(file, message, { mode: 0o600 })
+              fs.chmodSync(file, 0o600)
+            } catch {}
+            console.error(`::error title=Open Agent Hub commit::${message}`)
+            process.exit(1)
+          }
+          let raw
+          try {
+            raw = fs.readFileSync(path.join(stateDir, 'token-response.json'), 'utf8')
+          } catch {
+            fail('The push token response could not be read.')
+          }
+          if (raw.length > 65536) fail('The push token response is too large.')
+          let data
+          try {
+            data = JSON.parse(raw)
+          } catch {
+            fail('The push token response is not valid JSON.')
+          }
+          if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            fail('The push token response is invalid.')
+          }
+          if (
+            typeof data.token !== 'string' ||
+            data.token.length === 0 ||
+            data.token.length > 4096 ||
+            /[\s\x00-\x1f\x7f]/.test(data.token)
+          ) {
+            fail('The push token is invalid.')
+          }
+          if (data.repository !== process.env.TARGET_REPO) {
+            fail('The push token repository does not match the target repository.')
+          }
+          if (
+            !data.permissions ||
+            data.permissions.contents !== 'write' ||
+            data.permissions.pull_requests !== 'write'
+          ) {
+            fail('The push token does not have the required permissions.')
+          }
+          const tokenFile = path.join(stateDir, 'token')
+          fs.writeFileSync(tokenFile, data.token, { mode: 0o600 })
+          fs.chmodSync(tokenFile, 0o600)
+          NODE
+          rm -f "$STATE_DIR/token-request.json" "$STATE_DIR/token-response.json"
+          TARGET_TOKEN=$(cat "$STATE_DIR/token") || fail "The push token is missing."
+          rm -f "$STATE_DIR/token"
+          [ -n "$TARGET_TOKEN" ] || fail "The push token is missing."
+          echo "::add-mask::$TARGET_TOKEN"
+          AUTH_B64=$(printf 'x-access-token:%s' "$TARGET_TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH_B64"
+          git config --local --unset-all credential.helper 2>/dev/null || true
+          git config --global --unset-all credential.helper 2>/dev/null || true
+          git -c http.extraHeader="AUTHORIZATION: basic ${AUTH_B64}" \
+            push "https://github.com/${TARGET_REPO}.git" "HEAD:refs/heads/${TASK_BRANCH}"
+          unset TARGET_TOKEN AUTH_B64
+          printf '%s' "true" > "$STATE_DIR/branch-pushed"
+          printf '%s' "Pushed branch ${TASK_BRANCH}." > "$STATE_DIR/commit-message"
+          chmod 600 "$STATE_DIR/branch-pushed" "$STATE_DIR/commit-message" 2>/dev/null || true
           echo "pushed=true" >> "$GITHUB_OUTPUT"
 
       - name: Create pull request
         id: pr
         if: success() && steps.commit.outputs.pushed == 'true'
+        timeout-minutes: 10
         env:
-          GH_TOKEN: ${{ github.token }}
-          TASK_BRANCH: ${{ inputs.branch }}
-          BASE_BRANCH: ${{ github.ref_name }}
+          HUB_URL: ${{ vars.OPEN_AGENT_HUB_URL }}
+          RUNNER_SECRET: ${{ secrets.OPEN_AGENT_HUB_RUNNER_SECRET }}
           TASK_ID: ${{ inputs.task_id }}
+          RUN_ID: ${{ inputs.run_id }}
+          TARGET_REPO: ${{ inputs.target_repository }}
+          STATE_DIR: ${{ runner.temp }}/open-agent-hub
         run: |
           set -euo pipefail
-          PR_URL=$(gh pr create \
-            --base "$BASE_BRANCH" \
+          umask 077
+          fail() {
+            printf '%s' "$1" > "$STATE_DIR/pr-error"
+            chmod 600 "$STATE_DIR/pr-error" 2>/dev/null || true
+            echo "::error title=Open Agent Hub pull request::$1" >&2
+            exit 1
+          }
+          cleanup() {
+            rm -f "$STATE_DIR/token-request.json" "$STATE_DIR/token-response.json" "$STATE_DIR/token" 2>/dev/null || true
+            TARGET_TOKEN=''
+          }
+          trap cleanup EXIT
+          [ -d "$STATE_DIR" ] || fail "The execution state is missing."
+          [ -n "${HUB_URL:-}" ] || fail "The Open Agent Hub URL is not configured."
+          HUB_URL="${HUB_URL%/}"
+          node -e '
+          try {
+            const raw = process.argv[1]
+            const url = new URL(raw)
+            if (url.protocol !== "https:" || !url.hostname || /[\s\x00-\x1f\x7f]/.test(raw)) process.exit(1)
+          } catch {
+            process.exit(1)
+          }
+          ' "$HUB_URL" || fail "The Open Agent Hub URL must be a valid HTTPS URL."
+          [ -n "${RUNNER_SECRET:-}" ] || fail "The Open Agent Hub runner secret is not configured."
+          TARGET_REPO_FROM_STATE=$(cat "$STATE_DIR/target-repository.txt") || fail "The validated target repository is missing."
+          DEFAULT_BRANCH=$(cat "$STATE_DIR/default-branch.txt") || fail "The validated default branch is missing."
+          TASK_BRANCH=$(cat "$STATE_DIR/branch-name.txt") || fail "The validated task branch is missing."
+          TARGET_REPO="$TARGET_REPO_FROM_STATE"
+          export TARGET_REPO DEFAULT_BRANCH TASK_BRANCH
+          node <<'NODE'
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const stateDir = process.env.STATE_DIR
+          const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/
+          const REPO_PART_PATTERN = /^[A-Za-z0-9_.-]{1,100}$/
+          const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+          const fail = (message) => {
+            try {
+              const file = path.join(stateDir, 'pr-error')
+              fs.writeFileSync(file, message, { mode: 0o600 })
+              fs.chmodSync(file, 0o600)
+            } catch {}
+            console.error(`::error title=Open Agent Hub pull request::${message}`)
+            process.exit(1)
+          }
+          const isValidRepository = (value) => {
+            if (typeof value !== 'string' || !REPOSITORY_PATTERN.test(value)) return false
+            const parts = value.split('/')
+            if (parts.length !== 2) return false
+            return parts.every(
+              (part) =>
+                REPO_PART_PATTERN.test(part) &&
+                part !== '.' &&
+                part !== '..' &&
+                !part.includes('..') &&
+                !part.startsWith('-'),
+            )
+          }
+          const isValidBranch = (value) => {
+            if (typeof value !== 'string') return false
+            if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(value)) return false
+            if (value.includes('..') || value.includes('@{') || value.includes('//')) return false
+            if (value.endsWith('/') || value.endsWith('.') || value.endsWith('.lock')) return false
+            const segments = value.split('/')
+            return segments.every(
+              (segment) =>
+                segment.length > 0 &&
+                segment !== '.' &&
+                segment !== '..' &&
+                !segment.startsWith('.') &&
+                !segment.endsWith('.lock'),
+            )
+          }
+          const taskId = process.env.TASK_ID || ''
+          const runId = process.env.RUN_ID || ''
+          const targetRepo = process.env.TARGET_REPO || ''
+          const defaultBranch = process.env.DEFAULT_BRANCH || ''
+          const taskBranch = process.env.TASK_BRANCH || ''
+          if (!ID_PATTERN.test(taskId)) fail('The task id is invalid.')
+          if (!ID_PATTERN.test(runId)) fail('The run id is invalid.')
+          if (!isValidRepository(targetRepo)) fail('The target repository is invalid.')
+          if (!isValidBranch(defaultBranch)) fail('The default branch is invalid.')
+          if (!isValidBranch(taskBranch)) fail('The task branch name is invalid.')
+          NODE
+          jq -n \
+            --arg taskId "$TASK_ID" \
+            --arg runId "$RUN_ID" \
+            --arg targetRepository "$TARGET_REPO" \
+            '{taskId: $taskId, runId: $runId, targetRepository: $targetRepository}' \
+            > "$STATE_DIR/token-request.json"
+          chmod 600 "$STATE_DIR/token-request.json"
+          if ! curl --fail --silent --show-error --max-time 30 --max-filesize 65536 \
+            --header "Content-Type: application/json" \
+            --header "x-execution-runner-secret: $RUNNER_SECRET" \
+            --data-binary @"$STATE_DIR/token-request.json" \
+            --output "$STATE_DIR/token-response.json" \
+            "${HUB_URL}/api/execution/runner/token"; then
+            fail "Requesting a pull request token failed."
+          fi
+          chmod 600 "$STATE_DIR/token-response.json" 2>/dev/null || true
+          node <<'NODE'
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const stateDir = process.env.STATE_DIR
+          const fail = (message) => {
+            try {
+              const file = path.join(stateDir, 'pr-error')
+              fs.writeFileSync(file, message, { mode: 0o600 })
+              fs.chmodSync(file, 0o600)
+            } catch {}
+            console.error(`::error title=Open Agent Hub pull request::${message}`)
+            process.exit(1)
+          }
+          let raw
+          try {
+            raw = fs.readFileSync(path.join(stateDir, 'token-response.json'), 'utf8')
+          } catch {
+            fail('The pull request token response could not be read.')
+          }
+          if (raw.length > 65536) fail('The pull request token response is too large.')
+          let data
+          try {
+            data = JSON.parse(raw)
+          } catch {
+            fail('The pull request token response is not valid JSON.')
+          }
+          if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            fail('The pull request token response is invalid.')
+          }
+          if (
+            typeof data.token !== 'string' ||
+            data.token.length === 0 ||
+            data.token.length > 4096 ||
+            /[\s\x00-\x1f\x7f]/.test(data.token)
+          ) {
+            fail('The pull request token is invalid.')
+          }
+          if (data.repository !== process.env.TARGET_REPO) {
+            fail('The pull request token repository does not match the target repository.')
+          }
+          if (
+            !data.permissions ||
+            data.permissions.contents !== 'write' ||
+            data.permissions.pull_requests !== 'write'
+          ) {
+            fail('The pull request token does not have the required permissions.')
+          }
+          const tokenFile = path.join(stateDir, 'token')
+          fs.writeFileSync(tokenFile, data.token, { mode: 0o600 })
+          fs.chmodSync(tokenFile, 0o600)
+          NODE
+          rm -f "$STATE_DIR/token-request.json" "$STATE_DIR/token-response.json"
+          TARGET_TOKEN=$(cat "$STATE_DIR/token") || fail "The pull request token is missing."
+          rm -f "$STATE_DIR/token"
+          [ -n "$TARGET_TOKEN" ] || fail "The pull request token is missing."
+          echo "::add-mask::$TARGET_TOKEN"
+          PR_TITLE="Open Agent Hub: ${TASK_ID}"
+          PR_BODY="Automated changes for Open Agent Hub task ${TASK_ID}."
+          if ! GH_TOKEN="$TARGET_TOKEN" gh pr create \
+            --repo "$TARGET_REPO" \
+            --base "$DEFAULT_BRANCH" \
             --head "$TASK_BRANCH" \
-            --title "Open Agent Hub: ${TASK_ID}" \
-            --body "Automated changes for Open Agent Hub task ${TASK_ID}.")
-          gh pr view "$TASK_BRANCH" --json url,number,title \
-            --jq '{url: .url, number: .number, title: .title}' > "$STATE_DIR/pull-request.json"
-          echo "Opened pull request: $PR_URL"
+            --title "$PR_TITLE" \
+            --body "$PR_BODY" >/dev/null; then
+            EXISTING_PR=$(GH_TOKEN="$TARGET_TOKEN" gh pr list \
+              --repo "$TARGET_REPO" \
+              --head "$TASK_BRANCH" \
+              --state open \
+              --limit 1 \
+              --json number \
+              --jq '.[0].number // empty') || fail "Finding the existing open pull request failed."
+            case "$EXISTING_PR" in
+              ''|*[!0-9]*) fail "Could not create or find an open pull request for the task branch." ;;
+            esac
+            if ! GH_TOKEN="$TARGET_TOKEN" gh pr edit "$EXISTING_PR" \
+              --repo "$TARGET_REPO" \
+              --title "$PR_TITLE" \
+              --body "$PR_BODY" >/dev/null; then
+              fail "Updating the existing pull request failed."
+            fi
+          fi
+          if ! GH_TOKEN="$TARGET_TOKEN" gh pr view "$TASK_BRANCH" \
+            --repo "$TARGET_REPO" \
+            --json url,number,title \
+            --jq '{url: .url, number: .number, title: .title}' \
+            > "$STATE_DIR/pull-request.json"; then
+            fail "Reading the pull request failed."
+          fi
+          chmod 600 "$STATE_DIR/pull-request.json"
+          jq -e 'type == "object" and (.url | type == "string")' \
+            "$STATE_DIR/pull-request.json" >/dev/null || fail "The pull request response is invalid."
+          unset TARGET_TOKEN
+          echo "Pull request is ready."
 
       - name: Report result to Open Agent Hub
+        id: report
         if: always()
+        timeout-minutes: 5
         env:
+          HUB_URL: ${{ vars.OPEN_AGENT_HUB_URL }}
+          CALLBACK_SECRET: ${{ secrets.OPEN_AGENT_HUB_CALLBACK_SECRET }}
           RUN_ID: ${{ inputs.run_id }}
           TASK_ID: ${{ inputs.task_id }}
+          TARGET_REPO: ${{ inputs.target_repository }}
           JOB_STATUS: ${{ job.status }}
-          PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
-          CONFIG_OUTCOME: ${{ steps.config.outcome }}
+          CONTEXT_OUTCOME: ${{ steps.context.outcome }}
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
           INSTALL_OUTCOME: ${{ steps.install_agent.outcome }}
           AGENT_OUTCOME: ${{ steps.agent.outcome }}
           CHECKS_OUTCOME: ${{ steps.checks.outcome }}
           COMMIT_OUTCOME: ${{ steps.commit.outcome }}
           PR_OUTCOME: ${{ steps.pr.outcome }}
-          CALLBACK_SECRET: ${{ secrets.OPEN_AGENT_HUB_CALLBACK_SECRET }}
+          STATE_DIR: ${{ runner.temp }}/open-agent-hub
         run: |
           set -euo pipefail
-          if [ -z "$CALLBACK_SECRET" ] || [ -z "$HUB_EXECUTION_CALLBACK_URL" ]; then
+          umask 077
+          mkdir -p "$STATE_DIR"
+          chmod 700 "$STATE_DIR" 2>/dev/null || true
+          if [ -z "${CALLBACK_SECRET:-}" ] || [ -z "${HUB_URL:-}" ]; then
             echo "Callback configuration is missing. Set the OPEN_AGENT_HUB_CALLBACK_SECRET secret and OPEN_AGENT_HUB_URL variable." >&2
             exit 1
           fi
+          HUB_URL="${HUB_URL%/}"
+          node -e '
+          try {
+            const raw = process.argv[1]
+            const url = new URL(raw)
+            if (url.protocol !== "https:" || !url.hostname || /[\s\x00-\x1f\x7f]/.test(raw)) process.exit(1)
+          } catch {
+            process.exit(1)
+          }
+          ' "$HUB_URL" || {
+            echo "The Open Agent Hub URL must be a valid HTTPS URL." >&2
+            exit 1
+          }
           export STATUS=completed
           if [ "$JOB_STATUS" = "cancelled" ]; then
             STATUS=cancelled
           elif [ "$JOB_STATUS" != "success" ]; then
             STATUS=failed
           fi
+          export STATUS
           export NONCE="${RUN_ID}_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
-          export STATE_DIR="${STATE_DIR:-$RUNNER_TEMP/open-agent-hub}"
-          BODY=$(node <<'NODE'
+          BODY_FILE="$STATE_DIR/callback-body.json"
+          trap 'rm -f "$BODY_FILE"' EXIT
+          node <<'NODE'
           const fs = require('node:fs')
           const path = require('node:path')
           const { execFileSync } = require('node:child_process')
 
-          const status = process.env.STATUS
           const stateDir = process.env.STATE_DIR || ''
-          const readState = (name) => {
+          if (!stateDir) {
+            console.error('Failed to report: missing state directory.')
+            process.exit(1)
+          }
+          const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/
+          const taskId = process.env.TASK_ID || ''
+          const runId = process.env.RUN_ID || ''
+          if (!ID_PATTERN.test(taskId) || !ID_PATTERN.test(runId)) {
+            console.error('Failed to report: invalid task or run identifier.')
+            process.exit(1)
+          }
+          const status = process.env.STATUS
+          const sanitizeText = (value) =>
+            String(value).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+          const readState = (name, maxLength = 2000) => {
             try {
-              return fs.readFileSync(path.join(stateDir, name), 'utf8').trim()
+              const file = path.join(stateDir, name)
+              const fd = fs.openSync(file, 'r')
+              try {
+                const stat = fs.fstatSync(fd)
+                const length = Math.max(0, Math.min(stat.size, maxLength))
+                const buffer = Buffer.alloc(length)
+                const bytes = fs.readSync(fd, buffer, 0, length, 0)
+                return sanitizeText(buffer.subarray(0, bytes).toString('utf8')).trim()
+              } finally {
+                fs.closeSync(fd)
+              }
             } catch {
               return ''
             }
@@ -486,24 +1332,38 @@ jobs:
           const logs = []
           const addLog = (key, level, message) => {
             logs.push({
-              id: `log_${process.env.RUN_ID}_${key}`,
+              id: `log_${runId}_${key}`,
               at,
               level,
-              message,
+              message: sanitizeText(message).slice(0, 2000),
             })
           }
-          const configOutcome = process.env.CONFIG_OUTCOME
-          if (configOutcome === 'failure') {
-            const configError = readState('config-error')
+
+          const contextOutcome = process.env.CONTEXT_OUTCOME
+          if (contextOutcome === 'failure') {
+            const contextError = readState('context-error')
             addLog(
-              'config',
+              'context',
               'error',
-              configError
-                ? `Agent model configuration failed: ${configError}`
-                : 'Agent model configuration check failed.',
+              contextError
+                ? `Fetching the execution context failed: ${contextError}`
+                : 'Fetching the execution context failed.',
             )
-          } else if (configOutcome === 'success') addLog('config', 'info', 'Agent model configuration is valid.')
-          else addLog('config', 'info', 'Agent model configuration check did not run.')
+          } else if (contextOutcome === 'success') addLog('context', 'info', 'Execution context validated.')
+          else addLog('context', 'info', 'Execution context fetch did not run.')
+
+          const checkoutOutcome = process.env.CHECKOUT_OUTCOME
+          if (checkoutOutcome === 'failure') {
+            const checkoutError = readState('checkout-error')
+            addLog(
+              'checkout',
+              'error',
+              checkoutError
+                ? `Target repository checkout failed: ${checkoutError}`
+                : 'Target repository checkout failed.',
+            )
+          } else if (checkoutOutcome === 'success') addLog('checkout', 'info', 'Target repository checked out.')
+          else addLog('checkout', 'info', 'Target repository checkout did not run.')
 
           const installOutcome = process.env.INSTALL_OUTCOME
           if (installOutcome === 'failure') addLog('install', 'error', 'Installing the OpenCode CLI failed.')
@@ -520,7 +1380,7 @@ jobs:
 
           let modelRouting
           try {
-            const attemptsRaw = readState('agent-attempts.json')
+            const attemptsRaw = readState('agent-attempts.json', 65536)
             if (attemptsRaw) {
               const parsed = JSON.parse(attemptsRaw)
               if (Array.isArray(parsed)) {
@@ -587,7 +1447,7 @@ jobs:
           }
           if (['passed', 'failed', 'skipped'].includes(checksResult)) {
             tests.push({
-              id: `tst_${process.env.RUN_ID}_checks`,
+              id: `tst_${runId}_checks`,
               name: 'checks',
               outcome: checksResult,
             })
@@ -595,8 +1455,14 @@ jobs:
 
           const commitOutcome = process.env.COMMIT_OUTCOME
           if (commitOutcome === 'success') addLog('commit', 'success', 'Commit and push step succeeded.')
-          else if (commitOutcome === 'failure') addLog('commit', 'error', 'Commit and push step failed.')
-          else if (commitOutcome === 'cancelled') addLog('commit', 'warning', 'Commit and push step was cancelled.')
+          else if (commitOutcome === 'failure') {
+            const commitError = readState('commit-error')
+            addLog(
+              'commit',
+              'error',
+              commitError ? `Commit and push step failed: ${commitError}` : 'Commit and push step failed.',
+            )
+          } else if (commitOutcome === 'cancelled') addLog('commit', 'warning', 'Commit and push step was cancelled.')
           else addLog('commit', 'info', 'Commit and push did not run because an earlier step failed.')
 
           const commitMessage = readState('commit-message')
@@ -604,8 +1470,14 @@ jobs:
 
           const prOutcome = process.env.PR_OUTCOME
           if (prOutcome === 'success') addLog('pr', 'success', 'Pull request created.')
-          else if (prOutcome === 'failure') addLog('pr', 'error', 'Pull request creation failed.')
-          else if (prOutcome === 'cancelled') addLog('pr', 'warning', 'Pull request creation was cancelled.')
+          else if (prOutcome === 'failure') {
+            const prError = readState('pr-error')
+            addLog(
+              'pr',
+              'error',
+              prError ? `Pull request creation failed: ${prError}` : 'Pull request creation failed.',
+            )
+          } else if (prOutcome === 'cancelled') addLog('pr', 'warning', 'Pull request creation was cancelled.')
           else if (readState('branch-pushed') === 'false') {
             addLog('pr', 'info', 'No pull request was created because there were no changes.')
           } else {
@@ -628,13 +1500,28 @@ jobs:
             } catch {}
           }
 
+          const childEnv = { ...process.env }
+          for (const key of Object.keys(childEnv)) {
+            if (
+              key.startsWith('OPEN_AGENT_HUB_') ||
+              key === 'CALLBACK_SECRET' ||
+              key === 'RUNNER_SECRET' ||
+              key === 'HUB_URL' ||
+              key === 'STATE_DIR' ||
+              key === 'GITHUB_TOKEN' ||
+              key === 'GH_TOKEN'
+            ) {
+              delete childEnv[key]
+            }
+          }
           const changedFiles = []
           try {
-            const baseSha = process.env.BASE_SHA
-            if (baseSha) {
+            const baseSha = readState('base-sha', 200)
+            if (/^[0-9a-f]{40,64}$/i.test(baseSha)) {
               const diff = execFileSync('git', ['diff', '--name-status', '-M', baseSha], {
                 encoding: 'utf8',
                 stdio: ['ignore', 'pipe', 'ignore'],
+                env: childEnv,
               })
               const byPath = new Map()
               for (const line of diff.split(/\r?\n/)) {
@@ -652,6 +1539,7 @@ jobs:
               const untracked = execFileSync('git', ['ls-files', '--others', '--exclude-standard'], {
                 encoding: 'utf8',
                 stdio: ['ignore', 'pipe', 'ignore'],
+                env: childEnv,
               })
               for (const filePath of untracked.split(/\r?\n/)) {
                 if (filePath && !byPath.has(filePath)) byPath.set(filePath, 'added')
@@ -665,13 +1553,13 @@ jobs:
             error = 'The GitHub Actions workflow was cancelled.'
           } else if (status === 'failed') {
             const reasons = []
-            if (process.env.PREPARE_OUTCOME === 'failure') reasons.push('Preparing the task branch failed.')
-            if (process.env.CONFIG_OUTCOME === 'failure') {
-              const configError = readState('config-error')
-              reasons.push(
-                configError ||
-                  'The agent model plan is invalid or a provider API key is missing. Save the provider API key in the hub.',
-              )
+            if (process.env.CONTEXT_OUTCOME === 'failure') {
+              const contextError = readState('context-error')
+              reasons.push(contextError || 'Fetching the task execution context failed.')
+            }
+            if (process.env.CHECKOUT_OUTCOME === 'failure') {
+              const checkoutError = readState('checkout-error')
+              reasons.push(checkoutError || 'Checking out the target repository failed.')
             }
             if (process.env.INSTALL_OUTCOME === 'failure') reasons.push('Installing the OpenCode CLI failed.')
             if (process.env.AGENT_OUTCOME === 'failure') {
@@ -682,15 +1570,21 @@ jobs:
               )
             }
             if (process.env.CHECKS_OUTCOME === 'failure') reasons.push('The checks command failed.')
-            if (process.env.COMMIT_OUTCOME === 'failure') reasons.push('Committing or pushing the task branch failed.')
-            if (process.env.PR_OUTCOME === 'failure') reasons.push('Creating the pull request failed.')
+            if (process.env.COMMIT_OUTCOME === 'failure') {
+              const commitError = readState('commit-error')
+              reasons.push(commitError || 'Committing or pushing the task branch failed.')
+            }
+            if (process.env.PR_OUTCOME === 'failure') {
+              const prError = readState('pr-error')
+              reasons.push(prError || 'Creating the pull request failed.')
+            }
             error = reasons.length > 0 ? reasons.join(' ') : 'The GitHub Actions workflow failed. Open the run logs for details.'
           }
 
           if (!logs.length) addLog('status', 'info', `Workflow finished with status ${status}.`)
           const body = {
-            taskId: process.env.TASK_ID,
-            runId: process.env.RUN_ID,
+            taskId,
+            runId,
             status,
             nonce: process.env.NONCE,
             ...(process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID
@@ -705,11 +1599,13 @@ jobs:
             ...(modelRouting ? { modelRouting } : {}),
             ...(error ? { error } : {}),
           }
+          const bodyFile = path.join(stateDir, 'callback-body.json')
+          fs.writeFileSync(bodyFile, JSON.stringify(body), { mode: 0o600 })
+          fs.chmodSync(bodyFile, 0o600)
           console.log(JSON.stringify(body))
           NODE
-          )
-          curl --fail-with-body --silent --show-error \
+          curl --fail-with-body --silent --show-error --max-time 30 \
             --header "Content-Type: application/json" \
             --header "x-execution-callback-secret: $CALLBACK_SECRET" \
-            --data "$BODY" \
-            "${HUB_EXECUTION_CALLBACK_URL}/api/execution/callback"
+            --data-binary @"$BODY_FILE" \
+            "${HUB_URL}/api/execution/callback"
