@@ -1,16 +1,21 @@
 import { useEffect, useState } from 'react'
-import { NavLink, Outlet, useLocation } from 'react-router-dom'
+import { Link, NavLink, Outlet, useLocation } from 'react-router-dom'
 import { appConfig } from '../config'
 import { useAuth } from '../store/AuthContext'
 import { useTaskStore } from '../store/TaskStore'
+import { MenuIcon, PlusIcon } from './Icons'
+import { Sidebar } from './Sidebar'
 import { Notice } from './StateViews'
 
-const NAV_ITEMS = [
-  { to: '/', label: 'Dashboard', end: true },
-  { to: '/tasks/new', label: 'New task', end: false },
-  { to: '/projects', label: 'Projects', end: false },
-  { to: '/api-keys', label: 'API keys', end: false },
-] as const
+const SIDEBAR_PREFERENCE_KEY = 'open-agent-hub:sidebar-collapsed'
+
+function readSidebarPreference(): boolean {
+  try {
+    return window.localStorage.getItem(SIDEBAR_PREFERENCE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
 
 export function Layout() {
   const { loadError, dismissLoadError, refresh } = useTaskStore()
@@ -19,10 +24,39 @@ export function Layout() {
   const [signingOut, setSigningOut] = useState(false)
   const [signOutError, setSignOutError] = useState<string | null>(null)
   const [retrying, setRetrying] = useState(false)
+  const [collapsed, setCollapsed] = useState(readSidebarPreference)
+  const [mobileOpen, setMobileOpen] = useState(false)
 
   useEffect(() => {
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' })
+    setMobileOpen(false)
   }, [pathname])
+
+  useEffect(() => {
+    if (!mobileOpen) return
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') setMobileOpen(false)
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.body.style.overflow = previousOverflow
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [mobileOpen])
+
+  function toggleCollapsed() {
+    setCollapsed((current) => {
+      const next = !current
+      try {
+        window.localStorage.setItem(SIDEBAR_PREFERENCE_KEY, next ? '1' : '0')
+      } catch {
+        // The layout preference is optional; ignore storage failures.
+      }
+      return next
+    })
+  }
 
   async function handleSignOut() {
     setSigningOut(true)
@@ -48,94 +82,99 @@ export function Layout() {
   }
 
   return (
-    <div className="app-shell">
+    <div className={`workspace-shell${collapsed ? ' workspace-collapsed' : ''}`}>
       <a className="skip-link" href="#main-content">
         Skip to content
       </a>
 
-      <header className="app-header">
-        <div className="header-inner">
-          <NavLink to="/" className="brand" aria-label={`${appConfig.appName} home`}>
+      <Sidebar
+        collapsed={collapsed}
+        mobileOpen={mobileOpen}
+        signingOut={signingOut}
+        onCloseMobile={() => setMobileOpen(false)}
+        onToggleCollapsed={toggleCollapsed}
+        onSignOut={() => void handleSignOut()}
+      />
+
+      {mobileOpen ? (
+        <button
+          type="button"
+          className="sidebar-overlay"
+          aria-label="Close navigation"
+          onClick={() => setMobileOpen(false)}
+        />
+      ) : null}
+
+      <div className="workspace-main">
+        <header className="mobile-topbar">
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Open navigation"
+            aria-expanded={mobileOpen}
+            aria-controls="app-sidebar"
+            onClick={() => setMobileOpen(true)}
+          >
+            <MenuIcon />
+          </button>
+          <NavLink to="/" className="brand mobile-brand" aria-label={`${appConfig.appName} home`}>
             <span className="brand-mark" aria-hidden="true">
               OA
             </span>
             <span className="brand-name">{appConfig.appName}</span>
           </NavLink>
-
-          <nav className="main-nav" aria-label="Main">
-            {NAV_ITEMS.map((item) => (
-              <NavLink
-                key={item.to}
-                to={item.to}
-                end={item.end}
-                className={({ isActive }) =>
-                  isActive ? 'nav-link nav-link-active' : 'nav-link'
-                }
-              >
-                {item.label}
-              </NavLink>
-            ))}
-          </nav>
-
-          <button
-            type="button"
-            className="button ghost signout-button"
-            onClick={() => void handleSignOut()}
-            disabled={signingOut}
+          <Link
+            to="/tasks/new"
+            className="button primary small mobile-new-task"
+            aria-label="New task"
           >
-            {signingOut ? 'Signing out…' : 'Sign out'}
-          </button>
-        </div>
-      </header>
+            <PlusIcon width={17} height={17} />
+            <span>New task</span>
+          </Link>
+        </header>
 
-      <main id="main-content" className="app-main" tabIndex={-1}>
-        {loadError ? (
-          <Notice tone="danger" title="Could not refresh your workspace">
-            <p>{loadError}</p>
-            <div className="button-row">
-              <button
-                type="button"
-                className="button secondary small"
-                onClick={() => void handleRetry()}
-                disabled={retrying}
-              >
-                {retrying ? 'Retrying…' : 'Try again'}
-              </button>
-              <button
-                type="button"
-                className="button ghost small"
-                onClick={dismissLoadError}
-              >
-                Dismiss
-              </button>
-            </div>
-          </Notice>
-        ) : null}
+        <main id="main-content" className="app-main" tabIndex={-1}>
+          {loadError ? (
+            <Notice tone="danger" title="Could not refresh your workspace">
+              <p>{loadError}</p>
+              <div className="button-row">
+                <button
+                  type="button"
+                  className="button secondary small"
+                  onClick={() => void handleRetry()}
+                  disabled={retrying}
+                >
+                  {retrying ? 'Retrying…' : 'Try again'}
+                </button>
+                <button
+                  type="button"
+                  className="button ghost small"
+                  onClick={dismissLoadError}
+                >
+                  Dismiss
+                </button>
+              </div>
+            </Notice>
+          ) : null}
 
-        {signOutError ? (
-          <Notice tone="danger" title="Could not sign out">
-            <p>{signOutError}</p>
-            <div className="button-row">
-              <button
-                type="button"
-                className="button ghost small"
-                onClick={() => setSignOutError(null)}
-              >
-                Dismiss
-              </button>
-            </div>
-          </Notice>
-        ) : null}
+          {signOutError ? (
+            <Notice tone="danger" title="Could not sign out">
+              <p>{signOutError}</p>
+              <div className="button-row">
+                <button
+                  type="button"
+                  className="button ghost small"
+                  onClick={() => setSignOutError(null)}
+                >
+                  Dismiss
+                </button>
+              </div>
+            </Notice>
+          ) : null}
 
-        <Outlet />
-      </main>
-
-      <footer className="app-footer">
-        <p>{appConfig.appName} · private single-user hub</p>
-        <p className="muted small">
-          Synced through your private server. Remote execution is not connected yet.
-        </p>
-      </footer>
+          <Outlet />
+        </main>
+      </div>
     </div>
   )
 }
