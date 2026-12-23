@@ -42,3 +42,26 @@ Keep layers separated; the UI never reaches storage directly:
 ## Verify changes
 
 After code changes: `npm run typecheck && npm test`. For worker changes: `npm run build && npm run test:worker`.
+
+## Strict Guidelines for Flutter & Android Development
+
+### 1. No Version Hallucinations
+
+- NEVER invent futuristic, hypothetical, or fake version numbers for packages, SDKs, or tools.
+- Check actual published versions before specifying constraints in `pubspec.yaml` or `build.gradle`.
+- Common Version Anchor Guidelines:
+  - **Dart SDK**: Use realistic ranges like `^3.0.0` or `^3.5.0` (Do NOT invent versions like `3.14.x`).
+  - **Flutter Packages**: Use real pub.dev versions (e.g., `flutter_riverpod: ^2.5.0`, `go_router: ^14.0.0`, `flutter_lints: ^5.0.0`).
+  - **Gradle Wrapper**: Use valid stable Gradle versions (e.g., `8.10.2`, NOT 9.x).
+  - **Android Gradle Plugin (AGP)**: Use valid AGP versions (e.g., `8.7.0`, NOT 9.x).
+  - **Kotlin Gradle Plugin**: Use valid Kotlin versions (e.g., `2.1.0` or `1.9.24`, NOT 2.4.x).
+
+### 2. Flutter Material & UI Imports
+
+- ALL core Material widgets (`Scaffold`, `MaterialApp`, `Widget`, `BuildContext`, `Text`, `ThemeData`, `Icons`, etc.) MUST be imported using the official Flutter SDK path:
+  `import 'package:flutter/material.dart';`
+- NEVER import non-existent packages such as `package:material_ui/material_ui.dart` or `package:cupertino_ui/cupertino_ui.dart`.
+
+### 3. Android & Gradle Setup Rules
+
+- In `android/settings.gradle.kts`:
