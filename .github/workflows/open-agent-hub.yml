@@ -582,6 +582,14 @@ jobs:
             plan = JSON.parse(fs.readFileSync(path.join(stateDir, 'model-plan.json'), 'utf8'))
             const taskPrompt = fs.readFileSync(path.join(stateDir, 'prompt.txt'), 'utf8')
             prompt = [
+              'Repository instructions:',
+              '- Read the root AGENTS.md and the relevant README sections before editing. Also read any nested AGENTS.md that applies to files you touch.',
+              '- Treat user requests narrowly. “Delete generated files” means only disposable build/cache output. Never delete source, manifests, project configuration, lockfiles, or files whose generated status is unclear. AndroidManifest.xml, MainActivity files, Gradle files, and app entrypoints are essential project files unless the user explicitly names them.',
+              '- Before deleting or replacing files, inspect the project structure and references. If a requested deletion appears to include an essential file or the target is ambiguous, stop and report the conflict instead of guessing.',
+              '- Preserve unrelated existing files and user changes. Do not stage or commit unrelated changes.',
+              '- Use a concise, descriptive conventional commit subject based on the actual change, and a pull request title and description that explain the outcome and verification.',
+              '- Before finishing, write .open-agent-hub-result.json at the repository root with JSON fields commitSubject, prTitle, and prBody. Use a concise conventional commit subject, an outcome-focused PR title, and a short PR body with Summary and Verification sections. This file is runner metadata and must not be committed.',
+              '',
               'Mandatory completion requirements:',
               '- Work on the requested deliverable in this target repository.',
               '- Before reporting completion, run the project command that compiles or builds the actual deliverable you changed (for example, the relevant Flutter Android/iOS target, app, or package).',
@@ -1198,6 +1206,85 @@ jobs:
           echo "Checks command failed with exit code $code." >&2
           exit "$code"
 
+      - name: Review changes with model
+        id: review
+        if: success()
+        timeout-minutes: 12
+        env:
+          STATE_DIR: ${{ runner.temp }}/open-agent-hub
+          OPEN_AGENT_HUB_OPENCODE_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY }}
+          OPEN_AGENT_HUB_OPENCODE_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY_2 }}
+          OPEN_AGENT_HUB_OPENCODE_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY_3 }}
+          OPEN_AGENT_HUB_OPENROUTER_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_OPENROUTER_API_KEY }}
+          OPEN_AGENT_HUB_OPENROUTER_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_OPENROUTER_API_KEY_2 }}
+          OPEN_AGENT_HUB_OPENROUTER_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_OPENROUTER_API_KEY_3 }}
+          OPEN_AGENT_HUB_GEMINI_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_GEMINI_API_KEY }}
+          OPEN_AGENT_HUB_GEMINI_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_GEMINI_API_KEY_2 }}
+          OPEN_AGENT_HUB_GEMINI_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_GEMINI_API_KEY_3 }}
+          OPEN_AGENT_HUB_NVIDIA_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_NVIDIA_API_KEY }}
+          OPEN_AGENT_HUB_NVIDIA_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_NVIDIA_API_KEY_2 }}
+          OPEN_AGENT_HUB_NVIDIA_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_NVIDIA_API_KEY_3 }}
+          OPEN_AGENT_HUB_GROQ_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_GROQ_API_KEY }}
+          OPEN_AGENT_HUB_GROQ_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_GROQ_API_KEY_2 }}
+          OPEN_AGENT_HUB_GROQ_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_GROQ_API_KEY_3 }}
+        run: |
+          cat > /tmp/open-agent-hub-review.mjs <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs'
+          import { execFileSync, spawn } from 'node:child_process'
+          import { join } from 'node:path'
+          
+          const state = process.env.STATE_DIR
+          const fail = (message) => {
+            writeFileSync(join(state, 'review-error'), message.slice(0, 2000))
+            console.error(message)
+            process.exit(1)
+          }
+          
+          try {
+            const plan = JSON.parse(readFileSync(join(state, 'model-plan.json'), 'utf8'))
+            const attempt = plan.attempts[0]
+            if (!attempt) fail('No model is available for code review.')
+            const keyNames = {
+              opencode: ['OPENCODE_API_KEY'], openrouter: ['OPENROUTER_API_KEY'],
+              gemini: ['GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'GOOGLE_API_KEY'],
+              nvidia: ['NVIDIA_API_KEY'], groq: ['GROQ_API_KEY'],
+            }
+            const key = process.env[`OPEN_AGENT_HUB_${attempt.provider.toUpperCase()}_API_KEY_${attempt.slot}`]
+            if (!key || !keyNames[attempt.provider]) fail('The review model credential is unavailable.')
+            const base = readFileSync(join(state, 'base-sha'), 'utf8').trim()
+            const untracked = execFileSync('git', ['ls-files', '--others', '--exclude-standard'], { encoding: 'utf8' }).trim().split('\n').filter(name => name && name !== '.open-agent-hub-result.json')
+            if (untracked.length) execFileSync('git', ['add', '-N', '--', ...untracked])
+            const diff = execFileSync('git', ['diff', '--no-ext-diff', base], { encoding: 'utf8', maxBuffer: 2_000_000 })
+            if (diff.length > 120_000) fail('The diff is too large for model review.')
+            if (!diff.trim()) process.exit(0)
+            const prompt = [
+              'Review this change as an independent code reviewer. Read AGENTS.md and relevant project files.',
+              'Check the task scope, accidental deletion of source/configuration, generated output, correctness, and build compatibility.',
+              'Do not edit files. End with exactly one line: REVIEW_VERDICT: PASS or REVIEW_VERDICT: FAIL.',
+              'On failure, state concrete file paths and reasons before the verdict.',
+              `Task: ${readFileSync(join(state, 'prompt.txt'), 'utf8')}`,
+              `Diff against base commit:\n${diff}`,
+            ].join('\n\n')
+            const env = { ...process.env }
+            for (const name of keyNames[attempt.provider]) env[name] = key
+            const child = spawn('opencode', ['run', '--standalone', '--auto', '--model', attempt.modelId, '--', prompt], { env, stdio: ['ignore', 'pipe', 'pipe'] })
+            let output = ''
+            for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk.toString(); if (output.length > 100_000) child.kill() })
+            const timer = setTimeout(() => child.kill(), 600_000)
+            child.on('close', code => {
+              clearTimeout(timer)
+              const verdicts = [...output.matchAll(/REVIEW_VERDICT:\s*(PASS|FAIL)/g)]
+              const verdict = verdicts.at(-1)?.[1]
+              writeFileSync(join(state, 'review-result'), output.slice(-4000))
+              if (code !== 0 || verdict !== 'PASS') fail(`Code review ${verdict === 'FAIL' ? 'failed' : 'did not return a valid pass verdict'}. ${output.slice(-1200)}`)
+              console.log('Independent model review passed.')
+            })
+          } catch (error) {
+            fail(error instanceof Error ? error.message : 'Code review failed.')
+          }
+          NODE
+          node /tmp/open-agent-hub-review.mjs
+
       - name: Commit and push changes
         id: commit
         if: success()
@@ -1304,8 +1391,30 @@ jobs:
             echo "pushed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          node <<'NODE'
+          const fs = require('node:fs')
+          const { execFileSync } = require('node:child_process')
+          const changed = execFileSync('git', ['status', '--porcelain', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean)
+          const forbidden = /(^|\/)(?:\.env(?:\..*)?|\.dev\.vars(?:\..*)?|\.wrangler|data|backups|dist|build|coverage|playwright-report|test-results|\.dart_tool|\.gradle|Pods|DerivedData|\.symlinks)(\/|$)|\.(?:apk|aab|ipa)$/i
+          const essential = /(^|\/)(?:AndroidManifest\.xml|MainActivity\.(?:kt|java)|settings\.gradle(?:\.kts)?|build\.gradle(?:\.kts)?|pubspec\.yaml|package\.json|AGENTS\.md)$/i
+          for (const record of changed) {
+            const status = record.slice(0, 2)
+            const name = record.slice(3)
+            if (forbidden.test(name)) throw new Error(`Generated or private file in changes: ${name}`)
+            if (status.includes('D') && essential.test(name)) throw new Error(`Essential project file deleted: ${name}`)
+          }
+          let metadata
+          try { metadata = JSON.parse(fs.readFileSync('.open-agent-hub-result.json', 'utf8')) } catch { metadata = null }
+          const valid = value => typeof value === 'string' && value.length > 0 && value.length <= 120 && !/[\r\n\x00-\x1f]/.test(value)
+          if (!metadata || !valid(metadata.commitSubject) || !/^(feat|fix|docs|chore|refactor|test|build|ci|perf): .+/.test(metadata.commitSubject) || !valid(metadata.prTitle) || typeof metadata.prBody !== 'string' || metadata.prBody.length > 4000 || !metadata.prBody.includes('## Summary') || !metadata.prBody.includes('## Verification')) throw new Error('Agent result metadata is missing or invalid; refusing to push.')
+          for (const [name, value] of Object.entries({ 'commit-subject.txt': metadata.commitSubject, 'pr-title.txt': metadata.prTitle, 'pr-body.txt': metadata.prBody })) fs.writeFileSync(`${process.env.STATE_DIR}/${name}`, value, { mode: 0o600 })
+          fs.rmSync('.open-agent-hub-result.json')
+          NODE
           git add -A
-          git commit -m "open-agent-hub: task ${TASK_ID}"
+          git diff --cached --check
+          COMMIT_MESSAGE=$(cat "$STATE_DIR/commit-subject.txt")
+          git commit -m "$COMMIT_MESSAGE"
+          printf '%s' "$COMMIT_MESSAGE" > "$STATE_DIR/commit-message"
           jq -n \
             --arg taskId "$TASK_ID" \
             --arg runId "$RUN_ID" \
@@ -1566,8 +1675,8 @@ jobs:
           rm -f "$STATE_DIR/token"
           [ -n "$TARGET_TOKEN" ] || fail "The pull request token is missing."
           echo "::add-mask::$TARGET_TOKEN"
-          PR_TITLE="Open Agent Hub: ${TASK_ID}"
-          PR_BODY="Automated changes for Open Agent Hub task ${TASK_ID}."
+          PR_TITLE=$(cat "$STATE_DIR/pr-title.txt")
+          PR_BODY=$(cat "$STATE_DIR/pr-body.txt")
           if ! GH_TOKEN="$TARGET_TOKEN" gh pr create \
             --repo "$TARGET_REPO" \
             --base "$DEFAULT_BRANCH" \
@@ -1622,6 +1731,7 @@ jobs:
           INSTALL_OUTCOME: ${{ steps.install_agent.outcome }}
           AGENT_OUTCOME: ${{ steps.agent.outcome }}
           CHECKS_OUTCOME: ${{ steps.checks.outcome }}
+          REVIEW_OUTCOME: ${{ steps.review.outcome }}
           COMMIT_OUTCOME: ${{ steps.commit.outcome }}
           PR_OUTCOME: ${{ steps.pr.outcome }}
           STATE_DIR: ${{ runner.temp }}/open-agent-hub
@@ -1941,6 +2051,7 @@ jobs:
               )
             }
             if (process.env.CHECKS_OUTCOME === 'failure') reasons.push('The checks command failed.')
+            if (process.env.REVIEW_OUTCOME === 'failure') reasons.push(readState('review-error') || 'Model code review failed.')
             if (process.env.COMMIT_OUTCOME === 'failure') {
               const commitError = readState('commit-error')
               reasons.push(commitError || 'Committing or pushing the task branch failed.')
