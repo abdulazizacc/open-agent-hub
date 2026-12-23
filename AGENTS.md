@@ -34,6 +34,8 @@ Keep layers separated; the UI never reaches storage directly:
 ## Rules
 
 - Never commit secrets: `.env`, `.dev.vars`, `data/`, `backups/`, `.wrangler/`.
+- Use clear, meaningful commit and pull request titles that describe the actual change. Prefer concise conventional commit prefixes (such as `fix:`, `feat:`, `docs:`, or `chore:`) when they fit; avoid vague titles like `updates`, `changes`, or `fix stuff`.
+- Pull request titles must name the user-visible or technical outcome. Keep commit subjects focused on the change in that commit, and do not claim work that was not done.
 - Secrets (`HUB_PASSWORD_HASH`, `HUB_GITHUB_CLIENT_SECRET`, `HUB_GITHUB_APP_PRIVATE_KEY`, `HUB_EXECUTION_CALLBACK_SECRET`) go in `.env`, `.dev.vars`, or `npx wrangler secret put`. Never in code, `VITE_*`, or `wrangler.jsonc` vars.
 - GitHub App identifiers (`HUB_GITHUB_APP_ID`, `HUB_GITHUB_CLIENT_ID`, `HUB_GITHUB_APP_SLUG`) may be plain vars in `wrangler.jsonc`.
 - Auth: one owner password (pbkdf2 hash), session + CSRF + Origin checks; mutations need session + `X-CSRF-Token` + `Origin`.
@@ -48,13 +50,13 @@ After code changes: `npm run typecheck && npm test`. For worker changes: `npm ru
 ### 1. No Version Hallucinations
 
 - NEVER invent futuristic, hypothetical, or fake version numbers for packages, SDKs, or tools.
-- Check actual published versions before specifying constraints in `pubspec.yaml` or `build.gradle`.
-- Common Version Anchor Guidelines:
-  - **Dart SDK**: Use realistic ranges like `^3.0.0` or `^3.5.0` (Do NOT invent versions like `3.14.x`).
-  - **Flutter Packages**: Use real pub.dev versions (e.g., `flutter_riverpod: ^2.5.0`, `go_router: ^14.0.0`, `flutter_lints: ^5.0.0`).
-  - **Gradle Wrapper**: Use valid stable Gradle versions (e.g., `8.10.2`, NOT 9.x).
-  - **Android Gradle Plugin (AGP)**: Use valid AGP versions (e.g., `8.7.0`, NOT 9.x).
-  - **Kotlin Gradle Plugin**: Use valid Kotlin versions (e.g., `2.1.0` or `1.9.24`, NOT 2.4.x).
+- Before adding or changing a Flutter, Dart, Gradle, Android Gradle Plugin (AGP), Kotlin, or package version, check that the exact version is actually published and compatible with the project's other tool versions.
+- Treat SDK constraints as compatibility bounds, not as instructions to upgrade. Never raise a project's minimum SDK just to use a newer version.
+- For Dart, use the Dart version available in the target environment when known. Ensure the constraint includes that version and keep the minimum at the project's existing value unless a code or dependency requirement justifies changing it. A caret constraint such as `^3.10.4` allows compatible later 3.x versions; it does not pin the SDK to 3.10.4.
+- Do not copy example versions as defaults. In particular, do not use an unverified Dart version such as `3.14.4`; verify release existence from an authoritative source before writing it.
+- For Flutter packages, use versions published on pub.dev and check their declared Dart/Flutter SDK requirements.
+- For Android tooling, verify mutually compatible stable versions of the Gradle Wrapper, AGP, Kotlin Gradle Plugin, and required JDK. Do not assume a version is valid from an example or memory.
+- Preserve existing project versions and constraints unless the user asks for an upgrade or a documented compatibility requirement calls for a change.
 
 ### 2. Flutter Material & UI Imports
 
