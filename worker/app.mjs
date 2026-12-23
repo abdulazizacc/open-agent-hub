@@ -102,6 +102,7 @@ import {
   publicAgentRouting,
   publicModelCredential,
   runModelConnectionCheck,
+  runModelDiscovery,
   saveCredentialSecretToProjects,
 } from '../server/model-pool.mjs'
 
@@ -1345,6 +1346,28 @@ async function handleApi(request, url, method, config) {
         }
       }
       return jsonResponse(200, probe)
+    }
+
+    if (pathname === '/api/github/model-pool/discover') {
+      if (method !== 'POST') {
+        return methodNotAllowed(['POST'])
+      }
+      assertJsonContentType(request)
+      const body = await readJsonBody(request, 64 * 1024)
+      const providerId = typeof body?.provider === 'string' ? body.provider.trim().toLowerCase() : ''
+      const apiKey = typeof body?.apiKey === 'string' ? body.apiKey.trim() : ''
+      if (!providerId) {
+        throw new HttpError(422, 'validation_failed', 'Choose a provider.', {
+          provider: 'Choose a provider.',
+        })
+      }
+      const discovered = await runModelDiscovery({
+        providerId,
+        apiKey,
+        fetchImpl: modelFetch,
+        now,
+      })
+      return jsonResponse(200, discovered)
     }
 
     throw new HttpError(404, 'not_found', 'Not found.')

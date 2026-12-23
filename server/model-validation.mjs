@@ -265,6 +265,91 @@ export async function probeProviderModel({
       })
     }
 
+    if (provider.id === 'nvidia' || provider.id === 'groq') {
+      const endpoint =
+        provider.modelsEndpoint ||
+        (provider.id === 'nvidia'
+          ? 'https://integrate.api.nvidia.com/v1/models'
+          : 'https://api.groq.com/openai/v1/models')
+      const response = await fetchImpl(endpoint, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${apiKey.trim()}`,
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      })
+      if (response.status === 401 || response.status === 403) {
+        return result({
+          ...base,
+          ok: false,
+          code: PROVIDER_TEST_CODES.invalidKey,
+          message: `${provider.label} rejected the API key. Check the key and try again.`,
+          checkedAt,
+        })
+      }
+      if (response.status === 429) {
+        return result({
+          ...base,
+          ok: false,
+          code: PROVIDER_TEST_CODES.rateLimited,
+          temporary: true,
+          message: `${provider.label} is rate limiting requests right now. Try again later.`,
+          checkedAt,
+        })
+      }
+      if (!response.ok) {
+        return result({
+          ...base,
+          ok: false,
+          code: PROVIDER_TEST_CODES.unreachable,
+          temporary: response.status >= 500 || response.status === 408,
+          message:
+            response.status >= 500
+              ? `${provider.label} is temporarily unavailable (HTTP ${response.status}).`
+              : `${provider.label} rejected the connection check (HTTP ${response.status}).`,
+          checkedAt,
+        })
+      }
+      let body = null
+      try {
+        body = await response.json()
+      } catch {
+        body = null
+      }
+      const ids = Array.isArray(body?.data)
+        ? body.data
+            .map((entry) => (entry && typeof entry.id === 'string' ? entry.id : null))
+            .filter(Boolean)
+        : null
+      if (!ids) {
+        return result({
+          ...base,
+          ok: false,
+          code: PROVIDER_TEST_CODES.providerError,
+          temporary: true,
+          message: `${provider.label} returned an unexpected model list. Try again later.`,
+          checkedAt,
+        })
+      }
+      if (!ids.includes(bare)) {
+        return result({
+          ...base,
+          ok: false,
+          code: PROVIDER_TEST_CODES.modelUnavailable,
+          message: `${provider.label} does not list the model '${model}'. Check the model id.`,
+          checkedAt,
+        })
+      }
+      return result({
+        ...base,
+        ok: true,
+        code: PROVIDER_TEST_CODES.ok,
+        message: `${provider.label} accepted the key and lists ${model}.`,
+        checkedAt,
+      })
+    }
+
     // Google Gemini
     const response = await fetchImpl(
       `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(bare)}`,
@@ -361,6 +446,157 @@ export async function probeProviderModel({
         : `Could not reach ${provider.label}. This may be temporary; try again.`,
       checkedAt,
     })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * Dynamically fetch the live list of models from a provider's catalog API.
+ * Uses the supplied API key only for this request; never logs or stores it.
+ */
+export async function discoverProviderModels({
+  providerId,
+  apiKey = '',
+  fetchImpl = globalThis.fetch,
+  now = () => Date.now(),
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+}) {
+  const provider = getModelProvider(providerId)
+  const fetchedAt = new Date(now()).toISOString()
+  if (!provider) {
+    return {
+      ok: false,
+      code: PROVIDER_TEST_CODES.invalidModel,
+      message: 'Unsupported model provider.',
+      models: [],
+      fetchedAt,
+    }
+  }
+  const trimmedKey = typeof apiKey === 'string' ? apiKey.trim() : ''
+  if (!trimmedKey && !provider.supportsPublicCatalog) {
+    return {
+      ok: false,
+      code: PROVIDER_TEST_CODES.invalidKey,
+      message: `Enter a ${provider.label} API key to fetch its live model list.`,
+      provider: provider.id,
+      models: [],
+      fetchedAt,
+    }
+  }
+  if (typeof fetchImpl !== 'function') {
+    return {
+      ok: false,
+      code: PROVIDER_TEST_CODES.unreachable,
+      message: `Could not contact ${provider.label} from this server.`,
+      provider: provider.id,
+      models: [],
+      fetchedAt,
+    }
+  }
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const isGemini = provider.id === 'gemini'
+    const url = provider.modelsEndpoint
+    const headers = { Accept: 'application/json' }
+    if (trimmedKey) {
+      if (isGemini) headers['x-goog-api-key'] = trimmedKey
+      else headers.Authorization = `Bearer ${trimmedKey}`
+    }
+    const response = await fetchImpl(url, {
+      method: 'GET',
+      headers,
+      signal: controller.signal,
+    })
+    if (response.status === 401 || response.status === 403) {
+      return {
+        ok: false,
+        code: PROVIDER_TEST_CODES.invalidKey,
+        message: `${provider.label} rejected the API key.`,
+        provider: provider.id,
+        models: [],
+        fetchedAt,
+      }
+    }
+    if (response.status === 429) {
+      return {
+        ok: false,
+        code: PROVIDER_TEST_CODES.rateLimited,
+        message: `${provider.label} is rate limiting requests right now.`,
+        provider: provider.id,
+        models: [],
+        fetchedAt,
+      }
+    }
+    if (!response.ok) {
+      return {
+        ok: false,
+        code: PROVIDER_TEST_CODES.unreachable,
+        message: `${provider.label} returned HTTP ${response.status} when listing models.`,
+        provider: provider.id,
+        models: [],
+        fetchedAt,
+      }
+    }
+    const body = await response.json()
+    let entries = []
+    if (isGemini && Array.isArray(body?.models)) {
+      entries = body.models
+        .filter((entry) => entry && typeof entry.name === 'string')
+        .map((entry) => {
+          const bare = entry.name.replace(/^models\//, '')
+          const modelId = `google/${bare}`
+          return {
+            modelId,
+            label: typeof entry.displayName === 'string' && entry.displayName ? entry.displayName : bare,
+            isFree: /flash/i.test(bare),
+          }
+        })
+    } else if (Array.isArray(body?.data)) {
+      entries = body.data
+        .filter((entry) => entry && typeof entry.id === 'string')
+        .map((entry) => {
+          const bare = entry.id
+          const modelId = `${provider.id}/${bare}`
+          const isFree =
+            /:free$/i.test(bare) ||
+            /-free$/i.test(bare) ||
+            (entry.pricing &&
+              Number(entry.pricing.prompt) === 0 &&
+              Number(entry.pricing.completion) === 0)
+          return {
+            modelId,
+            label: typeof entry.name === 'string' && entry.name ? entry.name : bare,
+            isFree: Boolean(isFree),
+          }
+        })
+    }
+    entries.sort((a, b) => {
+      if (a.isFree !== b.isFree) return a.isFree ? -1 : 1
+      return a.modelId.localeCompare(b.modelId)
+    })
+    return {
+      ok: true,
+      code: PROVIDER_TEST_CODES.ok,
+      message: `Loaded ${entries.length} model${entries.length === 1 ? '' : 's'} from ${provider.label}.`,
+      provider: provider.id,
+      models: entries.slice(0, 200),
+      fetchedAt,
+    }
+  } catch (error) {
+    const aborted = error && (error.name === 'AbortError' || error.code === 'ABORT_ERR')
+    return {
+      ok: false,
+      code: aborted ? PROVIDER_TEST_CODES.timeout : PROVIDER_TEST_CODES.unreachable,
+      message: aborted
+        ? `Timed out contacting ${provider.label}.`
+        : `Could not reach ${provider.label}.`,
+      provider: provider.id,
+      models: [],
+      fetchedAt,
+    }
   } finally {
     clearTimeout(timer)
   }

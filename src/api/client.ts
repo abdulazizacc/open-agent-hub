@@ -7,6 +7,7 @@ import type {
   ModelKeySaveResponse,
   ModelKeyStatusResponse,
   ModelPoolCredentialSaveResponse,
+  ModelPoolDiscoverResponse,
   ModelPoolModelResponse,
   ModelPoolStatusResponse,
   ModelPoolTestResponse,
@@ -378,6 +379,15 @@ export const api = {
     modelEntryId?: string
   }): Promise<ModelPoolTestResponse> {
     return request<ModelPoolTestResponse>('/api/github/model-pool/test', {
+      method: 'POST',
+      body: input,
+    })
+  },
+  async discoverProviderModels(input: {
+    provider: string
+    apiKey?: string
+  }): Promise<ModelPoolDiscoverResponse> {
+    return request<ModelPoolDiscoverResponse>('/api/github/model-pool/discover', {
       method: 'POST',
       body: input,
     })

@@ -102,6 +102,7 @@ import {
   publicAgentRouting,
   publicModelCredential,
   runModelConnectionCheck,
+  runModelDiscovery,
   saveCredentialSecretToProjects,
 } from './model-pool.mjs'
 
@@ -1380,6 +1381,30 @@ export function createHubApp(options = {}) {
           }
         }
         sendJson(res, 200, probe)
+        return
+      }
+
+      if (pathname === '/api/github/model-pool/discover') {
+        if (method !== 'POST') {
+          methodNotAllowed(res, ['POST'])
+          return
+        }
+        assertJsonContentType(req)
+        const body = await readJsonBody(req, 64 * 1024)
+        const providerId = typeof body?.provider === 'string' ? body.provider.trim().toLowerCase() : ''
+        const apiKey = typeof body?.apiKey === 'string' ? body.apiKey.trim() : ''
+        if (!providerId) {
+          throw new HttpError(422, 'validation_failed', 'Choose a provider.', {
+            provider: 'Choose a provider.',
+          })
+        }
+        const discovered = await runModelDiscovery({
+          providerId,
+          apiKey,
+          fetchImpl: modelFetch,
+          now,
+        })
+        sendJson(res, 200, discovered)
         return
       }
 

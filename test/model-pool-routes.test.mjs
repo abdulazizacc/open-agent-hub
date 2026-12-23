@@ -209,7 +209,7 @@ test('credentials save up to three slots per provider without storing or returni
   try {
     const initial = await client.request('/api/github/model-pool')
     assert.equal(initial.status, 200, JSON.stringify(initial.body))
-    assert.equal(initial.body.providers.length, 3)
+    assert.equal(initial.body.providers.length, 5)
     assert.equal(initial.body.providers[0].maxCredentials, 3)
     assert.deepEqual(initial.body.providers, listModelProviders())
     const opencodeProvider = initial.body.providers.find((provider) => provider.id === 'opencode')
@@ -901,7 +901,7 @@ test('providers default to free models while still accepting custom model ids by
   const providers = listModelProviders()
   assert.deepEqual(
     providers.map((provider) => provider.id),
-    ['opencode', 'openrouter', 'gemini'],
+    ['opencode', 'openrouter', 'gemini', 'nvidia', 'groq'],
   )
   for (const provider of providers) {
     assert.ok(Array.isArray(provider.freeModels) && provider.freeModels.length > 0)

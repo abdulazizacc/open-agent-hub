@@ -9,6 +9,7 @@ import type {
   ModelPoolTestResponse,
   ModelProviderInfo,
   ModelValidationStatus,
+  DiscoveredModelEntry,
 } from '../types'
 import { Notice } from './StateViews'
 
@@ -309,6 +310,10 @@ export function ModelKeyPanel() {
   const [modelErrors, setModelErrors] = useState<Record<string, string>>({})
   const [savingModel, setSavingModel] = useState(false)
   const [modelBusy, setModelBusy] = useState(false)
+  const [discoveredModels, setDiscoveredModels] = useState<Record<string, DiscoveredModelEntry[]>>({})
+  const [discoveringModels, setDiscoveringModels] = useState(false)
+  const [discoverMessage, setDiscoverMessage] = useState<string | null>(null)
+  const [discoverKey, setDiscoverKey] = useState('')
 
   const [routingForm, setRoutingForm] = useState<RoutingFormState>({
     maxAttempts: '3',
@@ -418,7 +423,11 @@ export function ModelKeyPanel() {
     (provider) => provider.id === credentialForm.provider,
   )
   const modelFormProvider = providers.find((provider) => provider.id === modelForm.provider)
-  const modelFormFreeModels = freeModelsForProvider(modelFormProvider)
+  const liveModelsForForm = discoveredModels[modelForm.provider] ?? []
+  const modelFormFreeModels =
+    liveModelsForForm.length > 0
+      ? liveModelsForForm.map((entry) => entry.modelId)
+      : freeModelsForProvider(modelFormProvider)
   const modelFormCredentials = credentials.filter(
     (credential) => credential.provider === modelForm.provider,
   )
@@ -466,6 +475,35 @@ export function ModelKeyPanel() {
       return { ...current, customModel: false, modelId: value }
     })
     setModelErrors((current) => ({ ...current, modelId: '' }))
+  }
+
+  async function handleDiscoverModels() {
+    if (!modelForm.provider) return
+    setDiscoveringModels(true)
+    setDiscoverMessage(null)
+    try {
+      const response = await api.discoverProviderModels({
+        provider: modelForm.provider,
+        ...(discoverKey.trim() ? { apiKey: discoverKey.trim() } : {}),
+      })
+      setDiscoverMessage(response.message)
+      if (response.ok && response.models.length > 0) {
+        setDiscoveredModels((current) => ({
+          ...current,
+          [modelForm.provider]: response.models,
+        }))
+        setModelForm((current) => ({
+          ...current,
+          modelId: response.models[0].modelId,
+          customModel: false,
+        }))
+        setDiscoverKey('')
+      }
+    } catch (error) {
+      setDiscoverMessage(errorMessage(error, 'Could not fetch live models.'))
+    } finally {
+      setDiscoveringModels(false)
+    }
   }
 
   function toggleModelTag(tag: string) {
@@ -782,8 +820,8 @@ export function ModelKeyPanel() {
           ) : credentials.length === 0 ? (
             <Notice tone="warning" title="No provider keys saved">
               <p>
-                Save an OpenCode, OpenRouter, or Google Gemini API key below. Keys are write-only
-                and are never stored in the hub database.
+                Save an OpenCode, OpenRouter, Google Gemini, NVIDIA NIM, or Groq API key below.
+                Keys are write-only and are never stored in the hub database.
               </p>
             </Notice>
           ) : (
@@ -807,6 +845,24 @@ export function ModelKeyPanel() {
               secret name; slots 2 and 3 add a numeric suffix. Saving the same slot rotates that
               credential. Rotate a key by selecting its slot and pasting a new key.
             </p>
+            <div className="button-row" style={{ marginBottom: '0.75rem' }}>
+              {providers.map((provider) => {
+                const count = credentials.filter((c) => c.provider === provider.id).length
+                return (
+                  <button
+                    key={provider.id}
+                    type="button"
+                    className={`button small ${credentialForm.provider === provider.id ? 'primary' : 'secondary'}`}
+                    onClick={() => {
+                      setCredentialForm((current) => ({ ...current, provider: provider.id }))
+                      setCredentialErrors({})
+                    }}
+                  >
+                    {provider.label} ({count}/{provider.maxCredentials ?? 3})
+                  </button>
+                )
+              })}
+            </div>
             {credentials.length === 0 ? (
               <p className="muted">No provider credentials are saved yet.</p>
             ) : (
@@ -1117,9 +1173,36 @@ export function ModelKeyPanel() {
                     </select>
                   )}
                   <p className="hint">
-                    Free models are listed by default. Choose custom to enter another model id by
-                    hand.
+                    Free models are listed by default. Use Fetch live models to load the latest
+                    catalog, or choose custom to enter another model id by hand.
                   </p>
+                  <div className="button-row" style={{ marginTop: '0.35rem' }}>
+                    {!modelFormProvider?.supportsPublicCatalog ? (
+                      <input
+                        type="password"
+                        value={discoverKey}
+                        onChange={(event) => setDiscoverKey(event.target.value)}
+                        placeholder={`Optional ${modelFormProvider?.label ?? 'provider'} key to list live models`}
+                        autoComplete="new-password"
+                        spellCheck={false}
+                        disabled={discoveringModels || savingModel || loading}
+                        style={{ flex: 1, minWidth: '180px' }}
+                      />
+                    ) : null}
+                    <button
+                      type="button"
+                      className="button secondary small"
+                      onClick={() => void handleDiscoverModels()}
+                      disabled={discoveringModels || savingModel || loading || !modelForm.provider}
+                    >
+                      {discoveringModels ? 'Fetching...' : 'Fetch live models'}
+                    </button>
+                  </div>
+                  {discoverMessage ? (
+                    <p className="hint" style={{ marginTop: '0.25rem' }}>
+                      {discoverMessage}
+                    </p>
+                  ) : null}
                   {modelErrors.modelId ? (
                     <p className="field-error">{modelErrors.modelId}</p>
                   ) : null}

@@ -150,26 +150,65 @@ function healthLookup(health) {
 }
 
 /**
- * Order routing candidates with healthy models first, then capability-tag
- * matches, priority, and display/model name. Models in an active cooldown are
- * demoted but remain eligible as a last resort.
+ * Compute a reliability penalty for a model from its health history.
+ * Models with no history return 0 (neutral). Repeated consecutive failures
+ * increase the penalty so unreliable models yield to healthier peers even
+ * after a cooldown expires.
  */
-export function orderRoutingCandidates(candidates = [], { health = [], now = Date.now() } = {}) {
+export function computeHealthPenalty(record) {
+  if (!record || typeof record !== 'object') return 0
+  const consecutive = Number.isFinite(record.consecutiveFailures) ? record.consecutiveFailures : 0
+  const successes = Number.isFinite(record.successes) ? record.successes : 0
+  const failures = Number.isFinite(record.failures) ? record.failures : 0
+  const total = successes + failures
+  const failureRatePenalty = total >= 2 ? Math.round((failures / total) * 20) : 0
+  return consecutive * 25 + failureRatePenalty
+}
+
+/**
+ * Order routing candidates with healthy models first, then capability-tag
+ * matches, smart health/reliability scoring combined with priority, and
+ * display/model name. When `avoidProviders` is provided, candidates from other
+ * providers are preferred over providers that just hit a rate limit/auth issue
+ * in the current run. Models in an active cooldown are demoted (ordered by
+ * earliest expiry) but remain eligible as a last resort.
+ */
+export function orderRoutingCandidates(
+  candidates = [],
+  { health = [], now = Date.now(), avoidProviders = [] } = {},
+) {
   const byKey = healthLookup(health)
+  const avoided = new Set(Array.isArray(avoidProviders) ? avoidProviders : [])
   return candidates
-    .map((candidate) => ({
-      candidate,
-      coolingDown: isModelCoolingDown(
-        byKey.get(modelHealthKey(candidate.provider, candidate.modelId, candidate.slot)),
-        now,
-      ),
-    }))
+    .map((candidate) => {
+      const record = byKey.get(
+        modelHealthKey(candidate.provider, candidate.modelId, candidate.slot),
+      )
+      const coolingDown = isModelCoolingDown(record, now)
+      const cooldownUntilMs =
+        coolingDown && record?.cooldownUntil ? Date.parse(record.cooldownUntil) : 0
+      const penalty = computeHealthPenalty(record)
+      return {
+        candidate,
+        coolingDown,
+        cooldownUntilMs,
+        avoided: avoided.has(candidate.provider),
+        effectiveScore: candidate.priority + penalty,
+      }
+    })
     .sort((a, b) => {
       if (a.coolingDown !== b.coolingDown) return a.coolingDown ? 1 : -1
+      if (a.coolingDown && b.coolingDown && a.cooldownUntilMs !== b.cooldownUntilMs) {
+        return a.cooldownUntilMs - b.cooldownUntilMs
+      }
+      if (a.avoided !== b.avoided) return a.avoided ? 1 : -1
       if (Boolean(a.candidate.matched) !== Boolean(b.candidate.matched)) {
         return a.candidate.matched ? -1 : 1
       }
-      return priorityThenName(a.candidate, b.candidate)
+      return (
+        a.effectiveScore - b.effectiveScore ||
+        priorityThenName(a.candidate, b.candidate)
+      )
     })
     .map((entry) => entry.candidate)
 }
@@ -417,6 +456,16 @@ export function describeEmptyRoutingPlan(plan) {
 
 export function classifyProviderFailure(input) {
   const text = typeof input === 'string' ? input : String(input ?? '')
+  // Check rate-limit and quota-exceeded signals BEFORE authentication: free-tier
+  // quota errors (e.g. Google Gemini 429 RESOURCE_EXHAUSTED) frequently include
+  // plan/billing guidance that would otherwise stop fallback early.
+  if (
+    /(rate.?limit|too many requests|\b429\b|resource[_ ]?exhausted|quota exceeded|requests per (?:minute|day|second|hour)|tokens per (?:minute|day|second|hour)|daily limit exceeded|free[_ ]?tier[^\n]{0,80}(?:limit|quota|exceeded)|please retry in\s+\d)/i.test(
+      text,
+    )
+  ) {
+    return 'rate_limit'
+  }
   if (
     /(invalid[_ ]?api[_ ]?key|api key (?:not valid|is invalid|was rejected)|incorrect api key|authentication[_ ]?error|authentication failed|unauthori[sz]ed|\b401\b|\b403\b|insufficient[_ ]?(?:credits|quota)|insufficient balance|billing)/i.test(
       text,
@@ -430,13 +479,6 @@ export function classifyProviderFailure(input) {
     )
   ) {
     return 'model_unavailable'
-  }
-  if (
-    /(rate.?limit|too many requests|\b429\b|resource[_ ]?exhausted|quota exceeded|requests per minute|tokens per minute)/i.test(
-      text,
-    )
-  ) {
-    return 'rate_limit'
   }
   if (
     /(service unavailable|overloaded|temporarily unavailable|try again later|backend error|internal server error|\b500\b|\b502\b|\b503\b|\b504\b|timed? ?out|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|socket hang up|network error|fetch failed)/i.test(

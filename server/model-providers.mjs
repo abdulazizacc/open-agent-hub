@@ -33,6 +33,8 @@ const PROVIDER_DEFINITIONS = [
     envNames: ['OPENCODE_API_KEY'],
     keyHint: 'oc_sk_...',
     keyPrefixes: ['oc_sk_', 'oc_sk-'],
+    modelsEndpoint: 'https://opencode.ai/inference/v1/models',
+    supportsPublicCatalog: true,
   },
   {
     id: 'openrouter',
@@ -53,6 +55,8 @@ const PROVIDER_DEFINITIONS = [
     envNames: ['OPENROUTER_API_KEY'],
     keyHint: 'sk-or-v1-...',
     keyPrefixes: ['sk-or-'],
+    modelsEndpoint: 'https://openrouter.ai/api/v1/models',
+    supportsPublicCatalog: true,
   },
   {
     id: 'gemini',
@@ -64,6 +68,47 @@ const PROVIDER_DEFINITIONS = [
     envNames: ['GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'GOOGLE_API_KEY'],
     keyHint: 'AIza...',
     keyPrefixes: ['AIza'],
+    modelsEndpoint: 'https://generativelanguage.googleapis.com/v1beta/models',
+    supportsPublicCatalog: false,
+  },
+  {
+    id: 'nvidia',
+    label: 'NVIDIA NIM',
+    secretName: 'OPEN_AGENT_HUB_NVIDIA_API_KEY',
+    modelPrefixes: ['nvidia'],
+    // NVIDIA NIM offers free-tier API credits via build.nvidia.com using an
+    // OpenAI-compatible endpoint. Users can fetch live models or enter any
+    // nvidia/<org>/<model> id manually.
+    freeModels: [
+      'nvidia/meta/llama-3.3-70b-instruct',
+      'nvidia/deepseek-ai/deepseek-r1',
+      'nvidia/qwen/qwen2.5-coder-32b-instruct',
+      'nvidia/nvidia/llama-3.1-nemotron-70b-instruct',
+    ],
+    envNames: ['NVIDIA_API_KEY', 'NVIDIA_NIM_API_KEY'],
+    keyHint: 'nvapi-...',
+    keyPrefixes: ['nvapi-'],
+    modelsEndpoint: 'https://integrate.api.nvidia.com/v1/models',
+    supportsPublicCatalog: false,
+  },
+  {
+    id: 'groq',
+    label: 'Groq',
+    secretName: 'OPEN_AGENT_HUB_GROQ_API_KEY',
+    modelPrefixes: ['groq'],
+    // Groq offers fast inference with a free tier via console.groq.com.
+    // Users can fetch live models or enter any groq/<model-id> manually.
+    freeModels: [
+      'groq/llama-3.3-70b-versatile',
+      'groq/llama-3.1-8b-instant',
+      'groq/deepseek-r1-distill-llama-70b',
+      'groq/qwen-qwq-32b',
+    ],
+    envNames: ['GROQ_API_KEY'],
+    keyHint: 'gsk_...',
+    keyPrefixes: ['gsk_'],
+    modelsEndpoint: 'https://api.groq.com/openai/v1/models',
+    supportsPublicCatalog: false,
   },
 ]
 
@@ -94,6 +139,7 @@ export function publicModelProvider(provider) {
     envNames: [...provider.envNames],
     keyHint: provider.keyHint,
     maxCredentials: MAX_CREDENTIAL_SLOTS,
+    supportsPublicCatalog: Boolean(provider.supportsPublicCatalog),
   }
 }
 

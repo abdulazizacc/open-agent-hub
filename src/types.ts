@@ -128,6 +128,22 @@ export interface ModelProviderInfo {
   envNames: string[]
   keyHint: string
   maxCredentials?: number
+  supportsPublicCatalog?: boolean
+}
+
+export interface DiscoveredModelEntry {
+  modelId: string
+  label: string
+  isFree: boolean
+}
+
+export interface ModelPoolDiscoverResponse {
+  ok: boolean
+  code: string
+  message: string
+  provider?: string
+  models: DiscoveredModelEntry[]
+  fetchedAt: string
 }
 
 export interface ModelKeyProviderStatus extends ModelProviderInfo {
@@ -235,11 +251,26 @@ export interface ModelPoolProjectStatus {
   error?: ModelKeyProjectError
 }
 
+export interface ModelHealthRecord {
+  provider: string
+  modelId: string
+  slot: number
+  successes: number
+  failures: number
+  consecutiveFailures: number
+  lastOutcome: string | null
+  lastReason: string | null
+  lastFailureAt: string | null
+  cooldownUntil: string | null
+  updatedAt: string | null
+}
+
 export interface ModelPoolStatusResponse {
   providers: ModelProviderInfo[]
   credentials: ModelCredentialInfo[]
   models: AgentModelEntry[]
   routing: AgentRoutingSettings
+  health?: ModelHealthRecord[]
   projects: ModelPoolProjectStatus[]
 }
 

@@ -14,7 +14,7 @@ import {
   secretNameForSlot,
 } from './model-providers.mjs'
 import { MODEL_TAGS, normalizeRouting } from './model-router.mjs'
-import { maskApiKey, probeProviderModel } from './model-validation.mjs'
+import { discoverProviderModels, maskApiKey, probeProviderModel } from './model-validation.mjs'
 import { parseRepositoryCoordinates, resolveRunnerConfig } from './repository-policy.mjs'
 
 const PUBLIC_ERROR_MESSAGES = {
@@ -337,6 +337,7 @@ export async function buildModelPoolStatus({
   credentials = [],
   models = [],
   routing = null,
+  health = [],
   logger = console,
 }) {
   const runner = parseRepositoryCoordinates(resolveRunnerConfig({ repository: runnerRepository }).repository)
@@ -388,6 +389,7 @@ export async function buildModelPoolStatus({
     credentials: credentials.map(publicModelCredential),
     models: models.map(publicAgentModel),
     routing: publicAgentRouting(routing),
+    health: Array.isArray(health) ? health : [],
     projects: projectStatuses,
   }
 }
@@ -400,6 +402,15 @@ export async function runModelConnectionCheck({
   now,
 }) {
   return probeProviderModel({ providerId, modelId, apiKey, fetchImpl, now })
+}
+
+export async function runModelDiscovery({
+  providerId,
+  apiKey,
+  fetchImpl,
+  now,
+}) {
+  return discoverProviderModels({ providerId, apiKey, fetchImpl, now })
 }
 
 export { parseRepositoryUrlSafe as parseRepositoryUrlForPool }

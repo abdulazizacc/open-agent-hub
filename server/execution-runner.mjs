@@ -1095,6 +1095,7 @@ async function recordHealthAttempt(store, storeReady, attempt, slot, nowMs) {
       slot,
       outcome: attempt.outcome,
       reason: attempt.reason,
+      ...(attempt.detail ? { detail: attempt.detail } : {}),
     },
     nowMs,
   )
@@ -1276,7 +1277,12 @@ export async function claimNextModelAttempt(store, input) {
   }
   const health =
     typeof store.listModelHealth === 'function' ? await store.listModelHealth() : []
-  const ranked = orderRoutingCandidates(remaining, { health, now: nowMs })
+  // Prefer switching away from providers that hit a rate limit in this run.
+  const avoidProviders = attempts
+    .slice(0, request.attemptedCount)
+    .filter((entry) => entry.outcome === 'failed' && entry.reason === 'rate_limit')
+    .map((entry) => entry.provider)
+  const ranked = orderRoutingCandidates(remaining, { health, now: nowMs, avoidProviders })
   const next = ranked[0]
   return {
     attempt: {
