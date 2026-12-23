@@ -61,7 +61,3 @@ After code changes: `npm run typecheck && npm test`. For worker changes: `npm ru
 - ALL core Material widgets (`Scaffold`, `MaterialApp`, `Widget`, `BuildContext`, `Text`, `ThemeData`, `Icons`, etc.) MUST be imported using the official Flutter SDK path:
   `import 'package:flutter/material.dart';`
 - NEVER import non-existent packages such as `package:material_ui/material_ui.dart` or `package:cupertino_ui/cupertino_ui.dart`.
-
-### 3. Android & Gradle Setup Rules
-
-- In `android/settings.gradle.kts`:
