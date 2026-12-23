@@ -12,7 +12,7 @@ with no keyless path. OpenCode is only the CLI runner, not the model provider.
 
 ## Stack
 
-- React 19 + TypeScript + Vite 6, hand-written CSS (light/dark)
+- React 19 + TypeScript + Vite 6, hand-written CSS with ChatGPT-inspired light/dark/system themes
 - Local backend: Node.js 24 built-in `node:http` + `node:sqlite` (no server dependencies)
 - Production backend: Cloudflare Worker (`worker/`) + D1 + Workers Assets
 - Auth: one owner password (`pbkdf2-sha256$...`), hashed sessions, CSRF/Origin checks, rate limits
@@ -217,7 +217,7 @@ manual edits or legacy `OPEN_AGENT_HUB_MODEL_CONFIG` secret.
 | `GET /api/health` | Public liveness check. |
 | `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/session` | Session auth; mutations require session + `X-CSRF-Token` + `Origin`. |
 | `GET/POST /api/projects`, `GET/PATCH/DELETE /api/projects/:id` | Registered project allowlist. |
-| `GET/POST /api/tasks`, `GET/PATCH/DELETE /api/tasks/:id` | Tasks; cancel queued/running tasks, delete terminal tasks. |
+| `GET/POST /api/tasks`, `GET/PATCH/DELETE /api/tasks/:id` | Tasks; cancel active tasks and delete tasks. |
 | `POST /api/tasks/:id/runs`, `GET /api/tasks/:id/run`, `GET /api/execution/runs/:id` | Start a run and read real run state. |
 | `POST /api/execution/callback`, `GET /api/execution/config` | Workflow callback and provider config. |
 | `POST /api/execution/runner/context`, `POST /api/execution/runner/token` | Authenticated central workflow context and scoped target token. |

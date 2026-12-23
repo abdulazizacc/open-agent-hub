@@ -174,10 +174,6 @@ function isCancellableStatus(status) {
   return status === 'queued' || status === 'running' || status === 'needs_approval'
 }
 
-function isTerminalStatus(status) {
-  return status === 'failed' || status === 'completed' || status === 'cancelled'
-}
-
 export function createHubApp(options = {}) {
   if (!options.passwordHash) {
     throw new Error('HUB_PASSWORD_HASH is required to start the server.')
@@ -1595,13 +1591,6 @@ export function createHubApp(options = {}) {
       if (method === 'DELETE') {
         const task = getTask(db, taskId)
         if (!task) throw taskNotFound()
-        if (!isTerminalStatus(task.status)) {
-          throw new HttpError(
-            409,
-            'invalid_state',
-            'Only failed, completed, or cancelled tasks can be deleted.',
-          )
-        }
         deleteTaskRows(db, taskId)
         sendJson(res, 200, { ok: true })
         return

@@ -9,7 +9,6 @@ import {
   PROGRESS_STEPS,
   STATUS_META,
   isCancellable,
-  isTerminalStatus,
 } from '../lib/status'
 import { taskTitle } from '../lib/task'
 import { agentProvider } from '../providers/AgentProvider'
@@ -465,89 +464,87 @@ export default function TaskDetailPage() {
                 )}
               </section>
 
-              {!isCancellable(task.status) && !isTerminalStatus(task.status) ? null : (
-                <div className="agent-actions">
-                  {confirmAction === 'cancel' ? (
-                    <div
-                      className="inline-confirm"
-                      role="alertdialog"
-                      aria-label="Confirm cancelling the task"
-                    >
-                      <p>Cancel this task? This cannot be undone.</p>
-                      <div className="button-row">
-                        <button
-                          type="button"
-                          className="button danger"
-                          onClick={() => void handleCancel()}
-                          disabled={busy}
-                        >
-                          {pendingAction === 'cancel' ? 'Cancelling…' : 'Yes, cancel task'}
-                        </button>
-                        <button
-                          type="button"
-                          className="button secondary"
-                          onClick={() => setConfirmAction(null)}
-                          disabled={busy}
-                        >
-                          Keep task
-                        </button>
-                      </div>
+              <div className="agent-actions">
+                {confirmAction === 'cancel' ? (
+                  <div
+                    className="inline-confirm"
+                    role="alertdialog"
+                    aria-label="Confirm cancelling the task"
+                  >
+                    <p>Cancel this task? This cannot be undone.</p>
+                    <div className="button-row">
+                      <button
+                        type="button"
+                        className="button danger"
+                        onClick={() => void handleCancel()}
+                        disabled={busy}
+                      >
+                        {pendingAction === 'cancel' ? 'Cancelling…' : 'Yes, cancel task'}
+                      </button>
+                      <button
+                        type="button"
+                        className="button secondary"
+                        onClick={() => setConfirmAction(null)}
+                        disabled={busy}
+                      >
+                        Keep task
+                      </button>
                     </div>
-                  ) : isCancellable(task.status) ? (
-                    <button
-                      type="button"
-                      className="button danger"
-                      onClick={() => {
-                        setActionError(null)
-                        setConfirmAction('cancel')
-                      }}
-                      disabled={busy}
-                    >
-                      Cancel task
-                    </button>
-                  ) : null}
+                  </div>
+                ) : isCancellable(task.status) ? (
+                  <button
+                    type="button"
+                    className="button danger"
+                    onClick={() => {
+                      setActionError(null)
+                      setConfirmAction('cancel')
+                    }}
+                    disabled={busy}
+                  >
+                    Cancel task
+                  </button>
+                ) : null}
 
-                  {confirmAction === 'delete' ? (
-                    <div
-                      className="inline-confirm"
-                      role="alertdialog"
-                      aria-label="Confirm deleting the task"
-                    >
-                      <p>Delete this task from the hub? This cannot be undone.</p>
-                      <div className="button-row">
-                        <button
-                          type="button"
-                          className="button danger"
-                          onClick={() => void handleDelete()}
-                          disabled={busy}
-                        >
-                          {pendingAction === 'delete' ? 'Deleting…' : 'Delete task'}
-                        </button>
-                        <button
-                          type="button"
-                          className="button secondary"
-                          onClick={() => setConfirmAction(null)}
-                          disabled={busy}
-                        >
-                          Keep task
-                        </button>
-                      </div>
+                {confirmAction === 'delete' ? (
+                  <div
+                    className="inline-confirm"
+                    role="alertdialog"
+                    aria-label="Confirm deleting the task"
+                  >
+                    <p>Delete this task from the hub? This cannot be undone.</p>
+                    <div className="button-row">
+                      <button
+                        type="button"
+                        className="button danger"
+                        onClick={() => void handleDelete()}
+                        disabled={busy}
+                      >
+                        {pendingAction === 'delete' ? 'Deleting…' : 'Delete task'}
+                      </button>
+                      <button
+                        type="button"
+                        className="button secondary"
+                        onClick={() => setConfirmAction(null)}
+                        disabled={busy}
+                      >
+                        Keep task
+                      </button>
                     </div>
-                  ) : isTerminalStatus(task.status) ? (
-                    <button
-                      type="button"
-                      className="button ghost danger-text"
-                      onClick={() => {
-                        setActionError(null)
-                        setConfirmAction('delete')
-                      }}
-                      disabled={busy}
-                    >
-                      Delete task
-                    </button>
-                  ) : null}
-                </div>
-              )}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="button ghost danger-text"
+                    onClick={() => {
+                      setActionError(null)
+                      setConfirmAction('delete')
+                    }}
+                    disabled={busy}
+                  >
+                    Delete task
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </article>

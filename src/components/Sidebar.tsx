@@ -1,18 +1,24 @@
-import { Link, NavLink } from 'react-router-dom'
+import { useState } from 'react'
+import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom'
 import { appConfig } from '../config'
 import { STATUS_META } from '../lib/status'
 import { taskTitle } from '../lib/task'
 import { agentProvider } from '../providers/AgentProvider'
 import { useGitHubActionsConfigured } from '../providers/githubActions'
 import { useTaskStore } from '../store/TaskStore'
+import { useTheme, type ThemePreference } from '../store/ThemeContext'
 import {
   CloseIcon,
   FolderIcon,
   HomeIcon,
   KeyIcon,
   LogOutIcon,
+  MonitorIcon,
+  MoonIcon,
   PanelIcon,
   PlusIcon,
+  SunIcon,
+  TrashIcon,
 } from './Icons'
 
 interface SidebarProps {
@@ -24,6 +30,13 @@ interface SidebarProps {
   onSignOut(): void
 }
 
+const THEME_ORDER: readonly ThemePreference[] = ['light', 'dark', 'system']
+const THEME_LABELS: Record<ThemePreference, string> = {
+  light: 'Light',
+  dark: 'Dark',
+  system: 'System',
+}
+
 export function Sidebar({
   collapsed,
   mobileOpen,
@@ -32,14 +45,49 @@ export function Sidebar({
   onToggleCollapsed,
   onSignOut,
 }: SidebarProps) {
-  const { tasks, projects } = useTaskStore()
+  const { tasks, projects, deleteTask } = useTaskStore()
+  const { preference, setPreference } = useTheme()
+  const { pathname } = useLocation()
+  const navigate = useNavigate()
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null)
+  const [deletingId, setDeletingId] = useState<string | null>(null)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
   const providerConfigured = useGitHubActionsConfigured()
   const agentConfigured = providerConfigured && agentProvider.isConfigured()
   const sortedTasks = [...tasks].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
   const projectById = new Map(projects.map((project) => [project.id, project]))
+  const nextTheme = THEME_ORDER[(THEME_ORDER.indexOf(preference) + 1) % THEME_ORDER.length]
+  const themeIcon =
+    preference === 'light' ? (
+      <SunIcon />
+    ) : preference === 'dark' ? (
+      <MoonIcon />
+    ) : (
+      <MonitorIcon />
+    )
 
   const navClass = ({ isActive }: { isActive: boolean }) =>
     isActive ? 'sidebar-nav-link sidebar-nav-link-active' : 'sidebar-nav-link'
+
+  function cycleTheme() {
+    setPreference(nextTheme)
+  }
+
+  async function handleDeleteTask(taskId: string) {
+    setDeletingId(taskId)
+    setDeleteError(null)
+    try {
+      await deleteTask(taskId)
+      setPendingDeleteId(null)
+      if (pathname === `/tasks/${taskId}`) navigate('/')
+    } catch (caught) {
+      setDeleteError(
+        caught instanceof Error ? caught.message : 'The task could not be deleted.',
+      )
+    } finally {
+      setDeletingId(null)
+    }
+  }
 
   return (
     <aside
@@ -127,35 +175,86 @@ export function Sidebar({
             </h2>
             <span className="sidebar-count">{sortedTasks.length}</span>
           </div>
+          {deleteError ? (
+            <p className="sidebar-delete-error" role="alert">
+              {deleteError}
+            </p>
+          ) : null}
           {sortedTasks.length === 0 ? (
             <p className="sidebar-empty">No tasks yet. Start one above.</p>
           ) : (
             <ul className="sidebar-task-list">
               {sortedTasks.map((task) => {
                 const meta = STATUS_META[task.status]
+                const title = taskTitle(task)
+                const confirming = pendingDeleteId === task.id
+                const deleting = deletingId === task.id
                 return (
-                  <li key={task.id}>
-                    <NavLink
-                      to={`/tasks/${task.id}`}
-                      className={({ isActive }) =>
-                        isActive ? 'sidebar-task sidebar-task-active' : 'sidebar-task'
-                      }
-                      onClick={onCloseMobile}
-                      title={taskTitle(task)}
-                    >
-                      <span className="sidebar-task-title">{taskTitle(task)}</span>
-                      <span className="sidebar-task-meta">
-                        <span
-                          className={`status-dot status-dot-${meta.tone}`}
-                          aria-hidden="true"
-                        />
-                        <span>{meta.label}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="sidebar-task-project">
-                          {projectById.get(task.projectId)?.name ?? 'Unknown project'}
-                        </span>
-                      </span>
-                    </NavLink>
+                  <li key={task.id} className="sidebar-task-item">
+                    {confirming ? (
+                      <div
+                        className="sidebar-task-confirm"
+                        role="alertdialog"
+                        aria-label={`Delete task: ${title}`}
+                      >
+                        <p className="sidebar-task-confirm-title">Delete this task?</p>
+                        <p className="sidebar-task-confirm-name">{title}</p>
+                        <div className="sidebar-task-confirm-actions">
+                          <button
+                            type="button"
+                            className="button danger small"
+                            onClick={() => void handleDeleteTask(task.id)}
+                            disabled={deleting}
+                          >
+                            {deleting ? 'Deleting…' : 'Delete'}
+                          </button>
+                          <button
+                            type="button"
+                            className="button ghost small"
+                            onClick={() => setPendingDeleteId(null)}
+                            disabled={deleting}
+                          >
+                            Keep
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="sidebar-task-row">
+                        <NavLink
+                          to={`/tasks/${task.id}`}
+                          className={({ isActive }) =>
+                            isActive ? 'sidebar-task sidebar-task-active' : 'sidebar-task'
+                          }
+                          onClick={onCloseMobile}
+                          title={title}
+                        >
+                          <span className="sidebar-task-title">{title}</span>
+                          <span className="sidebar-task-meta">
+                            <span
+                              className={`status-dot status-dot-${meta.tone}`}
+                              aria-hidden="true"
+                            />
+                            <span>{meta.label}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="sidebar-task-project">
+                              {projectById.get(task.projectId)?.name ?? 'Unknown project'}
+                            </span>
+                          </span>
+                        </NavLink>
+                        <button
+                          type="button"
+                          className="sidebar-task-delete"
+                          aria-label={`Delete task: ${title}`}
+                          title="Delete task"
+                          onClick={() => {
+                            setDeleteError(null)
+                            setPendingDeleteId(task.id)
+                          }}
+                        >
+                          <TrashIcon width={16} height={16} />
+                        </button>
+                      </div>
+                    )}
                   </li>
                 )
               })}
@@ -211,6 +310,17 @@ export function Sidebar({
             </span>
           </span>
         </div>
+
+        <button
+          type="button"
+          className="sidebar-action"
+          onClick={cycleTheme}
+          aria-label={`Theme: ${THEME_LABELS[preference]}. Switch to ${THEME_LABELS[nextTheme]}.`}
+          title={`Theme: ${THEME_LABELS[preference]} · switch to ${THEME_LABELS[nextTheme]}`}
+        >
+          {themeIcon}
+          <span className="sidebar-label">Theme: {THEME_LABELS[preference]}</span>
+        </button>
 
         <button
           type="button"

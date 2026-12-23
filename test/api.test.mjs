@@ -409,8 +409,10 @@ test('enforces the registered-project allowlist and supports project/task CRUD',
     const deleteQueued = await client.request(`/api/tasks/${secondTask.id}`, {
       method: 'DELETE',
     })
-    assert.equal(deleteQueued.status, 409)
-    assert.equal(deleteQueued.body.error.code, 'invalid_state')
+    assert.equal(deleteQueued.status, 200)
+    assert.equal(deleteQueued.body.ok, true)
+    const deletedQueuedTaskGet = await client.request(`/api/tasks/${secondTask.id}`)
+    assert.equal(deletedQueuedTaskGet.status, 404)
 
     const deleteProjectInUse = await client.request(`/api/projects/${projectA.id}`, {
       method: 'DELETE',
@@ -425,16 +427,6 @@ test('enforces the registered-project allowlist and supports project/task CRUD',
     assert.equal(deleteCancelled.body.ok, true)
     const deletedTaskGet = await client.request(`/api/tasks/${task.id}`)
     assert.equal(deletedTaskGet.status, 404)
-
-    const cancelSecond = await client.request(`/api/tasks/${secondTask.id}`, {
-      method: 'PATCH',
-      body: { status: 'cancelled' },
-    })
-    assert.equal(cancelSecond.status, 200)
-    const deleteSecond = await client.request(`/api/tasks/${secondTask.id}`, {
-      method: 'DELETE',
-    })
-    assert.equal(deleteSecond.status, 200)
 
     const deleteProject = await client.request(`/api/projects/${projectA.id}`, {
       method: 'DELETE',

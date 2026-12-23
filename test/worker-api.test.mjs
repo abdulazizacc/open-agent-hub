@@ -341,8 +341,10 @@ test('Worker validates project and task input and enforces the registered projec
     const deleteQueued = await client.request(`/api/tasks/${secondTask.id}`, {
       method: 'DELETE',
     })
-    assert.equal(deleteQueued.status, 409)
-    assert.equal(deleteQueued.body.error.code, 'invalid_state')
+    assert.equal(deleteQueued.status, 200)
+    assert.equal(deleteQueued.body.ok, true)
+    const deletedQueuedTask = await client.request(`/api/tasks/${secondTask.id}`)
+    assert.equal(deletedQueuedTask.status, 404)
 
     const deleteProjectInUse = await client.request(`/api/projects/${project.id}`, {
       method: 'DELETE',
@@ -417,16 +419,6 @@ test('Worker validates project and task input and enforces the registered projec
       method: 'DELETE',
     })
     assert.equal(deleteRacedTask.status, 200)
-
-    const cancelSecond = await client.request(`/api/tasks/${secondTask.id}`, {
-      method: 'PATCH',
-      body: { status: 'cancelled' },
-    })
-    assert.equal(cancelSecond.status, 200)
-    const deleteSecond = await client.request(`/api/tasks/${secondTask.id}`, {
-      method: 'DELETE',
-    })
-    assert.equal(deleteSecond.status, 200)
 
     const listTasks = await client.request('/api/tasks')
     assert.equal(listTasks.body.tasks.length, 0)

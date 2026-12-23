@@ -11,7 +11,7 @@ import {
 import { useTaskStore } from '../store/TaskStore'
 
 export default function DashboardPage() {
-  const { tasks, projects } = useTaskStore()
+  const { tasks, projects, deleteTask } = useTaskStore()
   const recentTasks = [...tasks]
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, 6)
@@ -144,6 +144,7 @@ export default function DashboardPage() {
                 key={task.id}
                 task={task}
                 projectName={projectById.get(task.projectId)?.name ?? 'Unknown project'}
+                onDelete={deleteTask}
               />
             ))}
           </div>

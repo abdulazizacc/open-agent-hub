@@ -196,10 +196,6 @@ function isCancellableStatus(status) {
   return status === 'queued' || status === 'running' || status === 'needs_approval'
 }
 
-function isTerminalStatus(status) {
-  return status === 'failed' || status === 'completed' || status === 'cancelled'
-}
-
 function decodeSegment(value) {
   try {
     return decodeURIComponent(value)
@@ -1495,13 +1491,6 @@ async function handleApi(request, url, method, config) {
     if (method === 'DELETE') {
       const task = await getTask(db, taskId)
       if (!task) throw taskNotFound()
-      if (!isTerminalStatus(task.status)) {
-        throw new HttpError(
-          409,
-          'invalid_state',
-          'Only failed, completed, or cancelled tasks can be deleted.',
-        )
-      }
       await deleteTask(db, taskId)
       return jsonResponse(200, { ok: true })
     }
