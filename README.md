@@ -141,19 +141,23 @@ central-runner token endpoint returns only a short-lived repository-scoped token
      catalogs can change over time; refresh the picker or use a custom model id if one is retired.
      Enabled models with a valid saved credential participate in routing.
    - Adjust routing limits: maximum attempts (1–5), attempt timeout (30–3600 seconds), and whether
-     to fall back across enabled models that do not match the task's capability tags.
+     to fall back across enabled models that do not match the task's capability tags. Maximum
+     attempts times attempt timeout must stay within 140 minutes so the runner finishes before the
+     150-minute agent step ends and can report failures back to the hub.
    - Use **Test connection** with a pasted key to validate a provider key/model without revealing
      the key; configuration errors (invalid key, unavailable model) are reported separately from
      temporary provider failures (rate limits, timeouts, service errors).
    Task dispatch sends task and run identifiers plus the registered repository name. The workflow
    fetches the model plan and task details from the hub before checkout, then
-   tries each attempt within the timeout, falling back on rate limits, transient provider errors,
-   timeouts, unavailable models, and missing keys. Authentication, user-input, and agent errors stop
-   fallback immediately. Model switching happens only between complete attempts: each attempt is a
-   separate `opencode run --model ...` process, never a model change inside one in-flight request,
-   and the workspace is reset to the base commit before each retry so partial edits from a failed
-   model do not carry over. Selected model and attempt outcomes are reported back to the hub as
-   `modelRouting` in the callback.
+   tries each attempt within the timeout and inactivity limit, falling back on rate limits,
+   transient provider errors, timeouts, unavailable models, and missing keys. Authentication,
+   user-input, and agent errors stop fallback immediately. Model switching happens only between
+   complete attempts: each attempt is a separate `opencode run --model ...` process, never a model
+   change inside one in-flight request, and the workspace is reset to the base commit before each
+   retry so partial edits from a failed model do not carry over. Attempt output is forwarded to the
+   Actions log with provider keys redacted and is bounded to avoid log flooding; a redacted failure
+   excerpt is reported in the attempt detail and run error. Selected model and attempt outcomes are
+   reported back to the hub as `modelRouting` in the callback.
 6. Open a queued task (it starts automatically) or call `POST /api/tasks/:id/runs`. Dispatch sends
    only minimal inputs; callbacks are authenticated with the shared secret and replay-protected
    nonces. If a callback is missed, the hub reconciles status from the real GitHub Actions run.

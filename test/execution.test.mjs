@@ -509,6 +509,13 @@ test('the workflow validates a non-secret model plan and falls back across bound
   assert.match(workflow, /agent-error/)
   assert.match(workflow, /The model provider rejected the saved API key or its credits/)
   assert.match(workflow, /runUrl: `https:\/\/github\.com\/\$\{process\.env\.GITHUB_REPOSITORY\}/)
+  assert.match(workflow, /const MAX_TOTAL_ATTEMPT_SECONDS = 8400/)
+  assert.match(workflow, /INACTIVITY_TIMEOUT_MS/)
+  assert.match(workflow, /Open Agent Hub model plan/)
+  assert.match(workflow, /Only one model is eligible for this run/)
+  assert.match(workflow, /\[REDACTED\]/)
+  assert.match(workflow, /\[opencode\]/)
+  assert.match(workflow, /timeoutKind/)
 })
 
 test('startTaskRun reports a missing Actions permission clearly', async () => {
@@ -798,6 +805,7 @@ test('startTaskRun dispatches a priority and capability routing plan and records
           provider: 'openrouter',
           outcome: 'failed',
           reason: 'rate_limit',
+          detail: 'provider responded 429; last output: rate limited',
         },
         {
           modelId: 'google/gemini-3.8-flash',
@@ -811,7 +819,37 @@ test('startTaskRun dispatches a priority and capability routing plan and records
   const applied = await applyExecutionCallback(store, callbackPayload)
   assert.equal(applied.task.status, 'completed')
   assert.deepEqual(applied.task.modelRouting, callbackPayload.modelRouting)
+  assert.equal(
+    applied.task.modelRouting.attempts[0].detail,
+    'provider responded 429; last output: rate limited',
+  )
   assert.deepEqual(store.routingByRun.get(started.run.id), callbackPayload.modelRouting)
+
+  await assert.rejects(
+    applyExecutionCallback(store, {
+      taskId: task.id,
+      runId: started.run.id,
+      status: 'failed',
+      nonce: 'nonce-routing-invalid-detail',
+      modelRouting: {
+        selectedModel: null,
+        attempts: [
+          {
+            modelId: 'openrouter/deepseek/deepseek-v4.1-flash',
+            provider: 'openrouter',
+            outcome: 'failed',
+            reason: 'timeout',
+            detail: 'line one\nline two',
+          },
+        ],
+      },
+    }),
+    (error) => {
+      assert.ok(error instanceof ExecutionRunnerError)
+      assert.equal(error.code, 'invalid_callback')
+      return true
+    },
+  )
 
   await assert.rejects(
     applyExecutionCallback(store, {

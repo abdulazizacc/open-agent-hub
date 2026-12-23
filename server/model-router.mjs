@@ -23,6 +23,9 @@ export const MODEL_TAGS = Object.freeze([
 export const MAX_ATTEMPTS_LIMIT = 5
 export const MIN_ATTEMPT_TIMEOUT_SECONDS = 30
 export const MAX_ATTEMPT_TIMEOUT_SECONDS = 3600
+// Keep the total watchdog budget below the 150-minute agent step so the runner
+// can classify failures and report back before GitHub cancels the job.
+export const MAX_TOTAL_ATTEMPT_SECONDS = 8400
 
 export const DEFAULT_ROUTING = Object.freeze({
   maxAttempts: 3,
@@ -54,6 +57,14 @@ const RETRYABLE_ATTEMPT_REASONS = new Set([
 function clampInt(value, min, max, fallback) {
   if (!Number.isInteger(value)) return fallback
   return Math.min(max, Math.max(min, value))
+}
+
+export function isAttemptBudgetExceeded({ maxAttempts, attemptTimeoutSeconds }) {
+  return (
+    Number.isInteger(maxAttempts) &&
+    Number.isInteger(attemptTimeoutSeconds) &&
+    maxAttempts * attemptTimeoutSeconds > MAX_TOTAL_ATTEMPT_SECONDS
+  )
 }
 
 export function normalizeRouting(raw) {
@@ -226,8 +237,15 @@ export function buildRoutingPlan({
 
   const matching = candidates.filter((candidate) => candidate.matched)
   const others = settings.fallbackAcrossTags ? candidates.filter((candidate) => !candidate.matched) : []
+  // Older saved settings may predate the total-budget validation; cap the
+  // number of attempts at plan time so the run still fits the agent step.
+  const maxAttemptsForBudget = Math.max(
+    1,
+    Math.floor(MAX_TOTAL_ATTEMPT_SECONDS / settings.attemptTimeoutSeconds),
+  )
+  const effectiveMaxAttempts = Math.min(settings.maxAttempts, maxAttemptsForBudget)
 
-  const attempts = [...matching, ...others].slice(0, settings.maxAttempts).map((candidate) => ({
+  const attempts = [...matching, ...others].slice(0, effectiveMaxAttempts).map((candidate) => ({
     modelId: candidate.modelId,
     provider: candidate.provider,
     slot: candidate.slot,
@@ -258,7 +276,7 @@ export function buildRoutingPlan({
 
   return {
     taskTags,
-    maxAttempts: settings.maxAttempts,
+    maxAttempts: effectiveMaxAttempts,
     timeoutSeconds: settings.attemptTimeoutSeconds,
     attempts,
     diagnostics,

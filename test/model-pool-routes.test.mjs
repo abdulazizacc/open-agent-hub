@@ -535,6 +535,13 @@ test('model pool manages multiple models per provider and routing settings', asy
     assert.equal(routingDefault.body.routing.attemptTimeoutSeconds, 120)
     assert.ok(routingDefault.body.routing.updatedAt)
 
+    const overBudget = await client.request('/api/github/model-pool/routing', {
+      method: 'PUT',
+      body: { attemptTimeoutSeconds: 3600 },
+    })
+    assert.equal(overBudget.status, 422)
+    assert.match(overBudget.body.error.fields.attemptTimeoutSeconds, /140 minutes/)
+
     const routingPartial = await client.request('/api/github/model-pool/routing', {
       method: 'PUT',
       body: { maxAttempts: 2 },
@@ -552,6 +559,7 @@ test('model pool manages multiple models per provider and routing settings', asy
       { fallbackAcrossTags: 'yes' },
       { attemptTimeoutSeconds: 29 },
       { attemptTimeoutSeconds: 3601 },
+      { maxAttempts: 5, attemptTimeoutSeconds: 3600 },
       { extra: true },
       { apiKey: OPENROUTER_KEY },
     ]) {

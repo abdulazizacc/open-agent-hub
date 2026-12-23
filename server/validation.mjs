@@ -11,8 +11,10 @@ import {
 import {
   MAX_ATTEMPTS_LIMIT,
   MAX_ATTEMPT_TIMEOUT_SECONDS,
+  MAX_TOTAL_ATTEMPT_SECONDS,
   MIN_ATTEMPT_TIMEOUT_SECONDS,
   MODEL_TAGS,
+  isAttemptBudgetExceeded,
 } from './model-router.mjs'
 
 const GITHUB_REPOSITORY_PATTERN =
@@ -601,6 +603,14 @@ export function validateAgentRoutingBody(body) {
   }
   if (hasErrors(errors)) return { errors }
   return { values, errors: {} }
+}
+
+export function validateAgentRoutingBudget(routing) {
+  if (!isAttemptBudgetExceeded(routing)) return null
+  const maxMinutes = Math.floor(MAX_TOTAL_ATTEMPT_SECONDS / 60)
+  return {
+    attemptTimeoutSeconds: `Maximum attempts times attempt timeout must be at most ${maxMinutes} minutes so the run finishes before the workflow agent step times out.`,
+  }
 }
 
 export function isLegacyDemoRecord(value) {

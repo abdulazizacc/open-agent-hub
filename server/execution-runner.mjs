@@ -10,6 +10,7 @@ import {
   describeEmptyRoutingPlan,
   MAX_ATTEMPTS_LIMIT,
   MAX_ATTEMPT_TIMEOUT_SECONDS,
+  MAX_TOTAL_ATTEMPT_SECONDS,
   MIN_ATTEMPT_TIMEOUT_SECONDS,
 } from './model-router.mjs'
 import {
@@ -160,7 +161,7 @@ function validateModelRouting(routing) {
         `modelRouting attempt ${index} must be an object.`,
       )
     }
-    if (!hasOnlyAllowedKeys(attempt, ['modelId', 'provider', 'outcome', 'reason'])) {
+    if (!hasOnlyAllowedKeys(attempt, ['modelId', 'provider', 'outcome', 'reason', 'detail'])) {
       throw new ExecutionRunnerError(
         'invalid_callback',
         `modelRouting attempt ${index} contains an unsupported field.`,
@@ -194,6 +195,18 @@ function validateModelRouting(routing) {
       throw new ExecutionRunnerError(
         'invalid_callback',
         `modelRouting attempt ${index} has an invalid reason.`,
+      )
+    }
+    if (
+      attempt.detail !== undefined &&
+      (typeof attempt.detail !== 'string' ||
+        !attempt.detail.trim() ||
+        attempt.detail.length > 600 ||
+        /[\u0000-\u001f\u007f]/.test(attempt.detail))
+    ) {
+      throw new ExecutionRunnerError(
+        'invalid_callback',
+        `modelRouting attempt ${index} has an invalid detail.`,
       )
     }
   })
@@ -695,6 +708,9 @@ function validateStoredModelPlan(plan) {
     plan.timeoutSeconds < MIN_ATTEMPT_TIMEOUT_SECONDS ||
     plan.timeoutSeconds > MAX_ATTEMPT_TIMEOUT_SECONDS
   ) {
+    return null
+  }
+  if (plan.maxAttempts * plan.timeoutSeconds > MAX_TOTAL_ATTEMPT_SECONDS) {
     return null
   }
   const attempts = []

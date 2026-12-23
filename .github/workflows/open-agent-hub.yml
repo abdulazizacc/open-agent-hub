@@ -165,6 +165,7 @@ jobs:
             openrouter: /^openrouter\//,
             gemini: /^(google|gemini)\//,
           }
+          const MAX_TOTAL_ATTEMPT_SECONDS = 8400
           const isValidRepository = (value) => {
             if (typeof value !== 'string' || !REPOSITORY_PATTERN.test(value)) return false
             const parts = value.split('/')
@@ -253,6 +254,9 @@ jobs:
               plan.timeoutSeconds > 3600
             ) {
               fail('The model routing plan timeout is invalid.')
+            }
+            if (plan.maxAttempts * plan.timeoutSeconds > MAX_TOTAL_ATTEMPT_SECONDS) {
+              fail('The model routing plan exceeds the 140-minute total attempt budget.')
             }
             const normalized = plan.attempts.map((attempt, index) => {
               if (!isRecord(attempt)) fail(`Model plan attempt ${index + 1} is invalid.`)
@@ -580,6 +584,7 @@ jobs:
             process.exit(1)
           }
           const timeoutMs = plan.timeoutSeconds * 1000
+          const INACTIVITY_TIMEOUT_MS = Math.min(timeoutMs, 10 * 60 * 1000)
           const attempts = []
           const RETRYABLE = new Set(['rate_limit', 'transient', 'timeout', 'model_unavailable', 'missing_key'])
           const providerSecrets = {
@@ -656,6 +661,25 @@ jobs:
             execFileSync('git', ['reset', '--hard', baseSha], { stdio: 'inherit', env: baseEnv })
             execFileSync('git', ['clean', '-fd'], { stdio: 'inherit', env: baseEnv })
           }
+          const redactText = (text, secret) => {
+            let clean = String(text)
+            if (typeof secret === 'string' && secret.length >= 8) {
+              clean = clean.split(secret).join('[REDACTED]')
+            }
+            return clean
+              .replace(/oc_sk[-_][A-Za-z0-9_-]{8,}/g, '[REDACTED]')
+              .replace(/sk-(?:or-)?[A-Za-z0-9_-]{12,}/g, '[REDACTED]')
+              .replace(/AIza[0-9A-Za-z_-]{12,}/g, '[REDACTED]')
+              .replace(/gh[pousr]_[A-Za-z0-9]{20,}/g, '[REDACTED]')
+              .replace(/github_pat_[A-Za-z0-9_]{20,}/g, '[REDACTED]')
+          }
+          const formatExcerpt = (value) => {
+            const clean = String(value || '')
+              .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim()
+            return clean.length > 400 ? `...${clean.slice(-400)}` : clean
+          }
           const classify = (text, timedOut, code) => {
             if (timedOut || code === 124) return 'timeout'
             if (/(invalid[_ ]?api[_ ]?key|api key (?:not valid|is invalid|was rejected)|incorrect api key|authentication[_ ]?error|authentication failed|unauthori[sz]ed|\b401\b|\b403\b|insufficient[_ ]?(?:credits|quota)|insufficient balance|billing)/i.test(text)) return 'authentication'
@@ -676,6 +700,39 @@ jobs:
               const childEnv = { ...baseEnv }
               for (const name of secret.names) childEnv[name] = apiKey
               console.log(`::notice title=Open Agent Hub model attempt ${index + 1}::Trying ${attempt.modelId}${attempt.reason ? ` (${attempt.reason})` : ''}.`)
+              const forwarder = (() => {
+                let buffer = ''
+                let remaining = 256 * 1024
+                const emit = (line) => {
+                  if (remaining <= 0) return
+                  const clean = redactText(line, apiKey).replace(
+                    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g,
+                    '',
+                  )
+                  const bounded = clean.slice(0, remaining)
+                  remaining -= bounded.length
+                  process.stdout.write(`[opencode] ${bounded}\n`)
+                  if (remaining <= 0) {
+                    process.stdout.write('[opencode] Output truncated after 256 KiB.\n')
+                  }
+                }
+                return {
+                  push(chunk) {
+                    buffer += chunk
+                    const parts = buffer.split(/\r?\n/)
+                    buffer = parts.pop() ?? ''
+                    for (const part of parts) emit(part)
+                    if (buffer.length > 8192) {
+                      emit(buffer.slice(0, 8192))
+                      buffer = buffer.slice(8192)
+                    }
+                  },
+                  flush() {
+                    if (buffer) emit(buffer)
+                    buffer = ''
+                  },
+                }
+              })()
               const child = spawn(
                 'opencode',
                 ['run', '--standalone', '--auto', '--model', attempt.modelId, '--', prompt],
@@ -686,40 +743,96 @@ jobs:
                 },
               )
               let output = ''
-              const append = (chunk) => {
-                const text = chunk.toString()
-                // Agent output is untrusted and may echo a provider key or
-                // repository secret. Keep only a bounded tail for classification.
-                output = (output + text).slice(-65536)
-              }
-              child.stdout.on('data', append)
-              child.stderr.on('data', append)
               let timedOut = false
+              let timeoutKind = ''
               let killTimer = null
-              const timer = setTimeout(() => {
+              let inactivityTimer = null
+              let timer = null
+              let finished = false
+              const clearTimers = () => {
+                if (timer) clearTimeout(timer)
+                if (inactivityTimer) clearTimeout(inactivityTimer)
+                if (killTimer) clearTimeout(killTimer)
+              }
+              const killChild = (kind) => {
+                if (timedOut) return
                 timedOut = true
+                timeoutKind = kind
                 try {
-                  if (process.platform === 'win32') child.kill('SIGTERM')
-                  else process.kill(-child.pid, 'SIGTERM')
+                  if (child.pid) {
+                    if (process.platform === 'win32') child.kill('SIGTERM')
+                    else process.kill(-child.pid, 'SIGTERM')
+                  }
                 } catch {}
                 killTimer = setTimeout(() => {
                   try {
+                    if (!child.pid) return
                     if (process.platform === 'win32') child.kill('SIGKILL')
                     else process.kill(-child.pid, 'SIGKILL')
                   } catch {}
                 }, 10000)
-              }, timeoutMs)
+              }
+              const noteActivity = () => {
+                if (timedOut) return
+                if (inactivityTimer) clearTimeout(inactivityTimer)
+                inactivityTimer = setTimeout(() => killChild('inactivity'), INACTIVITY_TIMEOUT_MS)
+              }
+              const append = (chunk) => {
+                const text = chunk.toString()
+                // Agent output is untrusted and may echo a provider key or
+                // repository secret. Keep only a bounded tail for classification
+                // and forward a redacted, bounded copy for progress visibility.
+                output = (output + text).slice(-65536)
+                forwarder.push(text)
+                noteActivity()
+              }
+              child.stdout.on('data', append)
+              child.stderr.on('data', append)
+              timer = setTimeout(() => killChild('timeout'), timeoutMs)
+              noteActivity()
+              const finish = (result) => {
+                if (finished) return
+                finished = true
+                clearTimers()
+                forwarder.flush()
+                const finalOutput = typeof result.output === 'string' ? result.output : output
+                resolve({
+                  ...result,
+                  output: finalOutput,
+                  excerpt: formatExcerpt(redactText(finalOutput, apiKey)),
+                  timeoutKind,
+                  timedOut,
+                })
+              }
               child.on('error', (error) => {
-                clearTimeout(timer)
-                if (killTimer) clearTimeout(killTimer)
-                resolve({ ok: false, output: `${output}\n${error.message}`, code: 127, timedOut })
+                finish({
+                  ok: false,
+                  output: `${output}\n${error.message}`,
+                  code: 127,
+                })
               })
               child.on('close', (code) => {
-                clearTimeout(timer)
-                if (killTimer) clearTimeout(killTimer)
-                resolve({ ok: code === 0 && !timedOut, output, code: code ?? 1, timedOut })
+                finish({
+                  ok: code === 0 && !timedOut,
+                  output,
+                  code: code ?? 1,
+                })
               })
             })
+          const planSummary = plan.attempts
+            .map(
+              (attempt, index) =>
+                `${index + 1}. ${attempt.modelId} (${attempt.provider} slot ${attempt.slot}${attempt.reason ? `, ${attempt.reason}` : ''})`,
+            )
+            .join('; ')
+          console.log(
+            `::notice title=Open Agent Hub model plan::${plan.attempts.length} attempt(s), timeout ${plan.timeoutSeconds}s per attempt, inactivity limit ${Math.round(INACTIVITY_TIMEOUT_MS / 1000)}s: ${planSummary}.`,
+          )
+          if (plan.attempts.length === 1) {
+            console.log(
+              '::warning title=Open Agent Hub model plan::Only one model is eligible for this run; a timeout or provider failure will fail the task without fallback. Add another enabled model or raise maximum attempts.',
+            )
+          }
           ;(async () => {
             for (let index = 0; index < plan.attempts.length; index += 1) {
               const attempt = plan.attempts[index]
@@ -762,11 +875,28 @@ jobs:
                 return
               }
               const reason = classify(result.output, result.timedOut, result.code)
+              const excerpt = formatExcerpt(result.excerpt)
+              const timeoutNote = result.timedOut
+                ? result.timeoutKind === 'inactivity'
+                  ? `no output for ${Math.round(INACTIVITY_TIMEOUT_MS / 1000)}s`
+                  : `attempt exceeded ${plan.timeoutSeconds}s`
+                : ''
+              const detail = [
+                timeoutNote,
+                excerpt
+                  ? `last output: ${excerpt}`
+                  : result.timedOut
+                    ? 'no output captured'
+                    : '',
+              ]
+                .filter(Boolean)
+                .join('; ')
               attempts.push({
                 modelId: attempt.modelId,
                 provider: attempt.provider,
                 outcome: 'failed',
                 reason,
+                ...(detail ? { detail } : {}),
               })
               writeAttempts()
               if (RETRYABLE.has(reason) && index < plan.attempts.length - 1) {
@@ -779,26 +909,29 @@ jobs:
                   return
                 }
                 console.log(
-                  `::warning title=Open Agent Hub model fallback::${attempt.modelId} failed (${reason}); trying the next configured model.`,
+                  `::warning title=Open Agent Hub model fallback::${attempt.modelId} failed (${reason}${detail ? `: ${detail}` : ''}); trying the next configured model.`,
                 )
                 continue
               }
               if (RETRYABLE.has(reason)) {
                 const summary = attempts.map((entry) => `${entry.modelId} (${entry.reason})`).join('; ')
-                failState(`All configured model attempts failed: ${summary}.`)
+                failState(
+                  `All configured model attempts failed: ${summary}.${detail ? ` Last attempt: ${detail}.` : ''}`,
+                )
                 return
               }
+              const suffix = detail ? ` Last attempt: ${detail}.` : ''
               if (reason === 'authentication') {
                 failState(
-                  `The model provider rejected the saved API key or its credits for '${attempt.modelId}'. Save a valid API key in Open Agent Hub.`,
+                  `The model provider rejected the saved API key or its credits for '${attempt.modelId}'. Save a valid API key in Open Agent Hub.${suffix}`,
                 )
               } else if (reason === 'user_input') {
                 failState(
-                  `The model '${attempt.modelId}' rejected the task input. Fix the request or task prompt and retry.`,
+                  `The model '${attempt.modelId}' rejected the task input. Fix the request or task prompt and retry.${suffix}`,
                 )
               } else {
                 failState(
-                  `The agent run failed with model '${attempt.modelId}'. Open the Actions run logs for details.`,
+                  `The agent run failed with model '${attempt.modelId}'. Open the Actions run logs for details.${suffix}`,
                 )
               }
               return
@@ -1424,6 +1557,9 @@ jobs:
                       /^[A-Za-z0-9_.:-]{1,80}$/.test(entry.reason)
                         ? { reason: entry.reason }
                         : {}),
+                      ...(typeof entry.detail === 'string' && entry.detail.trim()
+                        ? { detail: sanitizeText(entry.detail).slice(0, 600) }
+                        : {}),
                     })),
                 }
                 modelRouting.attempts.forEach((attempt, index) => {
@@ -1437,7 +1573,7 @@ jobs:
                     addLog(
                       `model_attempt_${index}`,
                       index === modelRouting.attempts.length - 1 ? 'error' : 'warning',
-                      `Model ${attempt.modelId} attempt ${index + 1} failed (${attempt.reason || 'agent_error'}).`,
+                      `Model ${attempt.modelId} attempt ${index + 1} failed (${attempt.reason || 'agent_error'})${attempt.detail ? `: ${attempt.detail}` : ''}.`,
                     )
                   }
                 })

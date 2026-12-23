@@ -78,6 +78,7 @@ import {
   isRecord,
   validateAgentModelBody,
   validateAgentRoutingBody,
+  validateAgentRoutingBudget,
   validateModelCredentialBody,
   validateModelKeyBody,
   validateModelTestBody,
@@ -1320,6 +1321,10 @@ export function createHubApp(options = {}) {
           throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', errors)
         }
         const merged = mergeAgentRouting(getAgentRouting(db), values)
+        const budgetErrors = validateAgentRoutingBudget(merged)
+        if (budgetErrors) {
+          throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', budgetErrors)
+        }
         const saved = setAgentRouting(db, merged, new Date(now()).toISOString())
         sendJson(res, 200, { routing: publicAgentRouting(saved) })
         return

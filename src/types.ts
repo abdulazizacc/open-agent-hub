@@ -279,6 +279,7 @@ export interface TaskRoutingAttempt {
   provider: string
   outcome: 'succeeded' | 'failed' | 'skipped' | 'planned'
   reason?: string
+  detail?: string
 }
 
 export interface TaskModelRouting {

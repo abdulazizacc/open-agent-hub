@@ -77,6 +77,7 @@ function TaskModelRouting({ task }: { task: Task }) {
             {attempt.reason ? (
               <span className="muted small">{reasonLabel(attempt.reason)}</span>
             ) : null}
+            {attempt.detail ? <span className="muted small">{attempt.detail}</span> : null}
           </li>
         ))}
       </ol>

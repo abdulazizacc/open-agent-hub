@@ -78,6 +78,7 @@ import {
   isRecord,
   validateAgentModelBody,
   validateAgentRoutingBody,
+  validateAgentRoutingBudget,
   validateModelCredentialBody,
   validateModelKeyBody,
   validateModelTestBody,
@@ -1285,6 +1286,10 @@ async function handleApi(request, url, method, config) {
         throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', errors)
       }
       const merged = mergeAgentRouting(await getAgentRouting(db), values)
+      const budgetErrors = validateAgentRoutingBudget(merged)
+      if (budgetErrors) {
+        throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', budgetErrors)
+      }
       const saved = await setAgentRouting(db, merged, new Date(now()).toISOString())
       return jsonResponse(200, { routing: publicAgentRouting(saved) })
     }

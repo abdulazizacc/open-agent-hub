@@ -3,10 +3,12 @@ import test from 'node:test'
 import {
   DEFAULT_ROUTING,
   MAX_ATTEMPTS_LIMIT,
+  MAX_TOTAL_ATTEMPT_SECONDS,
   buildRoutingPlan,
   classifyProviderFailure,
   deriveTaskTags,
   describeEmptyRoutingPlan,
+  isAttemptBudgetExceeded,
   isRetryableAttemptReason,
   normalizeRouting,
   runModelPlan,
@@ -61,6 +63,28 @@ test('normalizeRouting clamps settings to bounded defaults', () => {
     },
   )
   assert.equal(normalizeRouting({ maxAttempts: 'three' }).maxAttempts, DEFAULT_ROUTING.maxAttempts)
+})
+
+test('buildRoutingPlan caps attempts to stay within the total attempt budget', () => {
+  const plan = buildRoutingPlan({
+    prompt: 'Implement the feature and add tests',
+    credentials: CREDENTIALS,
+    routing: { maxAttempts: 5, fallbackAcrossTags: true, attemptTimeoutSeconds: 3600 },
+    models: Array.from({ length: 5 }, (_, index) =>
+      model({
+        modelId: `openrouter/budget/model-${index + 1}`,
+        displayName: `Budget ${index + 1}`,
+        priority: index + 1,
+        tags: ['coding'],
+      }),
+    ),
+  })
+  assert.equal(Math.floor(MAX_TOTAL_ATTEMPT_SECONDS / 3600), 2)
+  assert.equal(plan.maxAttempts, 2)
+  assert.equal(plan.attempts.length, 2)
+  assert.ok(plan.maxAttempts * plan.timeoutSeconds <= MAX_TOTAL_ATTEMPT_SECONDS)
+  assert.equal(isAttemptBudgetExceeded({ maxAttempts: 5, attemptTimeoutSeconds: 3600 }), true)
+  assert.equal(isAttemptBudgetExceeded({ maxAttempts: 2, attemptTimeoutSeconds: 1800 }), false)
 })
 
 test('buildRoutingPlan orders enabled models by capability tags and priority within limits', () => {

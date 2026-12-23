@@ -13,6 +13,7 @@ import type {
 import { Notice } from './StateViews'
 
 const CAPABILITY_TAGS = ['general', 'coding', 'planning', 'fast', 'simple', 'review', 'docs'] as const
+const MAX_TOTAL_ATTEMPT_SECONDS = 8400
 
 interface CredentialFormState {
   provider: string
@@ -597,6 +598,13 @@ export function ModelKeyPanel() {
     }
     if (!Number.isInteger(timeout) || timeout < 30 || timeout > 3600) {
       nextErrors.attemptTimeoutSeconds = 'Choose a timeout between 30 and 3600 seconds.'
+    }
+    if (
+      !nextErrors.maxAttempts &&
+      !nextErrors.attemptTimeoutSeconds &&
+      maxAttempts * timeout > MAX_TOTAL_ATTEMPT_SECONDS
+    ) {
+      nextErrors.attemptTimeoutSeconds = 'Maximum attempts times attempt timeout must be at most 140 minutes.'
     }
     if (Object.keys(nextErrors).length > 0) {
       setRoutingErrors(nextErrors)
@@ -1262,7 +1270,10 @@ export function ModelKeyPanel() {
                     disabled={savingRouting || loading}
                     aria-invalid={Boolean(routingErrors.attemptTimeoutSeconds)}
                   />
-                  <p className="hint">Timed-out attempts fall back to the next model.</p>
+                  <p className="hint">
+                    Idle or timed-out attempts fall back to the next model. Attempts × timeout must
+                    stay within 140 minutes.
+                  </p>
                   {routingErrors.attemptTimeoutSeconds ? (
                     <p className="field-error">{routingErrors.attemptTimeoutSeconds}</p>
                   ) : null}
