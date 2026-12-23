@@ -41,12 +41,11 @@ const PROVIDER_DEFINITIONS = [
     modelPrefixes: ['openrouter'],
     // Curated zero-price chat/tool models verified against
     // https://openrouter.ai/api/v1/models (pricing.prompt = 0 and
-    // pricing.completion = 0, tools supported). Users can still enter any
-    // valid OpenRouter model id manually when they want a different model.
+    // pricing.completion = 0, tools supported) and models.dev (not deprecated).
+    // Users can still enter any valid OpenRouter model id manually when they
+    // want a different model.
     freeModels: [
-      'openrouter/z-ai/glm-5.3:free',
       'openrouter/nvidia/nemotron-3.5-lightning:free',
-      'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
       'openrouter/google/gemma-4-31b-it:free',
       'openrouter/prime-intellect/intellect-4:free',
       'openrouter/recursive/flint-v1.1:free',
