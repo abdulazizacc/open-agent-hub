@@ -34,6 +34,7 @@ Keep layers separated; the UI never reaches storage directly:
 ## Rules
 
 - Never commit secrets: `.env`, `.dev.vars`, `data/`, `backups/`, `.wrangler/`.
+- Before committing or pushing, remove local generated output and state from every project in the repository, including mobile projects. This covers web/build output (`dist/`, `build/`, `coverage/`, `playwright-report/`, `test-results/`), Flutter/Dart output (`.dart_tool/`, `.flutter-plugins*`), Android/Gradle output (`.gradle/`, module `build/` directories, APK/AAB files), iOS/Xcode output (`DerivedData/`, `Pods/`, `.symlinks/`, generated archives), and local tool state such as `.wrangler/`, plus backups. Keep generated output ignored and stage only intended source/configuration files. Never force-add generated output or secrets.
 - Use clear, meaningful commit and pull request titles that describe the actual change. Prefer concise conventional commit prefixes (such as `fix:`, `feat:`, `docs:`, or `chore:`) when they fit; avoid vague titles like `updates`, `changes`, or `fix stuff`.
 - Pull request titles must name the user-visible or technical outcome. Keep commit subjects focused on the change in that commit, and do not claim work that was not done.
 - Secrets (`HUB_PASSWORD_HASH`, `HUB_GITHUB_CLIENT_SECRET`, `HUB_GITHUB_APP_PRIVATE_KEY`, `HUB_EXECUTION_CALLBACK_SECRET`) go in `.env`, `.dev.vars`, or `npx wrangler secret put`. Never in code, `VITE_*`, or `wrangler.jsonc` vars.
@@ -43,7 +44,8 @@ Keep layers separated; the UI never reaches storage directly:
 
 ## Verify changes
 
-After code changes: `npm run typecheck && npm test`. For worker changes: `npm run build && npm run test:worker`.
+- Before marking a task complete, compile or build the actual deliverable the agent is working on (for example, the changed app, package, or mobile target), and fix any compilation/build errors. Do not treat an unrelated or generic repository check as proof that the deliverable builds. Use the project's configured command and tool versions.
+- After code changes: `npm run typecheck && npm test`. For worker changes: `npm run build && npm run test:worker`.
 
 ## Strict Guidelines for Flutter & Android Development
 
