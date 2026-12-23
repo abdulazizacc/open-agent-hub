@@ -580,7 +580,17 @@ jobs:
           let baseSha
           try {
             plan = JSON.parse(fs.readFileSync(path.join(stateDir, 'model-plan.json'), 'utf8'))
-            prompt = fs.readFileSync(path.join(stateDir, 'prompt.txt'), 'utf8')
+            const taskPrompt = fs.readFileSync(path.join(stateDir, 'prompt.txt'), 'utf8')
+            prompt = [
+              'Mandatory completion requirements:',
+              '- Work on the requested deliverable in this target repository.',
+              '- Before reporting completion, run the project command that compiles or builds the actual deliverable you changed (for example, the relevant Flutter Android/iOS target, app, or package).',
+              '- Fix build or compilation errors you encounter. Do not treat checks for an unrelated project or target as proof that this deliverable builds.',
+              '- In your final report, state the exact build command and whether it passed. If you cannot run it, state that clearly and do not claim the deliverable was verified.',
+              '',
+              'Task:',
+              taskPrompt,
+            ].join('\n')
             baseSha = fs.readFileSync(path.join(stateDir, 'base-sha'), 'utf8').trim()
           } catch {
             try {
