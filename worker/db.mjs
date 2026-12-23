@@ -1053,6 +1053,84 @@ export async function getExecutionRunPlan(db, runId) {
   }
 }
 
+function toModelHealth(row) {
+  return {
+    provider: row.provider,
+    modelId: row.model_id,
+    slot: row.slot,
+    successes: row.successes,
+    failures: row.failures,
+    consecutiveFailures: row.consecutive_failures,
+    lastOutcome: row.last_outcome ?? null,
+    lastReason: row.last_reason ?? null,
+    lastFailureAt: row.last_failure_at ?? null,
+    cooldownUntil: row.cooldown_until ?? null,
+    updatedAt: row.updated_at,
+  }
+}
+
+export async function listModelHealth(db) {
+  const { results } = await db
+    .prepare('SELECT * FROM model_health ORDER BY provider ASC, model_id ASC, slot ASC')
+    .all()
+  return (results ?? []).map(toModelHealth)
+}
+
+export async function getModelHealth(db, { provider, modelId, slot }) {
+  const row = await db
+    .prepare('SELECT * FROM model_health WHERE provider = ? AND model_id = ? AND slot = ?')
+    .bind(provider, modelId, slot)
+    .first()
+  return row ? toModelHealth(row) : null
+}
+
+export async function saveModelHealth(db, record) {
+  const normalized = toModelHealth({
+    provider: record.provider,
+    model_id: record.modelId,
+    slot: record.slot,
+    successes: record.successes ?? 0,
+    failures: record.failures ?? 0,
+    consecutive_failures: record.consecutiveFailures ?? 0,
+    last_outcome: record.lastOutcome ?? null,
+    last_reason: record.lastReason ?? null,
+    last_failure_at: record.lastFailureAt ?? null,
+    cooldown_until: record.cooldownUntil ?? null,
+    updated_at: record.updatedAt ?? new Date().toISOString(),
+  })
+  await db
+    .prepare(
+      `INSERT INTO model_health (
+         provider, model_id, slot, successes, failures, consecutive_failures,
+         last_outcome, last_reason, last_failure_at, cooldown_until, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(provider, model_id, slot) DO UPDATE SET
+         successes = excluded.successes,
+         failures = excluded.failures,
+         consecutive_failures = excluded.consecutive_failures,
+         last_outcome = excluded.last_outcome,
+         last_reason = excluded.last_reason,
+         last_failure_at = excluded.last_failure_at,
+         cooldown_until = excluded.cooldown_until,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(
+      normalized.provider,
+      normalized.modelId,
+      normalized.slot,
+      normalized.successes,
+      normalized.failures,
+      normalized.consecutiveFailures,
+      normalized.lastOutcome,
+      normalized.lastReason,
+      normalized.lastFailureAt,
+      normalized.cooldownUntil,
+      normalized.updatedAt,
+    )
+    .run()
+  return normalized
+}
+
 export function createExecutionStore(db) {
   return {
     async getAgentConfig() {
@@ -1066,6 +1144,15 @@ export function createExecutionStore(db) {
     },
     async listModelCredentials() {
       return listModelCredentials(db)
+    },
+    async listModelHealth() {
+      return listModelHealth(db)
+    },
+    async getModelHealth(identity) {
+      return getModelHealth(db, identity)
+    },
+    async saveModelHealth(record) {
+      return saveModelHealth(db, record)
     },
     async setExecutionRunRouting(runId, routing) {
       await setExecutionRunRouting(db, runId, routing)

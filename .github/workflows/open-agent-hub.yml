@@ -291,6 +291,7 @@ jobs:
             })
             const modelPlan = {
               attempts: normalized.slice(0, plan.maxAttempts),
+              maxAttempts: plan.maxAttempts,
               timeoutSeconds: plan.timeoutSeconds,
             }
             writeState('model-plan.json', JSON.stringify(modelPlan))
@@ -524,6 +525,13 @@ jobs:
         timeout-minutes: 150
         env:
           STATE_DIR: ${{ runner.temp }}/open-agent-hub
+          HUB_URL: ${{ vars.OPEN_AGENT_HUB_URL }}
+          RUNNER_SECRET: ${{ secrets.OPEN_AGENT_HUB_RUNNER_SECRET }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          TASK_ID: ${{ inputs.task_id }}
+          RUN_ID: ${{ inputs.run_id }}
+          TARGET_REPO: ${{ inputs.target_repository }}
           OPEN_AGENT_HUB_OPENCODE_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY }}
           OPEN_AGENT_HUB_OPENCODE_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY_2 }}
           OPEN_AGENT_HUB_OPENCODE_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY_3 }}
@@ -572,6 +580,10 @@ jobs:
             !plan ||
             !Array.isArray(plan.attempts) ||
             !Number.isInteger(plan.timeoutSeconds) ||
+            !Number.isInteger(plan.maxAttempts) ||
+            plan.maxAttempts < 1 ||
+            plan.maxAttempts > 5 ||
+            plan.maxAttempts > plan.attempts.length ||
             !/^[0-9a-f]{40,64}$/i.test(baseSha)
           ) {
             try {
@@ -584,6 +596,7 @@ jobs:
             process.exit(1)
           }
           const timeoutMs = plan.timeoutSeconds * 1000
+          const maxAttempts = plan.maxAttempts
           const INACTIVITY_TIMEOUT_MS = Math.min(timeoutMs, 10 * 60 * 1000)
           const attempts = []
           const RETRYABLE = new Set(['rate_limit', 'transient', 'timeout', 'model_unavailable', 'missing_key'])
@@ -626,6 +639,9 @@ jobs:
             'CF_ACCESS_CLIENT_SECRET',
             'HUB_URL',
             'STATE_DIR',
+            'TASK_ID',
+            'RUN_ID',
+            'TARGET_REPO',
             'GITHUB_ENV',
             'GITHUB_OUTPUT',
             'GITHUB_PATH',
@@ -688,6 +704,100 @@ jobs:
             if (/(service unavailable|overloaded|temporarily unavailable|try again later|backend error|internal server error|\b500\b|\b502\b|\b503\b|\b504\b|timed? ?out|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|socket hang up|network error|fetch failed)/i.test(text)) return 'transient'
             if (/(context length|maximum context|context window|too many tokens|bad request|\b400\b|invalid (?:request|argument|input)|validation failed)/i.test(text)) return 'user_input'
             return 'agent_error'
+          }
+          const HUB_BASE_URL = (process.env.HUB_URL || '').replace(/\/+$/, '')
+          const RUNNER_SECRET = process.env.RUNNER_SECRET || ''
+          const CF_ACCESS_CLIENT_ID = process.env.CF_ACCESS_CLIENT_ID || ''
+          const CF_ACCESS_CLIENT_SECRET = process.env.CF_ACCESS_CLIENT_SECRET || ''
+          const TASK_ID = process.env.TASK_ID || ''
+          const RUN_ID = process.env.RUN_ID || ''
+          const TARGET_REPO = process.env.TARGET_REPO || ''
+          const NEXT_ATTEMPT_PREFIXES = {
+            opencode: /^opencode\//,
+            openrouter: /^openrouter\//,
+            gemini: /^(google|gemini)\//,
+          }
+          const parseNextAttempt = (value) => {
+            if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+            const { modelId, provider, slot, displayName, reason } = value
+            if (
+              typeof modelId !== 'string' ||
+              !/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,219}$/.test(modelId)
+            ) {
+              return null
+            }
+            if (provider !== 'opencode' && provider !== 'openrouter' && provider !== 'gemini') {
+              return null
+            }
+            if (!Number.isInteger(slot) || slot < 1 || slot > 3) return null
+            if (!NEXT_ATTEMPT_PREFIXES[provider].test(modelId)) return null
+            if (typeof displayName !== 'string' || typeof reason !== 'string') return null
+            return {
+              modelId,
+              provider,
+              slot,
+              displayName: displayName.slice(0, 120),
+              reason: reason.slice(0, 120),
+            }
+          }
+          // Ask the hub which model should run next. Provider keys stay in this
+          // job: only model ids, slot numbers, and failure metadata are reported.
+          const requestNextAttempt = async (entry, attemptedCount) => {
+            if (
+              !HUB_BASE_URL ||
+              !RUNNER_SECRET ||
+              !TASK_ID ||
+              !RUN_ID ||
+              !TARGET_REPO
+            ) {
+              return { kind: 'fallback' }
+            }
+            const headers = {
+              'Content-Type': 'application/json',
+              'x-execution-runner-secret': RUNNER_SECRET,
+            }
+            if (CF_ACCESS_CLIENT_ID) headers['CF-Access-Client-Id'] = CF_ACCESS_CLIENT_ID
+            if (CF_ACCESS_CLIENT_SECRET) {
+              headers['CF-Access-Client-Secret'] = CF_ACCESS_CLIENT_SECRET
+            }
+            try {
+              const response = await fetch(`${HUB_BASE_URL}/api/execution/runner/next-attempt`, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                  taskId: TASK_ID,
+                  runId: RUN_ID,
+                  targetRepository: TARGET_REPO,
+                  attemptedCount,
+                  attempt: {
+                    modelId: entry.modelId,
+                    provider: entry.provider,
+                    slot: entry.slot,
+                    outcome: 'failed',
+                    reason: entry.reason,
+                    ...(typeof entry.detail === 'string' && entry.detail
+                      ? { detail: entry.detail.slice(0, 600) }
+                      : {}),
+                  },
+                }),
+                signal: AbortSignal.timeout(30000),
+              })
+              if (!response.ok) return { kind: 'fallback' }
+              const data = await response.json()
+              if (!data || typeof data !== 'object' || Array.isArray(data)) {
+                return { kind: 'fallback' }
+              }
+              if (data.done === true) {
+                return { kind: 'done', reason: typeof data.reason === 'string' ? data.reason : 'done' }
+              }
+              const next = parseNextAttempt(data.attempt)
+              if (!next) return { kind: 'fallback' }
+              return { kind: 'attempt', attempt: next }
+            } catch {
+              // Dynamic routing is best effort; the precomputed plan remains a
+              // safe fallback when the hub cannot be reached.
+              return { kind: 'fallback' }
+            }
           }
           const runAttempt = (attempt, index) =>
             new Promise((resolve) => {
@@ -834,22 +944,62 @@ jobs:
             )
           }
           ;(async () => {
-            for (let index = 0; index < plan.attempts.length; index += 1) {
-              const attempt = plan.attempts[index]
+            let attempt = plan.attempts[0]
+            const pickFallbackAttempt = () => {
+              const used = new Set(
+                attempts.map((entry) => `${entry.provider}|${entry.modelId}`),
+              )
+              for (let index = attempts.length; index < plan.attempts.length; index += 1) {
+                const candidate = plan.attempts[index]
+                if (!used.has(`${candidate.provider}|${candidate.modelId}`)) return candidate
+              }
+              return null
+            }
+            const failForReason = (attempt, reason, detail) => {
+              const suffix = detail ? ` Last attempt: ${detail}.` : ''
+              if (reason === 'authentication') {
+                failState(
+                  `The model provider rejected the saved API key or its credits for '${attempt.modelId}'. Save a valid API key in Open Agent Hub.${suffix}`,
+                )
+              } else if (reason === 'user_input') {
+                failState(
+                  `The model '${attempt.modelId}' rejected the task input. Fix the request or task prompt and retry.${suffix}`,
+                )
+              } else {
+                failState(
+                  `The agent run failed with model '${attempt.modelId}'. Open the Actions run logs for details.${suffix}`,
+                )
+              }
+            }
+            while (attempt) {
+              const index = attempts.length
               const result = await runAttempt(attempt, index)
               if (result.missingKey) {
-                attempts.push({
+                const entry = {
                   modelId: attempt.modelId,
                   provider: attempt.provider,
                   outcome: 'failed',
                   reason: 'missing_key',
-                })
+                }
+                attempts.push(entry)
                 writeAttempts()
-                if (index < plan.attempts.length - 1) {
+                if (attempts.length < maxAttempts) {
                   console.log(
                     `::warning title=Open Agent Hub model fallback::${attempt.modelId} needs a ${result.label} API key saved for this project; trying the next configured model.`,
                   )
-                  continue
+                  const next = await requestNextAttempt(
+                    { ...entry, slot: attempt.slot },
+                    attempts.length,
+                  )
+                  const fallback = next.kind === 'fallback' ? pickFallbackAttempt() : null
+                  if (next.kind === 'attempt') {
+                    attempt = next.attempt
+                    continue
+                  }
+                  if (fallback) {
+                    attempt = fallback
+                    continue
+                  }
                 }
                 const summary = attempts.map((entry) => `${entry.modelId} (${entry.reason})`).join('; ')
                 failState(
@@ -870,7 +1020,7 @@ jobs:
                 })
                 fs.chmodSync(path.join(stateDir, 'agent-selected-model'), 0o600)
                 console.log(
-                  `::notice title=Open Agent Hub model selected::${attempt.modelId} succeeded on attempt ${index + 1} of ${plan.attempts.length}.`,
+                  `::notice title=Open Agent Hub model selected::${attempt.modelId} succeeded on attempt ${attempts.length} of ${maxAttempts}.`,
                 )
                 return
               }
@@ -891,49 +1041,57 @@ jobs:
               ]
                 .filter(Boolean)
                 .join('; ')
-              attempts.push({
+              const entry = {
                 modelId: attempt.modelId,
                 provider: attempt.provider,
                 outcome: 'failed',
                 reason,
                 ...(detail ? { detail } : {}),
-              })
-              writeAttempts()
-              if (RETRYABLE.has(reason) && index < plan.attempts.length - 1) {
-                try {
-                  resetWorkspace()
-                } catch (error) {
-                  failState(
-                    `The workspace could not be reset before falling back from '${attempt.modelId}': ${error && error.message ? error.message : 'unknown error'}`,
-                  )
-                  return
-                }
-                console.log(
-                  `::warning title=Open Agent Hub model fallback::${attempt.modelId} failed (${reason}${detail ? `: ${detail}` : ''}); trying the next configured model.`,
-                )
-                continue
               }
-              if (RETRYABLE.has(reason)) {
+              attempts.push(entry)
+              writeAttempts()
+              if (!RETRYABLE.has(reason)) {
+                failForReason(attempt, reason, detail)
+                return
+              }
+              if (attempts.length >= maxAttempts) {
                 const summary = attempts.map((entry) => `${entry.modelId} (${entry.reason})`).join('; ')
                 failState(
                   `All configured model attempts failed: ${summary}.${detail ? ` Last attempt: ${detail}.` : ''}`,
                 )
                 return
               }
-              const suffix = detail ? ` Last attempt: ${detail}.` : ''
-              if (reason === 'authentication') {
+              try {
+                resetWorkspace()
+              } catch (error) {
                 failState(
-                  `The model provider rejected the saved API key or its credits for '${attempt.modelId}'. Save a valid API key in Open Agent Hub.${suffix}`,
+                  `The workspace could not be reset before falling back from '${attempt.modelId}': ${error && error.message ? error.message : 'unknown error'}`,
                 )
-              } else if (reason === 'user_input') {
-                failState(
-                  `The model '${attempt.modelId}' rejected the task input. Fix the request or task prompt and retry.${suffix}`,
-                )
-              } else {
-                failState(
-                  `The agent run failed with model '${attempt.modelId}'. Open the Actions run logs for details.${suffix}`,
-                )
+                return
               }
+              console.log(
+                `::warning title=Open Agent Hub model fallback::${attempt.modelId} failed (${reason}${detail ? `: ${detail}` : ''}); trying the next configured model.`,
+              )
+              const next = await requestNextAttempt(
+                { ...entry, slot: attempt.slot },
+                attempts.length,
+              )
+              const fallback = next.kind === 'fallback' ? pickFallbackAttempt() : null
+              if (next.kind === 'attempt') {
+                console.log(
+                  `::notice title=Open Agent Hub model routing::Hub selected ${next.attempt.modelId} for attempt ${attempts.length + 1}.`,
+                )
+                attempt = next.attempt
+                continue
+              }
+              if (fallback) {
+                attempt = fallback
+                continue
+              }
+              const summary = attempts.map((entry) => `${entry.modelId} (${entry.reason})`).join('; ')
+              failState(
+                `All configured model attempts failed: ${summary}.${detail ? ` Last attempt: ${detail}.` : ''}`,
+              )
               return
             }
           })().catch((error) => {

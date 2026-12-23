@@ -9,6 +9,7 @@ import {
   isValidCredentialSlot,
   isValidModelForProvider,
 } from './model-providers.mjs'
+import { isModelCoolingDown, modelHealthKey } from './model-health.mjs'
 
 export const MODEL_TAGS = Object.freeze([
   'general',
@@ -21,6 +22,7 @@ export const MODEL_TAGS = Object.freeze([
 ])
 
 export const MAX_ATTEMPTS_LIMIT = 5
+export const MAX_PLAN_CANDIDATES = 20
 export const MIN_ATTEMPT_TIMEOUT_SECONDS = 30
 export const MAX_ATTEMPT_TIMEOUT_SECONDS = 3600
 // Keep the total watchdog budget below the 150-minute agent step so the runner
@@ -130,6 +132,48 @@ function priorityThenName(a, b) {
   )
 }
 
+function healthLookup(health) {
+  const byKey = new Map()
+  if (!Array.isArray(health)) return byKey
+  for (const record of health) {
+    if (!record || typeof record !== 'object') continue
+    if (
+      typeof record.provider !== 'string' ||
+      typeof record.modelId !== 'string' ||
+      !Number.isInteger(record.slot)
+    ) {
+      continue
+    }
+    byKey.set(modelHealthKey(record.provider, record.modelId, record.slot), record)
+  }
+  return byKey
+}
+
+/**
+ * Order routing candidates with healthy models first, then capability-tag
+ * matches, priority, and display/model name. Models in an active cooldown are
+ * demoted but remain eligible as a last resort.
+ */
+export function orderRoutingCandidates(candidates = [], { health = [], now = Date.now() } = {}) {
+  const byKey = healthLookup(health)
+  return candidates
+    .map((candidate) => ({
+      candidate,
+      coolingDown: isModelCoolingDown(
+        byKey.get(modelHealthKey(candidate.provider, candidate.modelId, candidate.slot)),
+        now,
+      ),
+    }))
+    .sort((a, b) => {
+      if (a.coolingDown !== b.coolingDown) return a.coolingDown ? 1 : -1
+      if (Boolean(a.candidate.matched) !== Boolean(b.candidate.matched)) {
+        return a.candidate.matched ? -1 : 1
+      }
+      return priorityThenName(a.candidate, b.candidate)
+    })
+    .map((entry) => entry.candidate)
+}
+
 function normalizeTags(tags) {
   if (!Array.isArray(tags)) return []
   return tags.filter((tag) => typeof tag === 'string')
@@ -154,6 +198,8 @@ export function buildRoutingPlan({
   routing = DEFAULT_ROUTING,
   prompt = '',
   legacyConfig = null,
+  health = [],
+  now = Date.now(),
 } = {}) {
   const settings = normalizeRouting(routing)
   const taskTags = deriveTaskTags(prompt)
@@ -227,16 +273,19 @@ export function buildRoutingPlan({
       provider: provider.id,
       slot: credential.slot,
       displayName: model.displayName || model.modelId,
-      priority: Number.isFinite(model.priority) ? model.priority : 100,
+      priority:
+        Number.isInteger(model.priority) && model.priority >= 0 && model.priority <= 9999
+          ? model.priority
+          : 100,
       tags,
       matched: modelHasTagMatch(tags, taskTags),
       matchedTags: matchedTags(tags, taskTags),
     })
   }
-  candidates.sort(priorityThenName)
-
-  const matching = candidates.filter((candidate) => candidate.matched)
-  const others = settings.fallbackAcrossTags ? candidates.filter((candidate) => !candidate.matched) : []
+  const ordered = orderRoutingCandidates(candidates, { health, now })
+  const eligible = settings.fallbackAcrossTags
+    ? ordered
+    : ordered.filter((candidate) => candidate.matched)
   // Older saved settings may predate the total-budget validation; cap the
   // number of attempts at plan time so the run still fits the agent step.
   const maxAttemptsForBudget = Math.max(
@@ -245,32 +294,46 @@ export function buildRoutingPlan({
   )
   const effectiveMaxAttempts = Math.min(settings.maxAttempts, maxAttemptsForBudget)
 
-  const attempts = [...matching, ...others].slice(0, effectiveMaxAttempts).map((candidate) => ({
+  const reasonFor = (candidate) =>
+    candidate.reason ??
+    (taskTags.length === 0
+      ? 'priority order'
+      : candidate.matched && candidate.matchedTags.length > 0
+        ? `capability:${candidate.matchedTags.join(',')}`
+        : candidate.matched
+          ? 'general capability'
+          : 'priority fallback')
+
+  const toAttempt = (candidate) => ({
     modelId: candidate.modelId,
     provider: candidate.provider,
     slot: candidate.slot,
     displayName: candidate.displayName,
-    reason:
-      taskTags.length === 0
-        ? 'priority order'
-        : candidate.matched && candidate.matchedTags.length > 0
-          ? `capability:${candidate.matchedTags.join(',')}`
-          : candidate.matched
-            ? 'general capability'
-            : 'priority fallback',
-  }))
+    reason: reasonFor(candidate),
+  })
+
+  const attempts = eligible.slice(0, effectiveMaxAttempts).map(toAttempt)
+  const planCandidates = eligible
+    .slice(0, MAX_PLAN_CANDIDATES)
+    .map((candidate) => ({
+      ...toAttempt(candidate),
+      priority: candidate.priority,
+      matched: Boolean(candidate.matched),
+    }))
 
   const usedLegacy = attempts.length === 0 && models.length === 0
   if (usedLegacy && legacyConfig?.provider && legacyConfig?.model) {
     const provider = getModelProvider(legacyConfig.provider)
     if (provider && isValidModelForProvider(provider.id, legacyConfig.model)) {
-      attempts.push({
+      const legacyAttempt = {
         modelId: legacyConfig.model,
         provider: provider.id,
         slot: 1,
         displayName: legacyConfig.model,
         reason: 'legacy active model',
-      })
+      }
+      attempts.push(legacyAttempt)
+      planCandidates.push({ ...legacyAttempt, priority: 100, matched: true })
     }
   }
 
@@ -279,6 +342,7 @@ export function buildRoutingPlan({
     maxAttempts: effectiveMaxAttempts,
     timeoutSeconds: settings.attemptTimeoutSeconds,
     attempts,
+    candidates: planCandidates.slice(0, MAX_PLAN_CANDIDATES),
     diagnostics,
   }
 }

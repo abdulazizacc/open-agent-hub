@@ -10,9 +10,12 @@ import {
   describeEmptyRoutingPlan,
   MAX_ATTEMPTS_LIMIT,
   MAX_ATTEMPT_TIMEOUT_SECONDS,
+  MAX_PLAN_CANDIDATES,
   MAX_TOTAL_ATTEMPT_SECONDS,
   MIN_ATTEMPT_TIMEOUT_SECONDS,
+  orderRoutingCandidates,
 } from './model-router.mjs'
+import { applyModelHealthOutcome } from './model-health.mjs'
 import {
   getModelProvider,
   isValidCredentialSlot,
@@ -40,6 +43,18 @@ const PLAN_REASON_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:, -]{0,79}$/
 const RUNNER_REQUEST_KEYS = ['taskId', 'runId', 'targetRepository']
 const MODEL_PLAN_KEYS = ['attempts', 'maxAttempts', 'timeoutSeconds']
 const PLAN_ATTEMPT_KEYS = ['modelId', 'provider', 'slot', 'displayName', 'reason']
+const PLAN_CANDIDATE_KEYS = [
+  'modelId',
+  'provider',
+  'slot',
+  'displayName',
+  'reason',
+  'priority',
+  'matched',
+]
+const STORED_PLAN_KEYS = ['candidates', 'maxAttempts', 'timeoutSeconds']
+const NEXT_ATTEMPT_REQUEST_KEYS = ['attemptedCount', 'attempt']
+const NEXT_ATTEMPT_KEYS = ['modelId', 'provider', 'slot', 'outcome', 'reason', 'detail']
 
 export class ExecutionRunnerError extends Error {
   constructor(code, message, status = 409) {
@@ -391,12 +406,16 @@ export async function startTaskRun(store, github, taskId, config = {}) {
       typeof store.listModelCredentials === 'function' ? await store.listModelCredentials() : []
     const legacyConfig =
       typeof store.getAgentConfig === 'function' ? await store.getAgentConfig() : null
+    const health =
+      typeof store.listModelHealth === 'function' ? await store.listModelHealth() : []
     routingPlan = buildRoutingPlan({
       models,
       credentials,
       routing,
       prompt: task.prompt,
       legacyConfig,
+      health,
+      now: Date.now(),
     })
     if (routingPlan.attempts.length === 0) {
       throw new ExecutionRunnerError(
@@ -426,12 +445,14 @@ export async function startTaskRun(store, github, taskId, config = {}) {
   let plannedRouting = null
   if (routingPlan) {
     const fullPlan = {
-      attempts: routingPlan.attempts.map((attempt) => ({
-        modelId: attempt.modelId,
-        provider: attempt.provider,
-        slot: attempt.slot,
-        displayName: attempt.displayName,
-        reason: attempt.reason,
+      candidates: routingPlan.candidates.slice(0, MAX_PLAN_CANDIDATES).map((candidate) => ({
+        modelId: candidate.modelId,
+        provider: candidate.provider,
+        slot: candidate.slot,
+        displayName: candidate.displayName,
+        reason: candidate.reason,
+        priority: candidate.priority,
+        matched: candidate.matched,
       })),
       maxAttempts: Math.min(routingPlan.maxAttempts, routingPlan.attempts.length),
       timeoutSeconds: routingPlan.timeoutSeconds,
@@ -683,8 +704,106 @@ async function loadRunnerTargetContext(store, input) {
   }
 }
 
+function validatePlanIdentity(attempt) {
+  if (!isRecord(attempt)) return null
+  if (typeof attempt.modelId !== 'string' || !MODEL_ID_PATTERN.test(attempt.modelId)) {
+    return null
+  }
+  if (
+    typeof attempt.provider !== 'string' ||
+    !PROVIDER_ID_PATTERN.test(attempt.provider)
+  ) {
+    return null
+  }
+  const provider = getModelProvider(attempt.provider)
+  if (!provider || provider.id !== attempt.provider) return null
+  if (!isValidModelForProvider(attempt.provider, attempt.modelId)) return null
+  if (!isValidCredentialSlot(attempt.slot)) return null
+  if (
+    typeof attempt.displayName !== 'string' ||
+    !attempt.displayName.trim() ||
+    attempt.displayName.length > 220 ||
+    /[\u0000-\u001f\u007f]/.test(attempt.displayName)
+  ) {
+    return null
+  }
+  if (typeof attempt.reason !== 'string' || !PLAN_REASON_PATTERN.test(attempt.reason)) {
+    return null
+  }
+  return {
+    modelId: attempt.modelId,
+    provider: attempt.provider,
+    slot: attempt.slot,
+    displayName: attempt.displayName,
+    reason: attempt.reason,
+  }
+}
+
 function validateStoredModelPlan(plan) {
   if (!isRecord(plan)) return null
+  const hasCandidates = Object.prototype.hasOwnProperty.call(plan, 'candidates')
+  if (hasCandidates) {
+    if (!hasOnlyAllowedKeys(plan, STORED_PLAN_KEYS)) return null
+    for (const key of STORED_PLAN_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(plan, key)) return null
+    }
+    if (
+      !Array.isArray(plan.candidates) ||
+      plan.candidates.length < 1 ||
+      plan.candidates.length > MAX_PLAN_CANDIDATES
+    ) {
+      return null
+    }
+    if (
+      !Number.isInteger(plan.maxAttempts) ||
+      plan.maxAttempts < 1 ||
+      plan.maxAttempts > MAX_ATTEMPTS_LIMIT ||
+      plan.maxAttempts > plan.candidates.length
+    ) {
+      return null
+    }
+    if (
+      !Number.isInteger(plan.timeoutSeconds) ||
+      plan.timeoutSeconds < MIN_ATTEMPT_TIMEOUT_SECONDS ||
+      plan.timeoutSeconds > MAX_ATTEMPT_TIMEOUT_SECONDS
+    ) {
+      return null
+    }
+    if (plan.maxAttempts * plan.timeoutSeconds > MAX_TOTAL_ATTEMPT_SECONDS) {
+      return null
+    }
+    const candidates = []
+    for (const candidate of plan.candidates) {
+      if (!isRecord(candidate)) return null
+      if (!hasOnlyAllowedKeys(candidate, PLAN_CANDIDATE_KEYS)) return null
+      for (const key of PLAN_CANDIDATE_KEYS) {
+        if (!Object.prototype.hasOwnProperty.call(candidate, key)) return null
+      }
+      const identity = validatePlanIdentity(candidate)
+      if (!identity) return null
+      if (
+        !Number.isInteger(candidate.priority) ||
+        candidate.priority < 0 ||
+        candidate.priority > 9999
+      ) {
+        return null
+      }
+      if (typeof candidate.matched !== 'boolean') return null
+      candidates.push({
+        ...identity,
+        priority: candidate.priority,
+        matched: candidate.matched,
+      })
+    }
+    return {
+      candidates,
+      maxAttempts: plan.maxAttempts,
+      timeoutSeconds: plan.timeoutSeconds,
+    }
+  }
+
+  // Backward compatibility for runs that stored the older snapshot shape
+  // before dynamic next-attempt routing was deployed.
   if (!hasOnlyAllowedKeys(plan, MODEL_PLAN_KEYS)) return null
   for (const key of MODEL_PLAN_KEYS) {
     if (!Object.prototype.hasOwnProperty.call(plan, key)) return null
@@ -713,47 +832,37 @@ function validateStoredModelPlan(plan) {
   if (plan.maxAttempts * plan.timeoutSeconds > MAX_TOTAL_ATTEMPT_SECONDS) {
     return null
   }
-  const attempts = []
+  const candidates = []
   for (const attempt of plan.attempts) {
     if (!isRecord(attempt)) return null
     if (!hasOnlyAllowedKeys(attempt, PLAN_ATTEMPT_KEYS)) return null
     for (const key of PLAN_ATTEMPT_KEYS) {
       if (!Object.prototype.hasOwnProperty.call(attempt, key)) return null
     }
-    if (typeof attempt.modelId !== 'string' || !MODEL_ID_PATTERN.test(attempt.modelId)) {
-      return null
-    }
-    if (
-      typeof attempt.provider !== 'string' ||
-      !PROVIDER_ID_PATTERN.test(attempt.provider)
-    ) {
-      return null
-    }
-    const provider = getModelProvider(attempt.provider)
-    if (!provider || provider.id !== attempt.provider) return null
-    if (!isValidModelForProvider(attempt.provider, attempt.modelId)) return null
-    if (!isValidCredentialSlot(attempt.slot)) return null
-    if (
-      typeof attempt.displayName !== 'string' ||
-      !attempt.displayName.trim() ||
-      attempt.displayName.length > 220 ||
-      /[\u0000-\u001f\u007f]/.test(attempt.displayName)
-    ) {
-      return null
-    }
-    if (typeof attempt.reason !== 'string' || !PLAN_REASON_PATTERN.test(attempt.reason)) {
-      return null
-    }
-    attempts.push({
-      modelId: attempt.modelId,
-      provider: attempt.provider,
-      slot: attempt.slot,
-      displayName: attempt.displayName,
-      reason: attempt.reason,
+    const identity = validatePlanIdentity(attempt)
+    if (!identity) return null
+    candidates.push({
+      ...identity,
+      priority: 100,
+      matched: identity.reason !== 'priority fallback',
     })
   }
   return {
-    attempts: attempts.slice(0, plan.maxAttempts),
+    candidates: candidates.slice(0, plan.maxAttempts),
+    maxAttempts: plan.maxAttempts,
+    timeoutSeconds: plan.timeoutSeconds,
+  }
+}
+
+function toRunnerModelPlan(plan) {
+  return {
+    attempts: plan.candidates.slice(0, plan.maxAttempts).map((candidate) => ({
+      modelId: candidate.modelId,
+      provider: candidate.provider,
+      slot: candidate.slot,
+      displayName: candidate.displayName,
+      reason: candidate.reason,
+    })),
     maxAttempts: plan.maxAttempts,
     timeoutSeconds: plan.timeoutSeconds,
   }
@@ -781,8 +890,8 @@ export async function getRunnerContext(store, input, _config = {}) {
       409,
     )
   }
-  const modelPlan = validateStoredModelPlan(storedPlan)
-  if (!modelPlan) {
+  const storedModelPlan = validateStoredModelPlan(storedPlan)
+  if (!storedModelPlan) {
     throw new ExecutionRunnerError(
       'model_plan_invalid',
       'The model plan for this run is invalid.',
@@ -800,7 +909,7 @@ export async function getRunnerContext(store, input, _config = {}) {
       typeof context.project.checksCommand === 'string'
         ? context.project.checksCommand.trim()
         : '',
-    modelPlan,
+    modelPlan: toRunnerModelPlan(storedModelPlan),
   }
 }
 
@@ -841,6 +950,345 @@ export async function getRunnerTargetToken(store, github, input, _config = {}) {
       result.permissions && typeof result.permissions === 'object'
         ? result.permissions
         : { contents: 'write', pull_requests: 'write' },
+  }
+}
+
+function validateNextAttemptRecord(attempt) {
+  if (!isRecord(attempt)) {
+    throw new ExecutionRunnerError(
+      'invalid_runner_request',
+      'The attempt must be an object.',
+      400,
+    )
+  }
+  if (!hasOnlyAllowedKeys(attempt, NEXT_ATTEMPT_KEYS)) {
+    throw new ExecutionRunnerError(
+      'invalid_runner_request',
+      'The attempt contains an unsupported field.',
+      400,
+    )
+  }
+  if (typeof attempt.modelId !== 'string' || !MODEL_ID_PATTERN.test(attempt.modelId)) {
+    throw new ExecutionRunnerError(
+      'invalid_runner_request',
+      'The attempt modelId is invalid.',
+      400,
+    )
+  }
+  if (typeof attempt.provider !== 'string' || !PROVIDER_ID_PATTERN.test(attempt.provider)) {
+    throw new ExecutionRunnerError(
+      'invalid_runner_request',
+      'The attempt provider is invalid.',
+      400,
+    )
+  }
+  const provider = getModelProvider(attempt.provider)
+  if (!provider || provider.id !== attempt.provider) {
+    throw new ExecutionRunnerError(
+      'invalid_runner_request',
+      'The attempt provider is not supported.',
+      400,
+    )
+  }
+  if (!isValidModelForProvider(provider.id, attempt.modelId)) {
+    throw new ExecutionRunnerError(
+      'invalid_runner_request',
+      'The attempt model does not match its provider.',
+      400,
+    )
+  }
+  if (!isValidCredentialSlot(attempt.slot)) {
+    throw new ExecutionRunnerError(
+      'invalid_runner_request',
+      'The attempt credential slot is invalid.',
+      400,
+    )
+  }
+  if (!ATTEMPT_OUTCOMES.includes(attempt.outcome) || attempt.outcome === 'planned') {
+    throw new ExecutionRunnerError(
+      'invalid_runner_request',
+      'The attempt outcome must be succeeded, failed, or skipped.',
+      400,
+    )
+  }
+  if (
+    attempt.reason !== undefined &&
+    (typeof attempt.reason !== 'string' || !ATTEMPT_REASON_PATTERN.test(attempt.reason))
+  ) {
+    throw new ExecutionRunnerError(
+      'invalid_runner_request',
+      'The attempt reason is invalid.',
+      400,
+    )
+  }
+  if (
+    attempt.detail !== undefined &&
+    (typeof attempt.detail !== 'string' ||
+      !attempt.detail.trim() ||
+      attempt.detail.length > 600 ||
+      /[\u0000-\u001f\u007f]/.test(attempt.detail))
+  ) {
+    throw new ExecutionRunnerError(
+      'invalid_runner_request',
+      'The attempt detail is invalid.',
+      400,
+    )
+  }
+  return {
+    modelId: attempt.modelId,
+    provider: attempt.provider,
+    slot: attempt.slot,
+    outcome: attempt.outcome,
+    ...(attempt.reason !== undefined ? { reason: attempt.reason } : {}),
+    ...(attempt.detail !== undefined ? { detail: attempt.detail } : {}),
+  }
+}
+
+export function validateNextAttemptRequestPayload(payload) {
+  if (!isRecord(payload)) {
+    throw new ExecutionRunnerError(
+      'invalid_runner_request',
+      'Next-attempt request must be an object.',
+      400,
+    )
+  }
+  if (!hasOnlyAllowedKeys(payload, [...RUNNER_REQUEST_KEYS, ...NEXT_ATTEMPT_REQUEST_KEYS])) {
+    throw new ExecutionRunnerError(
+      'invalid_runner_request',
+      'Next-attempt request contains an unsupported field.',
+      400,
+    )
+  }
+  const base = validateRunnerRequestPayload({
+    taskId: payload.taskId,
+    runId: payload.runId,
+    targetRepository: payload.targetRepository,
+  })
+  if (
+    !Number.isInteger(payload.attemptedCount) ||
+    payload.attemptedCount < 1 ||
+    payload.attemptedCount > MAX_ATTEMPTS_LIMIT
+  ) {
+    throw new ExecutionRunnerError(
+      'invalid_runner_request',
+      `attemptedCount must be an integer between 1 and ${MAX_ATTEMPTS_LIMIT}.`,
+      400,
+    )
+  }
+  const attempt = validateNextAttemptRecord(payload.attempt)
+  return { ...base, attemptedCount: payload.attemptedCount, attempt }
+}
+
+async function recordHealthAttempt(store, storeReady, attempt, slot, nowMs) {
+  if (!storeReady || !attempt) return
+  if (!Number.isInteger(slot) || slot < 1 || slot > 3) return
+  const existing = await store.getModelHealth({
+    provider: attempt.provider,
+    modelId: attempt.modelId,
+    slot,
+  })
+  const next = applyModelHealthOutcome(
+    existing,
+    {
+      provider: attempt.provider,
+      modelId: attempt.modelId,
+      slot,
+      outcome: attempt.outcome,
+      reason: attempt.reason,
+    },
+    nowMs,
+  )
+  if (next) await store.saveModelHealth(next)
+}
+
+function healthStoreReady(store) {
+  return Boolean(
+    store &&
+      typeof store.getModelHealth === 'function' &&
+      typeof store.saveModelHealth === 'function',
+  )
+}
+
+async function resolvePlanSlotByModel(store, runId) {
+  const slots = new Map()
+  if (typeof store?.getExecutionRunPlan !== 'function') return slots
+  try {
+    const rawPlan = await store.getExecutionRunPlan(runId)
+    const plan = validateStoredModelPlan(rawPlan)
+    if (!plan) return slots
+    for (const candidate of plan.candidates) {
+      slots.set(`${candidate.provider}|${candidate.modelId}`, candidate.slot)
+    }
+  } catch {
+    // Missing or invalid legacy plan data must not block callback storage.
+  }
+  return slots
+}
+
+/**
+ * Record the outcome of the latest attempt and return the engine-selected next
+ * attempt for this run. The workflow calls this between attempts so routing can
+ * react to health changes without exposing provider keys to the hub.
+ */
+export async function claimNextModelAttempt(store, input) {
+  const request = validateNextAttemptRequestPayload(input)
+  const context = await loadRunnerTargetContext(store, {
+    taskId: request.taskId,
+    runId: request.runId,
+    targetRepository: request.targetRepository,
+  })
+  let storedPlan
+  try {
+    storedPlan =
+      typeof store.getExecutionRunPlan === 'function'
+        ? await store.getExecutionRunPlan(context.run.id)
+        : null
+  } catch {
+    throw new ExecutionRunnerError(
+      'model_plan_invalid',
+      'The model plan for this run is invalid.',
+      409,
+    )
+  }
+  if (storedPlan === null || storedPlan === undefined) {
+    throw new ExecutionRunnerError(
+      'model_plan_missing',
+      'The model plan for this run is missing.',
+      409,
+    )
+  }
+  const plan = validateStoredModelPlan(storedPlan)
+  if (!plan) {
+    throw new ExecutionRunnerError(
+      'model_plan_invalid',
+      'The model plan for this run is invalid.',
+      409,
+    )
+  }
+  if (request.attemptedCount > plan.maxAttempts) {
+    throw new ExecutionRunnerError(
+      'attempt_budget_exceeded',
+      'The run has already used its maximum model attempts.',
+      409,
+    )
+  }
+  const { attempt } = request
+  const reported = plan.candidates.find(
+    (candidate) =>
+      candidate.provider === attempt.provider &&
+      candidate.modelId === attempt.modelId &&
+      candidate.slot === attempt.slot,
+  )
+  if (!reported) {
+    throw new ExecutionRunnerError(
+      'invalid_runner_request',
+      'The reported attempt is not part of this run model plan.',
+      400,
+    )
+  }
+
+  const nowMs = Date.now()
+  const existingRouting = context.run.modelRouting
+  const existingAttempts = Array.isArray(existingRouting?.attempts)
+    ? existingRouting.attempts.map((entry) => ({ ...entry }))
+    : []
+  const plannedAttempts = plan.candidates.slice(0, plan.maxAttempts).map((candidate) => ({
+    modelId: candidate.modelId,
+    provider: candidate.provider,
+    outcome: 'planned',
+    reason: candidate.reason,
+  }))
+  const attempts = Array.from({ length: plan.maxAttempts }, (_, index) => {
+    const existing = existingAttempts[index]
+    if (existing) return { ...existing }
+    const planned = plannedAttempts[index]
+    return planned ? { ...planned } : null
+  }).filter(Boolean)
+
+  const index = request.attemptedCount - 1
+  const previous = attempts[index]
+  const alreadyRecorded = Boolean(
+    previous &&
+      previous.outcome !== 'planned' &&
+      previous.modelId === attempt.modelId &&
+      previous.provider === attempt.provider &&
+      previous.outcome === attempt.outcome,
+  )
+  if (!alreadyRecorded) {
+    const ready = healthStoreReady(store)
+    if (ready) {
+      await recordHealthAttempt(store, ready, attempt, attempt.slot, nowMs)
+    }
+    attempts[index] = {
+      modelId: attempt.modelId,
+      provider: attempt.provider,
+      outcome: attempt.outcome,
+      ...(attempt.reason !== undefined ? { reason: attempt.reason } : {}),
+      ...(attempt.detail !== undefined ? { detail: attempt.detail } : {}),
+    }
+    if (typeof store.setExecutionRunRouting === 'function') {
+      await store.setExecutionRunRouting(context.run.id, {
+        selectedModel: existingRouting?.selectedModel ?? null,
+        attempts,
+      })
+    }
+  }
+
+  if (attempt.outcome === 'succeeded') {
+    return {
+      attempt: null,
+      done: true,
+      reason: 'succeeded',
+      attemptsUsed: request.attemptedCount,
+      maxAttempts: plan.maxAttempts,
+    }
+  }
+  if (request.attemptedCount >= plan.maxAttempts) {
+    return {
+      attempt: null,
+      done: true,
+      reason: 'attempts_exhausted',
+      attemptsUsed: request.attemptedCount,
+      maxAttempts: plan.maxAttempts,
+    }
+  }
+
+  // Every position before attemptedCount represents an attempt the workflow
+  // already consumed, even if an earlier next-attempt report was lost and the
+  // slot still carries its planned model. Excluding those prevents retrying a
+  // model that already failed while the hub was unreachable.
+  const attemptedKeys = new Set(
+    attempts
+      .slice(0, request.attemptedCount)
+      .map((entry) => `${entry.provider}|${entry.modelId}`),
+  )
+  const remaining = plan.candidates.filter(
+    (candidate) => !attemptedKeys.has(`${candidate.provider}|${candidate.modelId}`),
+  )
+  if (remaining.length === 0) {
+    return {
+      attempt: null,
+      done: true,
+      reason: 'no_candidates',
+      attemptsUsed: request.attemptedCount,
+      maxAttempts: plan.maxAttempts,
+    }
+  }
+  const health =
+    typeof store.listModelHealth === 'function' ? await store.listModelHealth() : []
+  const ranked = orderRoutingCandidates(remaining, { health, now: nowMs })
+  const next = ranked[0]
+  return {
+    attempt: {
+      modelId: next.modelId,
+      provider: next.provider,
+      slot: next.slot,
+      displayName: next.displayName,
+      reason: next.reason,
+    },
+    done: false,
+    attemptsUsed: request.attemptedCount,
+    maxAttempts: plan.maxAttempts,
   }
 }
 
@@ -900,6 +1348,7 @@ export async function applyExecutionCallback(store, payload) {
   }
 
   const now = nowIso()
+  const nowMs = Date.parse(now)
   const callbackRunUrl = typeof payload.runUrl === 'string' ? payload.runUrl : null
   const runUrl = callbackRunUrl ?? run.runUrl ?? task.runUrl ?? null
   await store.setTaskResult(task.id, {
@@ -920,6 +1369,31 @@ export async function applyExecutionCallback(store, payload) {
     pullRequest: payload.pullRequest !== undefined ? payload.pullRequest : run.pullRequest,
   }
   await store.updateExecutionRun(run.id, runPatch)
+  if (payload.modelRouting) {
+    const previousAttempts = Array.isArray(run.modelRouting?.attempts)
+      ? run.modelRouting.attempts
+      : []
+    const slots = healthStoreReady(store)
+      ? await resolvePlanSlotByModel(store, run.id)
+      : new Map()
+    for (let index = 0; index < payload.modelRouting.attempts.length; index += 1) {
+      const attempt = payload.modelRouting.attempts[index]
+      const previous = previousAttempts[index]
+      if (
+        previous &&
+        previous.outcome !== 'planned' &&
+        previous.modelId === attempt.modelId &&
+        previous.provider === attempt.provider &&
+        previous.outcome === attempt.outcome
+      ) {
+        continue
+      }
+      const slot = slots.get(`${attempt.provider}|${attempt.modelId}`)
+      if (slot) {
+        await recordHealthAttempt(store, healthStoreReady(store), attempt, slot, nowMs)
+      }
+    }
+  }
   if (payload.modelRouting && typeof store.setExecutionRunRouting === 'function') {
     await store.setExecutionRunRouting(run.id, {
       selectedModel: payload.modelRouting.selectedModel ?? null,

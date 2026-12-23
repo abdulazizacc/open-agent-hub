@@ -187,6 +187,21 @@ CREATE TABLE IF NOT EXISTS execution_run_plans (
   plan_json TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS model_health (
+  provider TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  slot INTEGER NOT NULL CHECK (slot BETWEEN 1 AND 3),
+  successes INTEGER NOT NULL DEFAULT 0,
+  failures INTEGER NOT NULL DEFAULT 0,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  last_outcome TEXT,
+  last_reason TEXT,
+  last_failure_at TEXT,
+  cooldown_until TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (provider, model_id, slot)
+);
 `
 
 export function openDatabase(dbPath) {
@@ -952,6 +967,80 @@ export function getExecutionRunPlan(db, runId) {
   }
 }
 
+function toModelHealth(row) {
+  return {
+    provider: row.provider,
+    modelId: row.model_id,
+    slot: row.slot,
+    successes: row.successes,
+    failures: row.failures,
+    consecutiveFailures: row.consecutive_failures,
+    lastOutcome: row.last_outcome ?? null,
+    lastReason: row.last_reason ?? null,
+    lastFailureAt: row.last_failure_at ?? null,
+    cooldownUntil: row.cooldown_until ?? null,
+    updatedAt: row.updated_at,
+  }
+}
+
+export function listModelHealth(db) {
+  return db
+    .prepare('SELECT * FROM model_health ORDER BY provider ASC, model_id ASC, slot ASC')
+    .all()
+    .map(toModelHealth)
+}
+
+export function getModelHealth(db, { provider, modelId, slot }) {
+  const row = db
+    .prepare('SELECT * FROM model_health WHERE provider = ? AND model_id = ? AND slot = ?')
+    .get(provider, modelId, slot)
+  return row ? toModelHealth(row) : null
+}
+
+export function saveModelHealth(db, record) {
+  const normalized = toModelHealth({
+    provider: record.provider,
+    model_id: record.modelId,
+    slot: record.slot,
+    successes: record.successes ?? 0,
+    failures: record.failures ?? 0,
+    consecutive_failures: record.consecutiveFailures ?? 0,
+    last_outcome: record.lastOutcome ?? null,
+    last_reason: record.lastReason ?? null,
+    last_failure_at: record.lastFailureAt ?? null,
+    cooldown_until: record.cooldownUntil ?? null,
+    updated_at: record.updatedAt ?? new Date().toISOString(),
+  })
+  db.prepare(
+    `INSERT INTO model_health (
+       provider, model_id, slot, successes, failures, consecutive_failures,
+       last_outcome, last_reason, last_failure_at, cooldown_until, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(provider, model_id, slot) DO UPDATE SET
+       successes = excluded.successes,
+       failures = excluded.failures,
+       consecutive_failures = excluded.consecutive_failures,
+       last_outcome = excluded.last_outcome,
+       last_reason = excluded.last_reason,
+       last_failure_at = excluded.last_failure_at,
+       cooldown_until = excluded.cooldown_until,
+       updated_at = excluded.updated_at`,
+  ).run(
+    normalized.provider,
+    normalized.modelId,
+    normalized.slot,
+    normalized.successes,
+    normalized.failures,
+    normalized.consecutiveFailures,
+    normalized.lastOutcome,
+    normalized.lastReason,
+    normalized.lastFailureAt,
+    normalized.cooldownUntil,
+    normalized.updatedAt,
+  )
+  return normalized
+}
+
 export function createExecutionStore(db) {
   return {
     async getAgentConfig() {
@@ -965,6 +1054,15 @@ export function createExecutionStore(db) {
     },
     async listModelCredentials() {
       return listModelCredentials(db)
+    },
+    async listModelHealth() {
+      return listModelHealth(db)
+    },
+    async getModelHealth(identity) {
+      return getModelHealth(db, identity)
+    },
+    async saveModelHealth(record) {
+      return saveModelHealth(db, record)
     },
     async setExecutionRunRouting(runId, routing) {
       setExecutionRunRouting(db, runId, routing)

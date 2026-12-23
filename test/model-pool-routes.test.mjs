@@ -12,9 +12,12 @@ import {
 import {
   getAgentRouting,
   getModelCredential,
+  getModelHealth,
   listAgentModels,
   listModelCredentials,
+  listModelHealth,
   openDatabase,
+  saveModelHealth,
   setAgentRouting,
 } from '../server/db.mjs'
 import {
@@ -1071,6 +1074,39 @@ test('database accessors round-trip model pool rows without secrets', () => {
     assert.equal(models.length, 1)
     assert.deepEqual(models[0].tags, ['coding'])
     assert.equal(JSON.stringify(models).includes(OPENROUTER_KEY), false)
+
+    const savedHealth = saveModelHealth(db, {
+      provider: 'openrouter',
+      modelId: OPENROUTER_MODEL,
+      slot: 1,
+      successes: 1,
+      failures: 2,
+      consecutiveFailures: 0,
+      lastOutcome: 'succeeded',
+      lastReason: 'completed',
+      lastFailureAt: '2026-01-01T00:00:00.000Z',
+      cooldownUntil: null,
+      updatedAt: '2026-01-02T00:00:00.000Z',
+    })
+    assert.equal(savedHealth.modelId, OPENROUTER_MODEL)
+    assert.equal(
+      getModelHealth(db, { provider: 'openrouter', modelId: OPENROUTER_MODEL, slot: 1 }).successes,
+      1,
+    )
+    assert.equal(listModelHealth(db).length, 1)
+    saveModelHealth(db, {
+      ...savedHealth,
+      failures: 3,
+      cooldownUntil: '2026-01-03T00:00:00.000Z',
+    })
+    const updatedHealth = getModelHealth(db, {
+      provider: 'openrouter',
+      modelId: OPENROUTER_MODEL,
+      slot: 1,
+    })
+    assert.equal(updatedHealth.failures, 3)
+    assert.equal(updatedHealth.cooldownUntil, '2026-01-03T00:00:00.000Z')
+    assert.equal(listModelHealth(db).length, 1)
   } finally {
     db.close()
     rmSync(tempDir, { recursive: true, force: true })

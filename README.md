@@ -113,7 +113,7 @@ central-runner token endpoint returns only a short-lived repository-scoped token
 
 1. Generate a long random secret and store it on the hub as `HUB_EXECUTION_CALLBACK_SECRET`
    (`npx wrangler secret put HUB_EXECUTION_CALLBACK_SECRET` or `.env`/`.dev.vars` locally).
-2. Apply migrations (`0003_execution_runs.sql` through `0007_execution_run_plans.sql`). `0006` preserves any
+2. Apply migrations (`0003_execution_runs.sql` through `0008_model_health.sql`). `0006` preserves any
    existing `agent_config` row and does not read or migrate old GitHub Actions secret values.
 3. Keep `.github/workflows/open-agent-hub.yml` on the hub repository's default branch.
    Target repositories do not need a workflow. Existing copies can be removed manually after
@@ -151,7 +151,12 @@ central-runner token endpoint returns only a short-lived repository-scoped token
    fetches the model plan and task details from the hub before checkout, then
    tries each attempt within the timeout and inactivity limit, falling back on rate limits,
    transient provider errors, timeouts, unavailable models, and missing keys. Authentication,
-   user-input, and agent errors stop fallback immediately. Model switching happens only between
+   user-input, and agent errors stop fallback immediately. After each retryable failure the workflow
+   asks the hub's `runner/next-attempt` endpoint which model to try next; the hub records the
+   outcome in per-model health memory (cooldowns and counters), re-ranks the run's stored candidate
+   snapshot, and returns only a non-secret model/provider/slot reference. If the hub cannot be
+   reached, the workflow falls back to the remaining precomputed plan. Models in an active cooldown
+   are demoted in later runs but stay eligible as a last resort. Model switching happens only between
    complete attempts: each attempt is a separate `opencode run --model ...` process, never a model
    change inside one in-flight request, and the workspace is reset to the base commit before each
    retry so partial edits from a failed model do not carry over. Attempt output is forwarded to the
@@ -210,9 +215,10 @@ provider-specific GitHub Actions secrets (`OPEN_AGENT_HUB_OPENCODE_API_KEY`,
 credential slots) in the hub repository. In the workflow, the OpenCode provider key is passed to the
 OpenCode CLI as `OPENCODE_API_KEY`, OpenRouter as `OPENROUTER_API_KEY`, and Gemini as
 `GEMINI_API_KEY` (plus its Google aliases).
-D1 stores the provider credential slots, model entries, routing settings, and execution run routing
-metadata; the workflow fetches the ordered, non-secret model plan from the hub and needs no
-manual edits or legacy `OPEN_AGENT_HUB_MODEL_CONFIG` secret.
+D1 stores the provider credential slots, model entries, routing settings, per-model health memory,
+and execution run routing metadata; the workflow fetches the ordered, non-secret model plan from the
+hub and asks for dynamic next attempts without needing manual edits or legacy
+`OPEN_AGENT_HUB_MODEL_CONFIG` secret.
 
 ## API overview
 
@@ -224,7 +230,7 @@ manual edits or legacy `OPEN_AGENT_HUB_MODEL_CONFIG` secret.
 | `GET/POST /api/tasks`, `GET/PATCH/DELETE /api/tasks/:id` | Tasks; cancel active tasks and delete tasks. |
 | `POST /api/tasks/:id/runs`, `GET /api/tasks/:id/run`, `GET /api/execution/runs/:id` | Start a run and read real run state. |
 | `POST /api/execution/callback`, `GET /api/execution/config` | Workflow callback and provider config. |
-| `POST /api/execution/runner/context`, `POST /api/execution/runner/token` | Authenticated central workflow context and scoped target token. |
+| `POST /api/execution/runner/context`, `POST /api/execution/runner/next-attempt`, `POST /api/execution/runner/token` | Authenticated central workflow context, dynamic next-attempt routing, and scoped target token. |
 | `GET /api/github/status`, `POST /api/github/connect/{start,install,complete}` | GitHub App connection flow. |
 | `GET /api/github/repositories`, `POST /api/github/projects`, `POST /api/github/disconnect` | Repository selection and project creation. |
 | `GET/POST /api/github/model-key` | Legacy provider key statuses, active model selection, and per-provider key save (kept for compatibility). |

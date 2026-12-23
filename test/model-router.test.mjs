@@ -13,6 +13,12 @@ import {
   normalizeRouting,
   runModelPlan,
 } from '../server/model-router.mjs'
+import {
+  applyModelHealthOutcome,
+  cooldownSecondsForReason,
+  isModelCoolingDown,
+  modelHealthKey,
+} from '../server/model-health.mjs'
 
 const CREDENTIALS = [
   { id: 'mcr_or_1', provider: 'openrouter', slot: 1, validationStatus: 'unknown' },
@@ -461,4 +467,144 @@ test('routing diagnostics explain invalid credentials and empty eligible pools',
   assert.match(tagMessage, /capability tags/)
   assert.match(tagMessage, /fallback across tags/i)
   assert.match(tagMessage, /coding/)
+})
+
+test('model health outcomes set bounded cooldowns and recover on success', () => {
+  const now = Date.parse('2026-01-01T00:00:00.000Z')
+  const failed = applyModelHealthOutcome(
+    null,
+    {
+      provider: 'openrouter',
+      modelId: 'openrouter/a',
+      slot: 1,
+      outcome: 'failed',
+      reason: 'rate_limit',
+    },
+    now,
+  )
+  assert.equal(failed.failures, 1)
+  assert.equal(failed.consecutiveFailures, 1)
+  assert.equal(failed.lastOutcome, 'failed')
+  assert.equal(failed.lastReason, 'rate_limit')
+  assert.equal(failed.cooldownUntil, '2026-01-01T00:15:00.000Z')
+  assert.equal(isModelCoolingDown(failed, now), true)
+  assert.equal(isModelCoolingDown(failed, now + 15 * 60 * 1000), false)
+
+  const succeeded = applyModelHealthOutcome(
+    failed,
+    {
+      provider: 'openrouter',
+      modelId: 'openrouter/a',
+      slot: 1,
+      outcome: 'succeeded',
+      reason: 'completed',
+    },
+    now + 60 * 1000,
+  )
+  assert.equal(succeeded.successes, 1)
+  assert.equal(succeeded.failures, 1)
+  assert.equal(succeeded.consecutiveFailures, 0)
+  assert.equal(succeeded.cooldownUntil, null)
+  assert.equal(succeeded.lastReason, 'completed')
+
+  const missingKey = applyModelHealthOutcome(
+    null,
+    {
+      provider: 'gemini',
+      modelId: 'google/gemini-3.8-flash',
+      slot: 2,
+      outcome: 'failed',
+      reason: 'missing_key',
+    },
+    now,
+  )
+  assert.equal(missingKey.cooldownUntil, null)
+  assert.equal(missingKey.failures, 1)
+  assert.equal(modelHealthKey('gemini', 'google/gemini-3.8-flash', 2), 'gemini|google/gemini-3.8-flash|2')
+  assert.equal(cooldownSecondsForReason('transient'), 120)
+  assert.equal(cooldownSecondsForReason('agent_error'), 0)
+  assert.equal(
+    applyModelHealthOutcome(null, {
+      provider: 'openrouter',
+      modelId: 'openrouter/a',
+      slot: 1,
+      outcome: 'planned',
+    }),
+    null,
+  )
+})
+
+test('buildRoutingPlan demotes cooling models but keeps them as a last resort', () => {
+  const now = Date.parse('2026-01-01T00:00:00.000Z')
+  const models = [
+    model({
+      modelId: 'openrouter/priority/one',
+      displayName: 'Priority One',
+      priority: 1,
+      tags: ['coding'],
+    }),
+    model({
+      modelId: 'openrouter/priority/two',
+      displayName: 'Priority Two',
+      priority: 20,
+      tags: ['coding'],
+    }),
+    model({
+      modelId: 'openrouter/priority/three',
+      displayName: 'Priority Three',
+      priority: 30,
+      tags: ['coding'],
+    }),
+  ]
+  const health = [
+    {
+      provider: 'openrouter',
+      modelId: 'openrouter/priority/one',
+      slot: 1,
+      cooldownUntil: new Date(now + 10 * 60 * 1000).toISOString(),
+    },
+  ]
+  const plan = buildRoutingPlan({
+    prompt: 'Implement the coding feature',
+    credentials: CREDENTIALS,
+    routing: { maxAttempts: 2, fallbackAcrossTags: false, attemptTimeoutSeconds: 600 },
+    models,
+    health,
+    now,
+  })
+  assert.deepEqual(
+    plan.attempts.map((attempt) => attempt.modelId),
+    ['openrouter/priority/two', 'openrouter/priority/three'],
+  )
+  // With room for all models the cooling model is still eligible last.
+  const fullPlan = buildRoutingPlan({
+    prompt: 'Implement the coding feature',
+    credentials: CREDENTIALS,
+    routing: { maxAttempts: 3, fallbackAcrossTags: false, attemptTimeoutSeconds: 600 },
+    models,
+    health,
+    now,
+  })
+  assert.deepEqual(
+    fullPlan.attempts.map((attempt) => attempt.modelId),
+    ['openrouter/priority/two', 'openrouter/priority/three', 'openrouter/priority/one'],
+  )
+  // An expired cooldown no longer demotes the model.
+  const recoveredPlan = buildRoutingPlan({
+    prompt: 'Implement the coding feature',
+    credentials: CREDENTIALS,
+    routing: { maxAttempts: 3, fallbackAcrossTags: false, attemptTimeoutSeconds: 600 },
+    models,
+    health: [
+      {
+        ...health[0],
+        cooldownUntil: new Date(now - 1).toISOString(),
+      },
+    ],
+    now,
+  })
+  assert.deepEqual(
+    recoveredPlan.attempts.map((attempt) => attempt.modelId),
+    ['openrouter/priority/one', 'openrouter/priority/two', 'openrouter/priority/three'],
+  )
 })

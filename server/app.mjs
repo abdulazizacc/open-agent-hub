@@ -54,6 +54,7 @@ import {
 import { importLegacyData } from './migration.mjs'
 import {
   applyExecutionCallback,
+  claimNextModelAttempt,
   createExecutionGithubAdapter,
   ExecutionRunnerError,
   getRunnerContext,
@@ -581,7 +582,8 @@ export function createHubApp(options = {}) {
 
     if (
       pathname === '/api/execution/runner/context' ||
-      pathname === '/api/execution/runner/token'
+      pathname === '/api/execution/runner/token' ||
+      pathname === '/api/execution/runner/next-attempt'
     ) {
       if (method !== 'POST') {
         methodNotAllowed(res, ['POST'])
@@ -615,12 +617,14 @@ export function createHubApp(options = {}) {
         result =
           pathname === '/api/execution/runner/context'
             ? await getRunnerContext(executionStore, body, runnerRequestConfig)
-            : await getRunnerTargetToken(
-                executionStore,
-                githubActions,
-                body,
-                runnerRequestConfig,
-              )
+            : pathname === '/api/execution/runner/next-attempt'
+              ? await claimNextModelAttempt(executionStore, body)
+              : await getRunnerTargetToken(
+                  executionStore,
+                  githubActions,
+                  body,
+                  runnerRequestConfig,
+                )
       } catch (error) {
         throw runnerErrorToHttpError(error)
       }

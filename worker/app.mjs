@@ -52,6 +52,7 @@ import {
 import { importLegacyData } from './migration.mjs'
 import {
   applyExecutionCallback,
+  claimNextModelAttempt,
   createExecutionGithubAdapter,
   ExecutionRunnerError,
   getRunnerContext,
@@ -596,7 +597,11 @@ async function handleApi(request, url, method, config) {
     return jsonResponse(200, { task: result.task })
   }
 
-  if (pathname === '/api/execution/runner/context' || pathname === '/api/execution/runner/token') {
+  if (
+    pathname === '/api/execution/runner/context' ||
+    pathname === '/api/execution/runner/token' ||
+    pathname === '/api/execution/runner/next-attempt'
+  ) {
     if (method !== 'POST') throw methodNotAllowed(['POST'])
     if (!config.executionStore || !config.githubActions || !config.executionRunnerSecret) {
       throw new HttpError(503, 'execution_not_configured', 'Execution runner is not configured on this server.')
@@ -607,9 +612,12 @@ async function handleApi(request, url, method, config) {
     }
     const body = await readJsonBody(request, 64 * 1024)
     try {
-      const result = pathname.endsWith('/context')
-        ? await getRunnerContext(config.executionStore, body, config.runnerConfig)
-        : await getRunnerTargetToken(config.executionStore, config.githubActions, body, config.runnerConfig)
+      const result =
+        pathname === '/api/execution/runner/context'
+          ? await getRunnerContext(config.executionStore, body, config.runnerConfig)
+          : pathname === '/api/execution/runner/next-attempt'
+            ? await claimNextModelAttempt(config.executionStore, body)
+            : await getRunnerTargetToken(config.executionStore, config.githubActions, body, config.runnerConfig)
       return jsonResponse(200, result)
     } catch (error) {
       throw runnerErrorToHttpError(error)

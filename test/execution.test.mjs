@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import {
   applyExecutionCallback,
+  claimNextModelAttempt,
   ExecutionRunnerError,
   getRunnerContext,
   getRunnerTargetToken,
@@ -660,14 +661,19 @@ function createModelPoolStore({
   models = [],
   routing = { maxAttempts: 3, fallbackAcrossTags: true, attemptTimeoutSeconds: 1800 },
   legacyConfig = null,
+  health = [],
 }) {
   const store = createFakeStore({ task, project, connection })
   const routingByRun = new Map()
   const plansByRun = new Map()
+  const healthByKey = new Map(
+    health.map((record) => [`${record.provider}|${record.modelId}|${record.slot}`, { ...record }]),
+  )
   return {
     ...store,
     routingByRun,
     plansByRun,
+    healthByKey,
     async setExecutionRunPlan(runId, value) {
       plansByRun.set(runId, value)
     },
@@ -686,9 +692,24 @@ function createModelPoolStore({
     async getAgentConfig() {
       return legacyConfig
     },
+    async listModelHealth() {
+      return [...healthByKey.values()].map((record) => ({ ...record }))
+    },
+    async getModelHealth(identity) {
+      const record = healthByKey.get(
+        `${identity.provider}|${identity.modelId}|${identity.slot}`,
+      )
+      return record ? { ...record } : null
+    },
+    async saveModelHealth(record) {
+      healthByKey.set(`${record.provider}|${record.modelId}|${record.slot}`, { ...record })
+      return { ...record }
+    },
     async setExecutionRunRouting(runId, value) {
       routingByRun.set(runId, value)
       task.modelRouting = value
+      const run = await store.getExecutionRun(runId)
+      if (run) run.modelRouting = value
     },
   }
 }
@@ -751,13 +772,15 @@ test('startTaskRun dispatches a priority and capability routing plan and records
 
   const plan = await store.getExecutionRunPlan(started.run.id)
   assert.deepEqual(plan, {
-    attempts: [
+    candidates: [
       {
         modelId: 'openrouter/deepseek/deepseek-v4.1-flash',
         provider: 'openrouter',
         slot: 1,
         displayName: 'OpenRouter Coding',
         reason: 'capability:coding',
+        priority: 10,
+        matched: true,
       },
       {
         modelId: 'google/gemini-3.8-flash',
@@ -765,6 +788,8 @@ test('startTaskRun dispatches a priority and capability routing plan and records
         slot: 1,
         displayName: 'Gemini Coding',
         reason: 'general capability',
+        priority: 20,
+        matched: true,
       },
     ],
     maxAttempts: 2,
@@ -970,7 +995,7 @@ test('startTaskRun builds a fresh plan per run and leaves earlier run routing sn
   const firstRun = await startTaskRun(firstStore, github, firstTask.id)
   const firstPlan = await firstStore.getExecutionRunPlan(firstRun.run.id)
   assert.deepEqual(
-    firstPlan.attempts.map((attempt) => attempt.modelId),
+    firstPlan.candidates.map((attempt) => attempt.modelId),
     ['openrouter/z-ai/glm-5.3:free', 'openrouter/nvidia/nemotron-3.5-lightning:free'],
   )
   assert.deepEqual(
@@ -1008,13 +1033,15 @@ test('startTaskRun builds a fresh plan per run and leaves earlier run routing sn
   const secondRun = await startTaskRun(secondStore, github, secondTask.id)
   const secondPlan = await secondStore.getExecutionRunPlan(secondRun.run.id)
   assert.deepEqual(secondPlan, {
-    attempts: [
+    candidates: [
       {
         modelId: 'openrouter/custom/manual-model',
         provider: 'openrouter',
         slot: 1,
         displayName: 'Custom',
         reason: 'capability:coding',
+        priority: 1,
+        matched: true,
       },
     ],
     maxAttempts: 1,
@@ -1101,16 +1128,385 @@ test('startTaskRun keeps an existing legacy model config usable until pool model
 
   const plan = await store.getExecutionRunPlan(started.run.id)
   assert.deepEqual(plan, {
-    attempts: [
+    candidates: [
       {
         modelId: 'openrouter/deepseek/deepseek-v4.1-flash',
         provider: 'openrouter',
         slot: 1,
         displayName: 'openrouter/deepseek/deepseek-v4.1-flash',
         reason: 'legacy active model',
+        priority: 100,
+        matched: true,
       },
     ],
     maxAttempts: 1,
     timeoutSeconds: 1800,
   })
+})
+
+function routingModels() {
+  return [
+    {
+      id: 'mdl_a',
+      provider: 'openrouter',
+      modelId: 'openrouter/a-model',
+      displayName: 'Model A',
+      credentialId: 'mcr_or',
+      enabled: true,
+      priority: 10,
+      tags: ['coding'],
+    },
+    {
+      id: 'mdl_b',
+      provider: 'openrouter',
+      modelId: 'openrouter/b-model',
+      displayName: 'Model B',
+      credentialId: 'mcr_or',
+      enabled: true,
+      priority: 20,
+      tags: ['coding'],
+    },
+    {
+      id: 'mdl_c',
+      provider: 'openrouter',
+      modelId: 'openrouter/c-model',
+      displayName: 'Model C',
+      credentialId: 'mcr_or',
+      enabled: true,
+      priority: 30,
+      tags: ['coding'],
+    },
+    {
+      id: 'mdl_d',
+      provider: 'openrouter',
+      modelId: 'openrouter/d-model',
+      displayName: 'Model D',
+      credentialId: 'mcr_or',
+      enabled: true,
+      priority: 40,
+      tags: ['coding'],
+    },
+  ]
+}
+
+test('startTaskRun demotes cooling models and callbacks record model health memory', async () => {
+  const task = createTask({ prompt: 'Implement the coding feature and add tests' })
+  const now = Date.now()
+  const store = createModelPoolStore({
+    task,
+    credentials: [{ id: 'mcr_or', provider: 'openrouter', slot: 1, validationStatus: 'unknown' }],
+    models: routingModels(),
+    routing: { maxAttempts: 2, fallbackAcrossTags: false, attemptTimeoutSeconds: 300 },
+    health: [
+      {
+        provider: 'openrouter',
+        modelId: 'openrouter/a-model',
+        slot: 1,
+        successes: 0,
+        failures: 2,
+        consecutiveFailures: 2,
+        lastOutcome: 'failed',
+        lastReason: 'rate_limit',
+        lastFailureAt: new Date(now - 60_000).toISOString(),
+        cooldownUntil: new Date(now + 10 * 60 * 1000).toISOString(),
+        updatedAt: new Date(now - 60_000).toISOString(),
+      },
+    ],
+  })
+  const github = createFakeGithub({ workflow: { id: '42', path: 'open-agent-hub.yml' } })
+
+  const started = await startTaskRun(store, github, task.id)
+  assert.deepEqual(
+    started.task.modelRouting.attempts.map((attempt) => attempt.modelId),
+    ['openrouter/b-model', 'openrouter/c-model'],
+  )
+
+  const result = await applyExecutionCallback(store, {
+    taskId: task.id,
+    runId: started.run.id,
+    status: 'completed',
+    nonce: 'nonce-health-1',
+    logs: [{ id: 'log_1', at: '2026-01-01T00:00:00.000Z', level: 'success', message: 'done' }],
+    modelRouting: {
+      selectedModel: 'openrouter/c-model',
+      attempts: [
+        {
+          modelId: 'openrouter/b-model',
+          provider: 'openrouter',
+          outcome: 'failed',
+          reason: 'rate_limit',
+          detail: 'provider returned 429',
+        },
+        {
+          modelId: 'openrouter/c-model',
+          provider: 'openrouter',
+          outcome: 'succeeded',
+          reason: 'completed',
+        },
+      ],
+    },
+  })
+  assert.equal(result.task.status, 'completed')
+
+  const healthB = await store.getModelHealth({
+    provider: 'openrouter',
+    modelId: 'openrouter/b-model',
+    slot: 1,
+  })
+  assert.equal(healthB.failures, 1)
+  assert.equal(healthB.consecutiveFailures, 1)
+  assert.equal(healthB.lastReason, 'rate_limit')
+  assert.ok(Date.parse(healthB.cooldownUntil) > Date.now())
+  const healthC = await store.getModelHealth({
+    provider: 'openrouter',
+    modelId: 'openrouter/c-model',
+    slot: 1,
+  })
+  assert.equal(healthC.successes, 1)
+  assert.equal(healthC.consecutiveFailures, 0)
+  assert.equal(healthC.cooldownUntil, null)
+  const healthA = await store.getModelHealth({
+    provider: 'openrouter',
+    modelId: 'openrouter/a-model',
+    slot: 1,
+  })
+  assert.equal(healthA.failures, 2)
+})
+
+test('claimNextModelAttempt records failures, re-ranks candidates, is idempotent, and enforces the budget', async () => {
+  const task = createTask({ prompt: 'Implement the coding feature and add tests' })
+  const store = createModelPoolStore({
+    task,
+    credentials: [{ id: 'mcr_or', provider: 'openrouter', slot: 1, validationStatus: 'unknown' }],
+    models: routingModels(),
+    routing: { maxAttempts: 2, fallbackAcrossTags: false, attemptTimeoutSeconds: 600 },
+  })
+  const github = createFakeGithub({ workflow: { id: '42', path: 'open-agent-hub.yml' } })
+  const started = await startTaskRun(store, github, task.id)
+  const request = {
+    taskId: task.id,
+    runId: started.run.id,
+    targetRepository: 'o/r',
+  }
+
+  // The precomputed plan starts with A and B, while the stored snapshot keeps
+  // all four candidates for dynamic re-ranking.
+  const context = await getRunnerContext(store, request)
+  assert.deepEqual(
+    context.modelPlan.attempts.map((attempt) => attempt.modelId),
+    ['openrouter/a-model', 'openrouter/b-model'],
+  )
+
+  // Simulate another run marking B unhealthy while this run is in flight.
+  await store.saveModelHealth({
+    provider: 'openrouter',
+    modelId: 'openrouter/b-model',
+    slot: 1,
+    successes: 0,
+    failures: 1,
+    consecutiveFailures: 1,
+    lastOutcome: 'failed',
+    lastReason: 'transient',
+    lastFailureAt: new Date().toISOString(),
+    cooldownUntil: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+    updatedAt: new Date().toISOString(),
+  })
+
+  const failureA = {
+    ...request,
+    attemptedCount: 1,
+    attempt: {
+      modelId: 'openrouter/a-model',
+      provider: 'openrouter',
+      slot: 1,
+      outcome: 'failed',
+      reason: 'rate_limit',
+      detail: 'provider returned 429',
+    },
+  }
+  const first = await claimNextModelAttempt(store, failureA)
+  assert.equal(first.done, false)
+  assert.equal(first.attemptsUsed, 1)
+  assert.equal(first.maxAttempts, 2)
+  // C and D were outside the initial attempt list; C wins by priority.
+  assert.equal(first.attempt.modelId, 'openrouter/c-model')
+  assert.equal(first.attempt.slot, 1)
+
+  const healthA = await store.getModelHealth({
+    provider: 'openrouter',
+    modelId: 'openrouter/a-model',
+    slot: 1,
+  })
+  assert.equal(healthA.failures, 1)
+  assert.equal(healthA.lastReason, 'rate_limit')
+  assert.match(healthA.cooldownUntil, /^\d{4}-\d{2}-\d{2}T/)
+
+  // A repeated request for the same failure must not double-record health.
+  const replayed = await claimNextModelAttempt(store, failureA)
+  assert.equal(replayed.attempt.modelId, 'openrouter/c-model')
+  const healthAAgain = await store.getModelHealth({
+    provider: 'openrouter',
+    modelId: 'openrouter/a-model',
+    slot: 1,
+  })
+  assert.equal(healthAAgain.failures, 1)
+
+  const storedRouting = store.routingByRun.get(started.run.id)
+  assert.equal(storedRouting.attempts[0].outcome, 'failed')
+  assert.equal(storedRouting.attempts[0].modelId, 'openrouter/a-model')
+  assert.equal(storedRouting.attempts[1].outcome, 'planned')
+
+  const second = await claimNextModelAttempt(store, {
+    ...request,
+    attemptedCount: 2,
+    attempt: {
+      modelId: 'openrouter/c-model',
+      provider: 'openrouter',
+      slot: 1,
+      outcome: 'failed',
+      reason: 'timeout',
+    },
+  })
+  assert.equal(second.done, true)
+  assert.equal(second.attempt, null)
+  assert.equal(second.reason, 'attempts_exhausted')
+  assert.equal(second.attemptsUsed, 2)
+  const healthC = await store.getModelHealth({
+    provider: 'openrouter',
+    modelId: 'openrouter/c-model',
+    slot: 1,
+  })
+  assert.equal(healthC.failures, 1)
+  assert.equal(healthC.lastReason, 'timeout')
+
+  await assert.rejects(
+    claimNextModelAttempt(store, {
+      ...request,
+      attemptedCount: 3,
+      attempt: {
+        modelId: 'openrouter/c-model',
+        provider: 'openrouter',
+        slot: 1,
+        outcome: 'failed',
+        reason: 'timeout',
+      },
+    }),
+    (error) => {
+      assert.ok(error instanceof ExecutionRunnerError)
+      assert.equal(error.code, 'attempt_budget_exceeded')
+      assert.equal(error.status, 409)
+      return true
+    },
+  )
+
+  await assert.rejects(
+    claimNextModelAttempt(store, {
+      ...request,
+      attemptedCount: 1,
+      attempt: {
+        modelId: 'openrouter/unknown-model',
+        provider: 'openrouter',
+        slot: 1,
+        outcome: 'failed',
+        reason: 'timeout',
+      },
+    }),
+    (error) => {
+      assert.ok(error instanceof ExecutionRunnerError)
+      assert.equal(error.code, 'invalid_runner_request')
+      return true
+    },
+  )
+})
+
+test('claimNextModelAttempt does not retry earlier planned slots when a report was missed', async () => {
+  const task = createTask({ prompt: 'Implement the coding feature and add tests' })
+  const store = createModelPoolStore({
+    task,
+    credentials: [{ id: 'mcr_or', provider: 'openrouter', slot: 1, validationStatus: 'unknown' }],
+    models: routingModels(),
+    routing: { maxAttempts: 3, fallbackAcrossTags: false, attemptTimeoutSeconds: 600 },
+  })
+  const github = createFakeGithub({ workflow: { id: '42', path: 'open-agent-hub.yml' } })
+  const started = await startTaskRun(store, github, task.id)
+  const request = { taskId: task.id, runId: started.run.id, targetRepository: 'o/r' }
+
+  // The hub missed the report for attempt 1 (model A) and receives attempt 2
+  // (model B) only after the workflow fell back to the precomputed plan.
+  const next = await claimNextModelAttempt(store, {
+    ...request,
+    attemptedCount: 2,
+    attempt: {
+      modelId: 'openrouter/b-model',
+      provider: 'openrouter',
+      slot: 1,
+      outcome: 'failed',
+      reason: 'transient',
+    },
+  })
+  assert.equal(next.done, false)
+  assert.equal(next.attempt.modelId, 'openrouter/c-model')
+})
+
+test('callbacks record health only for attempts not already reported by next-attempt', async () => {
+  const task = createTask({ prompt: 'Implement the coding feature and add tests' })
+  const store = createModelPoolStore({
+    task,
+    credentials: [{ id: 'mcr_or', provider: 'openrouter', slot: 1, validationStatus: 'unknown' }],
+    models: routingModels(),
+    routing: { maxAttempts: 2, fallbackAcrossTags: false, attemptTimeoutSeconds: 600 },
+  })
+  const github = createFakeGithub({ workflow: { id: '42', path: 'open-agent-hub.yml' } })
+  const started = await startTaskRun(store, github, task.id)
+  const request = { taskId: task.id, runId: started.run.id, targetRepository: 'o/r' }
+
+  await claimNextModelAttempt(store, {
+    ...request,
+    attemptedCount: 1,
+    attempt: {
+      modelId: 'openrouter/a-model',
+      provider: 'openrouter',
+      slot: 1,
+      outcome: 'failed',
+      reason: 'transient',
+    },
+  })
+  await applyExecutionCallback(store, {
+    taskId: task.id,
+    runId: started.run.id,
+    status: 'failed',
+    nonce: 'nonce-callback-dedupe',
+    logs: [{ id: 'log_1', at: '2026-01-01T00:00:00.000Z', level: 'error', message: 'failed' }],
+    modelRouting: {
+      selectedModel: null,
+      attempts: [
+        {
+          modelId: 'openrouter/a-model',
+          provider: 'openrouter',
+          outcome: 'failed',
+          reason: 'transient',
+        },
+        {
+          modelId: 'openrouter/c-model',
+          provider: 'openrouter',
+          outcome: 'failed',
+          reason: 'rate_limit',
+        },
+      ],
+    },
+  })
+
+  const healthA = await store.getModelHealth({
+    provider: 'openrouter',
+    modelId: 'openrouter/a-model',
+    slot: 1,
+  })
+  assert.equal(healthA.failures, 1)
+  const healthC = await store.getModelHealth({
+    provider: 'openrouter',
+    modelId: 'openrouter/c-model',
+    slot: 1,
+  })
+  assert.equal(healthC.failures, 1)
+  assert.equal(healthC.lastReason, 'rate_limit')
 })

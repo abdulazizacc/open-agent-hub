@@ -953,6 +953,7 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
   const runnerSecret = 'worker-test-execution-runner-secret'
   const providerKey = 'sk-or-v1-worker-dispatch-secret-key-123456'
   const modelId = 'openrouter/deepseek/deepseek-v4.1-flash'
+  const secondModelId = 'openrouter/z-ai/glm-5.3:free'
   let server
   try {
     server = await startWorkerServer({
@@ -1004,6 +1005,18 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
       },
     })
     assert.equal(savedModel.status, 201, JSON.stringify(savedModel.body))
+    const savedSecondModel = await client.request('/api/github/model-pool/models', {
+      method: 'POST',
+      body: {
+        provider: 'openrouter',
+        modelId: secondModelId,
+        displayName: 'GLM Coding',
+        credentialId: credential.body.credential.id,
+        priority: 20,
+        tags: ['coding'],
+      },
+    })
+    assert.equal(savedSecondModel.status, 201, JSON.stringify(savedSecondModel.body))
     const task = await createTask(client, project.id, 'Add a regression test.')
 
     const config = await client.request('/api/execution/config')
@@ -1023,7 +1036,7 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
     assert.equal(startRun.body.task.modelRouting.selectedModel, null)
     assert.deepEqual(
       startRun.body.task.modelRouting.attempts.map((attempt) => attempt.outcome),
-      ['planned'],
+      ['planned', 'planned'],
     )
 
     assert.equal(mock.state.calls.dispatchWorkflow.length, 1)
@@ -1065,10 +1078,58 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
           displayName: 'DeepSeek Flash',
           reason: 'capability:coding',
         },
+        {
+          modelId: secondModelId,
+          provider: 'openrouter',
+          slot: 1,
+          displayName: 'GLM Coding',
+          reason: 'capability:coding',
+        },
       ],
-      maxAttempts: 1,
+      maxAttempts: 2,
       timeoutSeconds: 1800,
     })
+
+    const deniedNext = await client.request('/api/execution/runner/next-attempt', {
+      method: 'POST',
+      body: {
+        ...runnerRequest,
+        attemptedCount: 1,
+        attempt: {
+          modelId,
+          provider: 'openrouter',
+          slot: 1,
+          outcome: 'failed',
+          reason: 'rate_limit',
+        },
+      },
+      csrf: false,
+      headers: { 'x-execution-runner-secret': 'wrong' },
+    })
+    assert.equal(deniedNext.status, 401)
+    const nextAttempt = await client.request('/api/execution/runner/next-attempt', {
+      method: 'POST',
+      body: {
+        ...runnerRequest,
+        attemptedCount: 1,
+        attempt: {
+          modelId,
+          provider: 'openrouter',
+          slot: 1,
+          outcome: 'failed',
+          reason: 'rate_limit',
+        },
+      },
+      csrf: false,
+      headers: { 'x-execution-runner-secret': runnerSecret },
+    })
+    assert.equal(nextAttempt.status, 200, JSON.stringify(nextAttempt.body))
+    assert.equal(nextAttempt.body.done, false)
+    assert.equal(nextAttempt.body.attemptsUsed, 1)
+    assert.equal(nextAttempt.body.maxAttempts, 2)
+    assert.equal(nextAttempt.body.attempt.modelId, secondModelId)
+    assert.equal(nextAttempt.body.attempt.provider, 'openrouter')
+    assert.equal(nextAttempt.body.attempt.slot, 1)
     // Blank checks commands are omitted so GitHub accepts the dispatch.
     assert.equal('checks_command' in dispatched.inputs, false)
     assert.equal(JSON.stringify(startRun.body).includes(providerKey), false)
@@ -1100,7 +1161,7 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
         title: 'Add regression test',
       },
       modelRouting: {
-        selectedModel: modelId,
+        selectedModel: secondModelId,
         attempts: [
           {
             modelId,
@@ -1109,7 +1170,7 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
             reason: 'rate_limit',
           },
           {
-            modelId,
+            modelId: secondModelId,
             provider: 'openrouter',
             outcome: 'succeeded',
             reason: 'completed',
@@ -1129,7 +1190,7 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
     assert.equal(callback.body.task.tests.length, 1)
     assert.equal(callback.body.task.changedFiles.length, 1)
     assert.equal(callback.body.task.pullRequest.number, 3)
-    assert.equal(callback.body.task.modelRouting.selectedModel, modelId)
+    assert.equal(callback.body.task.modelRouting.selectedModel, secondModelId)
     assert.equal(callback.body.task.modelRouting.attempts.length, 2)
     assert.equal(callback.body.task.modelRouting.attempts[0].reason, 'rate_limit')
     assert.equal(
@@ -1144,7 +1205,7 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
       details.body.run.runUrl,
       'https://github.com/abdulazizacc/open-agent-hub/actions/runs/9001',
     )
-    assert.equal(details.body.run.modelRouting.selectedModel, modelId)
+    assert.equal(details.body.run.modelRouting.selectedModel, secondModelId)
     assert.equal(details.body.run.modelRouting.attempts.length, 2)
     assert.equal(details.body.run.modelRouting.attempts[0].reason, 'rate_limit')
 
