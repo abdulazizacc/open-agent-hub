@@ -503,13 +503,41 @@ jobs:
           echo "::add-mask::$TARGET_TOKEN"
           AUTH_B64=$(printf 'x-access-token:%s' "$TARGET_TOKEN" | base64 -w0)
           echo "::add-mask::$AUTH_B64"
-          git -c http.extraHeader="AUTHORIZATION: basic ${AUTH_B64}" \
+          export GIT_TERMINAL_PROMPT=0
+          REPO_URL="https://github.com/${TARGET_REPO}.git"
+          CLONE_LOG=$(mktemp)
+          if ! git -c http.extraHeader="AUTHORIZATION: basic ${AUTH_B64}" \
             clone --depth 1 --single-branch --branch "$DEFAULT_BRANCH" \
-            "https://github.com/${TARGET_REPO}.git" .
+            "$REPO_URL" . >/dev/null 2>"$CLONE_LOG"; then
+            CLONE_ERROR=$(tr '\r\n\t' '   ' < "$CLONE_LOG" 2>/dev/null | tr -s ' ' | cut -c1-400 || true)
+            rm -f "$CLONE_LOG"
+            BRANCHES=$(git -c http.extraHeader="AUTHORIZATION: basic ${AUTH_B64}" \
+              ls-remote --heads "$REPO_URL" 2>/dev/null | wc -l | tr -d '[:space:]') || BRANCHES=''
+            if [ "${BRANCHES:-}" != "0" ]; then
+              fail "Checking out ${TARGET_REPO} failed: ${CLONE_ERROR:-git clone failed.}"
+            fi
+            find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
+            git init -q -b "$DEFAULT_BRANCH" .
+            git remote add origin "$REPO_URL"
+            git config user.name "open-agent-hub[bot]"
+            git config user.email "open-agent-hub[bot]@users.noreply.github.com"
+            git commit --allow-empty -q -m "Initial commit"
+            printf '%s' "true" > "$STATE_DIR/empty-repository"
+            chmod 600 "$STATE_DIR/empty-repository"
+            echo "Initialized empty target repository on ${DEFAULT_BRANCH}."
+          else
+            rm -f "$CLONE_LOG"
+          fi
           unset TARGET_TOKEN AUTH_B64
           git config --local --unset-all http.extraHeader 2>/dev/null || true
           git config --local --unset-all credential.helper 2>/dev/null || true
-          git checkout -B "$TASK_BRANCH"
+          CHECKOUT_LOG=$(mktemp)
+          if ! git checkout -B "$TASK_BRANCH" >/dev/null 2>"$CHECKOUT_LOG"; then
+            CHECKOUT_ERROR=$(tr '\r\n\t' '   ' < "$CHECKOUT_LOG" 2>/dev/null | tr -s ' ' | cut -c1-400 || true)
+            rm -f "$CHECKOUT_LOG"
+            fail "Creating task branch ${TASK_BRANCH} failed: ${CHECKOUT_ERROR:-git checkout failed.}"
+          fi
+          rm -f "$CHECKOUT_LOG"
           git config user.name "open-agent-hub[bot]"
           git config user.email "open-agent-hub[bot]@users.noreply.github.com"
           BASE_SHA=$(git rev-parse --verify HEAD) || fail "The checked out commit could not be resolved."
@@ -1327,9 +1355,10 @@ jobs:
           ' "$HUB_URL" || fail "The Open Agent Hub URL must be a valid HTTPS URL."
           [ -n "${RUNNER_SECRET:-}" ] || fail "The Open Agent Hub runner secret is not configured."
           TARGET_REPO_FROM_STATE=$(cat "$STATE_DIR/target-repository.txt") || fail "The validated target repository is missing."
+          DEFAULT_BRANCH=$(cat "$STATE_DIR/default-branch.txt") || fail "The validated default branch is missing."
           TASK_BRANCH=$(cat "$STATE_DIR/branch-name.txt") || fail "The validated task branch is missing."
           TARGET_REPO="$TARGET_REPO_FROM_STATE"
-          export TARGET_REPO TASK_BRANCH
+          export TARGET_REPO DEFAULT_BRANCH TASK_BRANCH
           node <<'NODE'
           const fs = require('node:fs')
           const path = require('node:path')
@@ -1491,10 +1520,33 @@ jobs:
           echo "::add-mask::$TARGET_TOKEN"
           AUTH_B64=$(printf 'x-access-token:%s' "$TARGET_TOKEN" | base64 -w0)
           echo "::add-mask::$AUTH_B64"
+          export GIT_TERMINAL_PROMPT=0
           git config --local --unset-all credential.helper 2>/dev/null || true
           git config --global --unset-all credential.helper 2>/dev/null || true
-          git -c http.extraHeader="AUTHORIZATION: basic ${AUTH_B64}" \
-            push "https://github.com/${TARGET_REPO}.git" "HEAD:refs/heads/${TASK_BRANCH}"
+          REPO_URL="https://github.com/${TARGET_REPO}.git"
+          EMPTY_REPOSITORY=$(cat "$STATE_DIR/empty-repository" 2>/dev/null || true)
+          if [ "$EMPTY_REPOSITORY" = "true" ]; then
+            BASE_SHA=$(cat "$STATE_DIR/base-sha" 2>/dev/null || true)
+            case "$BASE_SHA" in
+              ''|*[!0-9a-fA-F]*) fail "The base commit for the empty repository is missing." ;;
+            esac
+            PUSH_LOG=$(mktemp)
+            if ! git -c http.extraHeader="AUTHORIZATION: basic ${AUTH_B64}" \
+              push "$REPO_URL" "${BASE_SHA}:refs/heads/${DEFAULT_BRANCH}" >/dev/null 2>"$PUSH_LOG"; then
+              PUSH_ERROR=$(tr '\r\n\t' '   ' < "$PUSH_LOG" 2>/dev/null | tr -s ' ' | cut -c1-400 || true)
+              rm -f "$PUSH_LOG"
+              fail "Pushing the initial base branch failed: ${PUSH_ERROR:-git push failed.}"
+            fi
+            rm -f "$PUSH_LOG"
+          fi
+          PUSH_LOG=$(mktemp)
+          if ! git -c http.extraHeader="AUTHORIZATION: basic ${AUTH_B64}" \
+            push "$REPO_URL" "HEAD:refs/heads/${TASK_BRANCH}" >/dev/null 2>"$PUSH_LOG"; then
+            PUSH_ERROR=$(tr '\r\n\t' '   ' < "$PUSH_LOG" 2>/dev/null | tr -s ' ' | cut -c1-400 || true)
+            rm -f "$PUSH_LOG"
+            fail "Pushing the task branch failed: ${PUSH_ERROR:-git push failed.}"
+          fi
+          rm -f "$PUSH_LOG"
           unset TARGET_TOKEN AUTH_B64
           printf '%s' "true" > "$STATE_DIR/branch-pushed"
           printf '%s' "Pushed branch ${TASK_BRANCH}." > "$STATE_DIR/commit-message"

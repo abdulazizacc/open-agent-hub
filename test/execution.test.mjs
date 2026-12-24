@@ -517,6 +517,11 @@ test('the workflow validates a non-secret model plan and falls back across bound
   assert.match(workflow, /\[REDACTED\]/)
   assert.match(workflow, /\[opencode\]/)
   assert.match(workflow, /timeoutKind/)
+  assert.match(workflow, /ls-remote --heads/)
+  assert.match(workflow, /commit --allow-empty/)
+  assert.match(workflow, /empty-repository/)
+  assert.match(workflow, /Checking out \$\{TARGET_REPO\} failed:/)
+  assert.match(workflow, /Creating task branch \$\{TASK_BRANCH\} failed:/)
 })
 
 test('startTaskRun reports a missing Actions permission clearly', async () => {
