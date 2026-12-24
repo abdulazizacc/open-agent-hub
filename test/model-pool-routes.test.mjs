@@ -89,7 +89,7 @@ async function setupPoolServer({
   const logs = []
   const server = await startTestServer({
     githubProvider: provider,
-    modelFetch: modelFetch ?? undefined,
+    modelFetch: modelFetch ?? (async () => mockProviderResponse(200, { data: [] })),
     logger: {
       error(...args) {
         logs.push(
@@ -147,6 +147,34 @@ function mockProviderResponse(status, payload) {
     text: async () => (typeof payload === 'string' ? payload : JSON.stringify(payload)),
   }
 }
+
+test('saving a key imports free catalog models without re-enabling existing entries', async () => {
+  const modelFetch = async () => mockProviderResponse(200, { data: [
+    { id: 'acme/coder:free', name: 'Acme Coder', pricing: { prompt: '0', completion: '0' } },
+    { id: 'acme/paid', name: 'Acme Paid', pricing: { prompt: '0.01', completion: '0.01' } },
+  ] })
+  const { server, client } = await setupPoolServer({ modelFetch })
+  try {
+    const saved = await saveCredential(client, { provider: 'openrouter', apiKey: OPENROUTER_KEY })
+    assert.equal(saved.status, 200)
+    assert.equal(saved.body.discoveredCount, 1)
+    let status = await client.request('/api/github/model-pool')
+    assert.deepEqual(status.body.models.map((entry) => entry.modelId), ['openrouter/acme/coder:free'])
+    assert.deepEqual(status.body.models[0].tags, ['coding'])
+    const disabled = await client.request(`/api/github/model-pool/models/${status.body.models[0].id}`, {
+      method: 'PATCH', body: { enabled: false },
+    })
+    assert.equal(disabled.status, 200)
+    const rotated = await saveCredential(client, {
+      provider: 'openrouter', slot: 1, apiKey: OPENROUTER_KEY_2,
+    })
+    assert.equal(rotated.body.discoveredCount, 0)
+    status = await client.request('/api/github/model-pool')
+    assert.equal(status.body.models[0].enabled, false)
+  } finally {
+    await server.close()
+  }
+})
 
 test('model pool routes require a session, CSRF, GitHub configuration, and connection', async () => {
   const unconfigured = await startTestServer()

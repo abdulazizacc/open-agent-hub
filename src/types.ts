@@ -288,6 +288,7 @@ export interface ModelPoolSaveResultItem {
 export interface ModelPoolCredentialSaveResponse {
   stored: boolean
   credential: ModelCredentialInfo | null
+  discoveredCount?: number
   results: ModelPoolSaveResultItem[]
 }
 

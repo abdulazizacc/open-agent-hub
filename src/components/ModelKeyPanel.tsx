@@ -547,7 +547,7 @@ export function ModelKeyPanel() {
           title: failed === 0 ? 'Provider key saved' : 'Provider key partially saved',
           message:
             failed === 0
-              ? `Saved ${response.credential?.label ?? 'the credential'} to GitHub Actions secrets. The raw key is not stored in the hub.`
+              ? `Saved ${response.credential?.label ?? 'the credential'} to GitHub Actions secrets and added ${response.discoveredCount ?? 0} available free models. The raw key is not stored in the hub.`
               : 'The hub secret was saved, but some project metadata could not be validated. Check the results below.',
         })
       } else {

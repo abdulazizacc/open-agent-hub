@@ -185,6 +185,34 @@ export function buildCredentialRecord({
   }
 }
 
+// Catalogs rarely publish task capabilities. Use conservative name hints and
+// leave all other models general so they remain eligible for every task.
+export function inferredModelTags(model) {
+  const name = `${model.modelId} ${model.label}`.toLowerCase()
+  const tags = []
+  if (/coder|coding|code|devstral/.test(name)) tags.push('coding')
+  if (/reason|think|deepseek-r1/.test(name)) tags.push('planning', 'review')
+  if (/flash|instant|lightning|mini/.test(name)) tags.push('fast')
+  return tags.length ? tags : ['general']
+}
+
+export function freeCatalogModels({ providerId, discovered, existingModels = [] }) {
+  if (!discovered?.ok || !Array.isArray(discovered.models)) return []
+  const provider = getModelProvider(providerId)
+  if (!provider) return []
+  const existing = new Set(existingModels.map((model) => model.modelId))
+  const seen = new Set()
+  return discovered.models.filter((model) => {
+    if (!model?.isFree || existing.has(model.modelId) || seen.has(model.modelId)) return false
+    if (!normalizeModelForProvider(providerId, model.modelId)) return false
+    // Catalogs without prices only advertise free-tier access. Limit those
+    // providers to the explicit free-tier list already exposed by the hub.
+    if (['gemini', 'nvidia', 'groq'].includes(providerId) && !provider.freeModels.includes(model.modelId)) return false
+    seen.add(model.modelId)
+    return true
+  }).slice(0, 40)
+}
+
 export async function saveCredentialSecretToProjects({
   githubProvider,
   projects = [],

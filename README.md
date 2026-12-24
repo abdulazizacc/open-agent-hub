@@ -133,8 +133,13 @@ central-runner token endpoint returns only a short-lived repository-scoped token
      Saving an existing slot rotates that slot's key. Raw keys are written to the hub repository's
      GitHub Actions secrets, never returned to the browser, and only metadata plus a
      masked key hint are stored in D1.
+     Saving a key also fetches that provider's current catalog and adds up to 40 newly discovered
+     free models to the pool. Existing model settings, including disabled models, are preserved.
+     Providers whose catalogs do not publish prices are limited to the hub's explicit free-tier list.
+     Catalog names provide conservative capability hints; otherwise models remain general. Healthy
+     general models at the same priority are spread across different task prompts.
    - Add multiple model entries per provider with a display name, enabled flag, priority (lower runs
-     first), and capability tags (`general`, `coding`, `planning`, `fast`, `simple`, `review`,
+     first among equally matching models), and capability tags (`general`, `coding`, `planning`, `fast`, `simple`, `review`,
      `docs`). The model picker lists free models by default: OpenCode free models such as
      `opencode/deepseek-v4.1-flash-free`, OpenRouter `:free` models, and Gemini Flash's free tier.
      Choose **Custom model id** to enter any other valid provider model id by hand. Free model

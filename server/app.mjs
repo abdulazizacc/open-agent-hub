@@ -96,6 +96,8 @@ import {
   buildCredentialRecord,
   buildModelPoolStatus,
   buildModelRecord,
+  freeCatalogModels,
+  inferredModelTags,
   mergeAgentRouting,
   planCredentialSlot,
   publicAgentModel,
@@ -1246,9 +1248,29 @@ export function createHubApp(options = {}) {
           if (planned.existing) updateModelCredential(db, record)
           else insertModelCredential(db, record)
         }
+        let discoveredCount = 0
+        if (stored) {
+          const discovered = await runModelDiscovery({
+            providerId: values.provider, apiKey: values.apiKey, fetchImpl: modelFetch, now,
+          })
+          for (const model of freeCatalogModels({
+            providerId: values.provider, discovered, existingModels: listAgentModels(db),
+          })) {
+            const built = buildModelRecord({
+              input: { provider: values.provider, credentialId: record.id,
+                modelId: model.modelId, displayName: model.label, tags: inferredModelTags(model) },
+              credential: record, now,
+            })
+            if (built.model) {
+              insertAgentModel(db, built.model)
+              discoveredCount += 1
+            }
+          }
+        }
         sendJson(res, 200, {
           stored,
           credential: stored ? publicModelCredential(record) : null,
+          discoveredCount,
           results,
         })
         return

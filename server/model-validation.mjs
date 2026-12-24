@@ -564,6 +564,10 @@ export async function discoverProviderModels({
             /:free$/i.test(bare) ||
             /-free$/i.test(bare) ||
             (entry.pricing &&
+              entry.pricing.prompt !== null && entry.pricing.prompt !== undefined &&
+              entry.pricing.completion !== null && entry.pricing.completion !== undefined &&
+              String(entry.pricing.prompt).trim() !== '' &&
+              String(entry.pricing.completion).trim() !== '' &&
               Number(entry.pricing.prompt) === 0 &&
               Number(entry.pricing.completion) === 0)
           return {

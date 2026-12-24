@@ -156,14 +156,13 @@ test('buildRoutingPlan orders enabled models by capability tags and priority wit
   assert.ok(plan.taskTags.includes('coding'))
   assert.equal(plan.maxAttempts, 3)
   assert.equal(plan.timeoutSeconds, 600)
-  // General-tagged and coding-tagged models match; priority breaks ties ahead
-  // of capability specificity.
+  // Specific task tags lead general models, then priority orders peers.
   assert.deepEqual(
     plan.attempts.map((attempt) => [attempt.modelId, attempt.slot, attempt.reason]),
     [
-      ['google/gemini-3.8-flash', 1, 'general capability'],
       ['openrouter/coding/first', 2, 'capability:coding'],
       ['openrouter/coding/second', 1, 'capability:coding'],
+      ['google/gemini-3.8-flash', 1, 'general capability'],
     ],
   )
 })
@@ -212,6 +211,21 @@ test('buildRoutingPlan can fall back across unmatched tags and respects maxAttem
     withoutFallback.attempts.map((attempt) => attempt.modelId),
     ['google/gemini-3.8-flash'],
   )
+})
+
+test('equal-priority general models rotate deterministically across tasks', () => {
+  const models = ['alpha', 'bravo', 'charlie'].map((name) => model({
+    modelId: `openrouter/example/${name}:free`, displayName: name,
+    priority: 100, tags: ['general'],
+  }))
+  const firstChoices = new Set()
+  for (const prompt of ['Fix the login button', 'Write onboarding docs', 'Investigate a slow query', 'Add a test']) {
+    const input = { prompt, models, credentials: CREDENTIALS }
+    const first = buildRoutingPlan(input).attempts[0].modelId
+    assert.equal(buildRoutingPlan(input).attempts[0].modelId, first)
+    firstChoices.add(first)
+  }
+  assert.ok(firstChoices.size > 1)
 })
 
 test('buildRoutingPlan skips a mismatched provider credential and uses legacy config only when the pool is empty', () => {

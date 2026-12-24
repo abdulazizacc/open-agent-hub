@@ -96,6 +96,8 @@ import {
   buildCredentialRecord,
   buildModelPoolStatus,
   buildModelRecord,
+  freeCatalogModels,
+  inferredModelTags,
   mergeAgentRouting,
   planCredentialSlot,
   publicAgentModel,
@@ -1225,9 +1227,29 @@ async function handleApi(request, url, method, config) {
         if (planned.existing) await updateModelCredential(db, record)
         else await insertModelCredential(db, record)
       }
+      let discoveredCount = 0
+      if (stored) {
+        const discovered = await runModelDiscovery({
+          providerId: values.provider, apiKey: values.apiKey, fetchImpl: config.modelFetch, now,
+        })
+        for (const model of freeCatalogModels({
+          providerId: values.provider, discovered, existingModels: await listAgentModels(db),
+        })) {
+          const built = buildModelRecord({
+            input: { provider: values.provider, credentialId: record.id,
+              modelId: model.modelId, displayName: model.label, tags: inferredModelTags(model) },
+            credential: record, now,
+          })
+          if (built.model) {
+            await insertAgentModel(db, built.model)
+            discoveredCount += 1
+          }
+        }
+      }
       return jsonResponse(200, {
         stored,
         credential: stored ? publicModelCredential(record) : null,
+        discoveredCount,
         results,
       })
     }

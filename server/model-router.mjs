@@ -132,6 +132,14 @@ function priorityThenName(a, b) {
   )
 }
 
+function stableHash(value) {
+  let hash = 2166136261
+  for (let index = 0; index < value.length; index += 1) {
+    hash = Math.imul(hash ^ value.charCodeAt(index), 16777619)
+  }
+  return hash >>> 0
+}
+
 function healthLookup(health) {
   const byKey = new Map()
   if (!Array.isArray(health)) return byKey
@@ -166,8 +174,8 @@ export function computeHealthPenalty(record) {
 }
 
 /**
- * Order routing candidates with healthy models first, then capability-tag
- * matches, smart health/reliability scoring combined with priority, and
+ * Order routing candidates with healthy models first, then specific task-tag
+ * matches, general matches, and health/reliability scoring combined with priority, and
  * display/model name. When `avoidProviders` is provided, candidates from other
  * providers are preferred over providers that just hit a rate limit/auth issue
  * in the current run. Models in an active cooldown are demoted (ordered by
@@ -175,7 +183,7 @@ export function computeHealthPenalty(record) {
  */
 export function orderRoutingCandidates(
   candidates = [],
-  { health = [], now = Date.now(), avoidProviders = [] } = {},
+  { health = [], now = Date.now(), avoidProviders = [], taskSeed = '' } = {},
 ) {
   const byKey = healthLookup(health)
   const avoided = new Set(Array.isArray(avoidProviders) ? avoidProviders : [])
@@ -205,8 +213,14 @@ export function orderRoutingCandidates(
       if (Boolean(a.candidate.matched) !== Boolean(b.candidate.matched)) {
         return a.candidate.matched ? -1 : 1
       }
+      if (Boolean(a.candidate.matchedTags?.length) !== Boolean(b.candidate.matchedTags?.length)) {
+        return a.candidate.matchedTags?.length ? -1 : 1
+      }
       return (
         a.effectiveScore - b.effectiveScore ||
+        (taskSeed
+          ? stableHash(`${taskSeed}:${a.candidate.modelId}`) - stableHash(`${taskSeed}:${b.candidate.modelId}`)
+          : 0) ||
         priorityThenName(a.candidate, b.candidate)
       )
     })
@@ -321,7 +335,7 @@ export function buildRoutingPlan({
       matchedTags: matchedTags(tags, taskTags),
     })
   }
-  const ordered = orderRoutingCandidates(candidates, { health, now })
+  const ordered = orderRoutingCandidates(candidates, { health, now, taskSeed: prompt })
   const eligible = settings.fallbackAcrossTags
     ? ordered
     : ordered.filter((candidate) => candidate.matched)
