@@ -69,6 +69,20 @@ export interface Task {
   approvalNote?: string
   errorMessage?: string
   modelRouting?: TaskModelRouting
+  catalogPreflight?: CatalogPreflightSnapshot
+}
+
+export interface CatalogPreflightResult {
+  provider: string
+  slot: number
+  status: string
+  complete: boolean
+  modelIds: string[]
+}
+
+export interface CatalogPreflightSnapshot {
+  results: CatalogPreflightResult[]
+  createdAt: string
 }
 
 export interface HubData {

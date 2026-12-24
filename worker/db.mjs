@@ -984,7 +984,7 @@ export async function setAgentRouting(db, routing, updatedAt = new Date().toISOS
          updated_at = excluded.updated_at`,
     )
     .bind(
-      normalized.maxAttempts,
+      normalized.maxAttempts ?? 0,
       normalized.fallbackAcrossTags ? 1 : 0,
       normalized.attemptTimeoutSeconds,
       updatedAt,
@@ -1057,6 +1057,16 @@ export async function getExecutionRunPlan(db, runId) {
   } catch {
     return null
   }
+}
+
+export async function setExecutionRunPreflight(db, runId, results, createdAt = new Date().toISOString()) {
+  await db.prepare('INSERT INTO execution_run_preflight (run_id, results_json, created_at) VALUES (?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET results_json = excluded.results_json, created_at = excluded.created_at').bind(runId, JSON.stringify(results), createdAt).run()
+}
+
+export async function getExecutionRunPreflight(db, runId) {
+  const row = await db.prepare('SELECT results_json, created_at FROM execution_run_preflight WHERE run_id = ?').bind(runId).first()
+  if (!row) return null
+  try { return { results: JSON.parse(row.results_json), createdAt: row.created_at } } catch { return null }
 }
 
 function toModelHealth(row) {
@@ -1172,6 +1182,8 @@ export function createExecutionStore(db) {
     async getExecutionRunPlan(runId) {
       return getExecutionRunPlan(db, runId)
     },
+    async setExecutionRunPreflight(runId, results) { await setExecutionRunPreflight(db, runId, results) },
+    async getExecutionRunPreflight(runId) { return getExecutionRunPreflight(db, runId) },
     async getTask(id) {
       return getTask(db, id)
     },

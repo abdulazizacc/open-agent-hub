@@ -59,6 +59,8 @@ const RETRYABLE_ATTEMPT_REASONS = new Set([
   'timeout',
   'model_unavailable',
   'missing_key',
+  'authentication',
+  'provider_error',
 ])
 
 function clampInt(value, min, max, fallback) {
@@ -481,8 +483,8 @@ export function describeEmptyRoutingPlan(plan) {
 export function classifyProviderFailure(input) {
   if (input && typeof input === 'object' && !Array.isArray(input)) {
     const structured = input.errorType ?? input.type ?? input.status
-    if (typeof structured === 'string') {
-      const normalized = structured.toLowerCase().replace(/[ -]/g, '_')
+    if (typeof structured === 'string' || typeof structured === 'number') {
+      const normalized = String(structured).toLowerCase().replace(/[ -]/g, '_')
       if (['rate_limit', 'rate_limited', '429'].includes(normalized)) return 'rate_limit'
       if (['timeout', 'timed_out'].includes(normalized)) return 'timeout'
       if (['missing_key', 'model_unavailable', 'user_input', 'authentication', 'provider_error'].includes(normalized)) return normalized

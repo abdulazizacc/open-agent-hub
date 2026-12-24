@@ -55,6 +55,7 @@ const PLAN_CANDIDATE_KEYS = [
 const STORED_PLAN_KEYS = ['candidates', 'maxAttempts', 'timeoutSeconds']
 const NEXT_ATTEMPT_REQUEST_KEYS = ['attemptedCount', 'attempt']
 const NEXT_ATTEMPT_KEYS = ['modelId', 'provider', 'slot', 'outcome', 'reason', 'detail']
+const PREFLIGHT_RESULT_KEYS = ['provider', 'slot', 'status', 'modelIds', 'complete', 'suggestions']
 
 export class ExecutionRunnerError extends Error {
   constructor(code, message, status = 409) {
@@ -63,6 +64,44 @@ export class ExecutionRunnerError extends Error {
     this.code = code
     this.status = status
   }
+}
+
+// A catalog is evidence only when the provider says it is complete.  Runner
+// outages, pagination, malformed payloads and rate limits deliberately leave
+// the existing plan untouched.
+export function evaluateCatalogPreflight(plan, results) {
+  const safe = Array.isArray(results) ? results : []
+  const byCredential = new Map(safe.map((entry) => [`${entry.provider}|${entry.slot}`, entry]))
+  const skipped = []
+  const eligible = []
+  for (const candidate of plan?.candidates ?? []) {
+    const result = byCredential.get(`${candidate.provider}|${candidate.slot}`)
+    const authoritative = result && result.status === 'ok' && result.complete === true && Array.isArray(result.modelIds)
+    if (authoritative && !result.modelIds.includes(candidate.modelId)) {
+      skipped.push({ ...candidate, outcome: 'skipped', reason: 'model_not_in_catalog' })
+    } else eligible.push(candidate)
+  }
+  return { eligible, skipped, results: safe.map((entry) => ({
+    provider: entry.provider, slot: entry.slot, status: entry.status,
+    complete: entry.complete === true, modelIds: Array.isArray(entry.modelIds) ? entry.modelIds.slice(0, 5000) : [],
+    ...(Array.isArray(entry.suggestions) ? { suggestions: entry.suggestions.slice(0, 20) } : {}),
+  })) }
+}
+
+export function validateCatalogPreflightPayload(payload) {
+  if (!isRecord(payload) || !Array.isArray(payload.results) || payload.results.length > 30) {
+    throw new ExecutionRunnerError('invalid_runner_request', 'Catalog preflight results must be an array.', 400)
+  }
+  return payload.results.map((entry) => {
+    if (!isRecord(entry) || !hasOnlyAllowedKeys(entry, PREFLIGHT_RESULT_KEYS) ||
+      typeof entry.provider !== 'string' || !PROVIDER_ID_PATTERN.test(entry.provider) ||
+      !isValidCredentialSlot(entry.slot) || !['ok', 'timeout', 'rate_limited', 'incomplete', 'invalid'].includes(entry.status)) {
+      throw new ExecutionRunnerError('invalid_runner_request', 'Invalid catalog preflight result.', 400)
+    }
+    return { provider: entry.provider, slot: entry.slot, status: entry.status,
+      complete: entry.complete === true, modelIds: Array.isArray(entry.modelIds) ? entry.modelIds.filter((id) => typeof id === 'string' && MODEL_ID_PATTERN.test(id)).slice(0, 5000) : [],
+      suggestions: Array.isArray(entry.suggestions) ? entry.suggestions.filter((id) => typeof id === 'string' && MODEL_ID_PATTERN.test(id)).slice(0, 20) : [] }
+  })
 }
 
 function isRecord(value) {
@@ -924,6 +963,24 @@ export async function getRunnerContext(store, input, _config = {}) {
         : '',
     modelPlan: toRunnerModelPlan(storedModelPlan),
   }
+}
+
+export async function recordRunnerCatalogPreflight(store, input) {
+  const request = validateRunnerRequestPayload(input)
+  const results = validateCatalogPreflightPayload(input)
+  const context = await loadRunnerTargetContext(store, request)
+  const stored = await store.getExecutionRunPlan?.(context.run.id)
+  const plan = validateStoredModelPlan(stored)
+  if (!plan) throw new ExecutionRunnerError('model_plan_invalid', 'The model plan for this run is invalid.', 409)
+  const evaluated = evaluateCatalogPreflight(plan, results)
+  const nextPlan = { ...stored, candidates: evaluated.eligible, maxAttempts: Math.min(stored.maxAttempts, evaluated.eligible.length) }
+  if (typeof store.setExecutionRunPlan === 'function') await store.setExecutionRunPlan(context.run.id, nextPlan)
+  if (typeof store.setExecutionRunRouting === 'function') await store.setExecutionRunRouting(context.run.id, {
+    selectedModel: null,
+    attempts: evaluated.skipped.map((entry) => ({ modelId: entry.modelId, provider: entry.provider, outcome: 'skipped', reason: 'model_not_in_catalog' })),
+  })
+  if (typeof store.setExecutionRunPreflight === 'function') await store.setExecutionRunPreflight(context.run.id, evaluated.results)
+  return { skipped: evaluated.skipped.map(({ modelId, provider, slot, displayName, reason }) => ({ modelId, provider, slot, displayName, reason })), eligibleCount: evaluated.eligible.length, results: evaluated.results }
 }
 
 export async function getRunnerTargetToken(store, github, input, _config = {}) {

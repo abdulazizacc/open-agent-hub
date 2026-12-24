@@ -67,6 +67,7 @@ import {
   createExecutionGithubAdapter,
   ExecutionRunnerError,
   getRunnerContext,
+  recordRunnerCatalogPreflight,
   getRunnerTargetToken,
   startTaskRun,
   syncTaskRun,
@@ -613,6 +614,7 @@ export function createHubApp(options = {}) {
       pathname === '/api/execution/runner/context' ||
       pathname === '/api/execution/runner/token' ||
       pathname === '/api/execution/runner/next-attempt'
+      || pathname === '/api/execution/runner/catalog-preflight'
     ) {
       if (method !== 'POST') {
         methodNotAllowed(res, ['POST'])
@@ -648,6 +650,8 @@ export function createHubApp(options = {}) {
             ? await getRunnerContext(executionStore, body, runnerRequestConfig)
             : pathname === '/api/execution/runner/next-attempt'
               ? await claimNextModelAttempt(executionStore, body)
+              : pathname === '/api/execution/runner/catalog-preflight'
+                ? await recordRunnerCatalogPreflight(executionStore, body)
               : await getRunnerTargetToken(
                   executionStore,
                   githubActions,

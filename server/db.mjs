@@ -189,6 +189,12 @@ CREATE TABLE IF NOT EXISTS execution_run_plans (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS execution_run_preflight (
+  run_id TEXT PRIMARY KEY REFERENCES execution_runs(id) ON DELETE CASCADE,
+  results_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS model_health (
   provider TEXT NOT NULL,
   model_id TEXT NOT NULL,
@@ -602,6 +608,10 @@ function loadLatestTaskRouting(db, task) {
   task.modelRouting = {
     selectedModel: row.model_id ?? null,
     attempts: parseAttemptsJson(row.attempts_json),
+  }
+  const preflight = db.prepare(`SELECT p.results_json, p.created_at FROM execution_run_preflight p JOIN execution_runs e ON e.id = p.run_id WHERE e.task_id = ? ORDER BY e.created_at DESC, e.rowid DESC LIMIT 1`).get(task.id)
+  if (preflight) {
+    try { task.catalogPreflight = { results: JSON.parse(preflight.results_json), createdAt: preflight.created_at } } catch {}
   }
   return task
 }
@@ -1162,7 +1172,7 @@ export function setAgentRouting(db, routing, updatedAt = new Date().toISOString(
        attempt_timeout_seconds = excluded.attempt_timeout_seconds,
        updated_at = excluded.updated_at`,
   ).run(
-    normalized.maxAttempts,
+    normalized.maxAttempts ?? 0,
     normalized.fallbackAcrossTags ? 1 : 0,
     normalized.attemptTimeoutSeconds,
     updatedAt,
@@ -1221,6 +1231,16 @@ export function getExecutionRunPlan(db, runId) {
   } catch {
     return null
   }
+}
+
+export function setExecutionRunPreflight(db, runId, results, createdAt = new Date().toISOString()) {
+  db.prepare('INSERT INTO execution_run_preflight (run_id, results_json, created_at) VALUES (?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET results_json = excluded.results_json, created_at = excluded.created_at').run(runId, JSON.stringify(results), createdAt)
+}
+
+export function getExecutionRunPreflight(db, runId) {
+  const row = db.prepare('SELECT results_json, created_at FROM execution_run_preflight WHERE run_id = ?').get(runId)
+  if (!row) return null
+  try { return { results: JSON.parse(row.results_json), createdAt: row.created_at } } catch { return null }
 }
 
 function toModelHealth(row) {
@@ -1332,6 +1352,8 @@ export function createExecutionStore(db) {
     async getExecutionRunPlan(runId) {
       return getExecutionRunPlan(db, runId)
     },
+    async setExecutionRunPreflight(runId, results) { setExecutionRunPreflight(db, runId, results) },
+    async getExecutionRunPreflight(runId) { return getExecutionRunPreflight(db, runId) },
     async getTask(id) {
       return getTask(db, id)
     },

@@ -331,7 +331,7 @@ test('credentials save up to three slots per provider without storing or returni
       assert.ok(provider.modelPrefixes.length > 0)
     }
     assert.deepEqual(initial.body.routing, {
-      maxAttempts: 3,
+      maxAttempts: null,
       fallbackAcrossTags: true,
       attemptTimeoutSeconds: 1800,
     })
@@ -704,10 +704,10 @@ test('model pool manages multiple models per provider and routing settings', asy
 
     const routingDefault = await client.request('/api/github/model-pool/routing', {
       method: 'PUT',
-      body: { maxAttempts: 4, fallbackAcrossTags: false, attemptTimeoutSeconds: 120 },
+      body: { fallbackAcrossTags: false, attemptTimeoutSeconds: 120 },
     })
     assert.equal(routingDefault.status, 200, JSON.stringify(routingDefault.body))
-    assert.equal(routingDefault.body.routing.maxAttempts, 4)
+    assert.equal(routingDefault.body.routing.maxAttempts, null)
     assert.equal(routingDefault.body.routing.fallbackAcrossTags, false)
     assert.equal(routingDefault.body.routing.attemptTimeoutSeconds, 120)
     assert.ok(routingDefault.body.routing.updatedAt)
@@ -716,17 +716,17 @@ test('model pool manages multiple models per provider and routing settings', asy
       method: 'PUT',
       body: { attemptTimeoutSeconds: 3600 },
     })
-    assert.equal(overBudget.status, 422)
-    assert.match(overBudget.body.error.fields.attemptTimeoutSeconds, /140 minutes/)
+    assert.equal(overBudget.status, 200)
+    assert.equal(overBudget.body.routing.attemptTimeoutSeconds, 3600)
 
     const routingPartial = await client.request('/api/github/model-pool/routing', {
       method: 'PUT',
-      body: { maxAttempts: 2 },
+      body: { fallbackAcrossTags: false },
     })
     assert.equal(routingPartial.status, 200)
-    assert.equal(routingPartial.body.routing.maxAttempts, 2)
+    assert.equal(routingPartial.body.routing.maxAttempts, null)
     assert.equal(routingPartial.body.routing.fallbackAcrossTags, false)
-    assert.equal(routingPartial.body.routing.attemptTimeoutSeconds, 120)
+    assert.equal(routingPartial.body.routing.attemptTimeoutSeconds, 3600)
 
     for (const body of [
       {},
@@ -763,7 +763,7 @@ test('model pool manages multiple models per provider and routing settings', asy
     const status = await client.request('/api/github/model-pool')
     assert.equal(status.status, 200)
     assert.equal(status.body.models.length, 2)
-    assert.deepEqual(status.body.routing.maxAttempts, 2)
+    assert.equal(status.body.routing.maxAttempts, null)
     assertNoSecrets(status.body, [OPENROUTER_KEY, GEMINI_KEY])
   } finally {
     await server.close()
@@ -1254,7 +1254,7 @@ test('0006 model pool migration is repeatable and preserves existing configurati
     // Existing databases without a routing row get normalized defaults.
     const routing = getAgentRouting(db)
     assert.deepEqual(routing, {
-      maxAttempts: 3,
+      maxAttempts: null,
       fallbackAcrossTags: true,
       attemptTimeoutSeconds: 1800,
     })

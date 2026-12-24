@@ -86,6 +86,19 @@ function TaskModelRouting({ task }: { task: Task }) {
   )
 }
 
+function TaskCatalogPreflight({ task }: { task: Task }) {
+  const snapshot = task.catalogPreflight
+  if (!snapshot) return null
+  const skipped = task.modelRouting?.attempts.filter((entry) => entry.reason === 'model_not_in_catalog') ?? []
+  return (
+    <section className="details-subsection" aria-labelledby="catalog-heading">
+      <h3 id="catalog-heading" className="details-subsection-title">Catalog preflight</h3>
+      <p className="muted small">Checked {formatDateTime(snapshot.createdAt)}. {snapshot.results.filter((entry) => entry.status === 'ok' && entry.complete).length} authoritative catalog(s) confirmed.</p>
+      {skipped.length > 0 ? <p className="muted">Skipped: {skipped.map((entry) => entry.modelId).join(', ')}</p> : <p className="muted">No models were skipped by catalog evidence.</p>}
+    </section>
+  )
+}
+
 function TaskProgress({ task }: { task: Task }) {
   const steps: readonly TaskStatus[] =
     task.status === 'failed'
@@ -619,6 +632,7 @@ export default function TaskDetailPage() {
           </section>
 
           <TaskModelRouting task={task} />
+          <TaskCatalogPreflight task={task} />
 
           <section className="details-subsection" aria-labelledby="logs-heading">
             <div className="response-section-heading">

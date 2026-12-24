@@ -1623,17 +1623,17 @@ test('Worker persists the model pool, multiple slots, and routing in D1 without 
 
     const routing = await client.request('/api/github/model-pool/routing', {
       method: 'PUT',
-      body: { maxAttempts: 4, fallbackAcrossTags: false, attemptTimeoutSeconds: 240 },
+      body: { fallbackAcrossTags: false, attemptTimeoutSeconds: 240 },
     })
     assert.equal(routing.status, 200, JSON.stringify(routing.body))
-    assert.equal(routing.body.routing.maxAttempts, 4)
+    assert.equal(routing.body.routing.maxAttempts, null)
 
     const overBudget = await client.request('/api/github/model-pool/routing', {
       method: 'PUT',
       body: { attemptTimeoutSeconds: 3600 },
     })
-    assert.equal(overBudget.status, 422)
-    assert.match(overBudget.body.error.fields.attemptTimeoutSeconds, /140 minutes/)
+    assert.equal(overBudget.status, 200)
+    assert.equal(overBudget.body.routing.attemptTimeoutSeconds, 3600)
 
     const status = await client.request('/api/github/model-pool')
     assert.equal(status.status, 200, JSON.stringify(status.body))

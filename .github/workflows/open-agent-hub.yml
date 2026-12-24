@@ -574,6 +574,55 @@ jobs:
           set -euo pipefail
           npm install --global @opencode/cli@2.0.32
 
+      - name: Catalog preflight
+        id: catalog_preflight
+        timeout-minutes: 5
+        env:
+          STATE_DIR: ${{ runner.temp }}/open-agent-hub
+          HUB_URL: ${{ vars.OPEN_AGENT_HUB_URL }}
+          RUNNER_SECRET: ${{ secrets.OPEN_AGENT_HUB_RUNNER_SECRET }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          TASK_ID: ${{ inputs.task_id }}
+          RUN_ID: ${{ inputs.run_id }}
+          TARGET_REPO: ${{ inputs.target_repository }}
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs')
+          const path = require('node:path')
+          ;(async () => {
+          const state = process.env.STATE_DIR
+          const plan = JSON.parse(fs.readFileSync(path.join(state, 'model-plan.json'), 'utf8'))
+          const keys = { opencode: 'OPEN_AGENT_HUB_OPENCODE_API_KEY', openrouter: 'OPEN_AGENT_HUB_OPENROUTER_API_KEY', gemini: 'OPEN_AGENT_HUB_GEMINI_API_KEY', nvidia: 'OPEN_AGENT_HUB_NVIDIA_API_KEY', groq: 'OPEN_AGENT_HUB_GROQ_API_KEY' }
+          const urls = { opencode: 'https://opencode.ai/inference/v1/models', openrouter: 'https://openrouter.ai/api/v1/models', gemini: 'https://generativelanguage.googleapis.com/v1beta/models', nvidia: 'https://integrate.api.nvidia.com/v1/models', groq: 'https://api.groq.com/openai/v1/models' }
+          const groups = new Map()
+          for (const m of plan.attempts || []) groups.set(`${m.provider}|${m.slot}`, m)
+          const results = []
+          for (const [key, m] of groups) {
+            const apiKey = process.env[`${keys[m.provider]}${m.slot === 1 ? '' : `_${m.slot}`}`] || ''
+            const result = { provider: m.provider, slot: m.slot, status: 'timeout', complete: false, modelIds: [] }
+            try {
+              const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), 8000)
+              const response = await fetch(urls[m.provider], { headers: { Accept: 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}`, ...(m.provider === 'gemini' ? { 'x-goog-api-key': apiKey } : {}) } : {}) }, signal: controller.signal }); clearTimeout(timer)
+              if (response.status === 429) result.status = 'rate_limited'
+              else if (response.ok) { const body = await response.json(); const entries = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : null; if (entries) { result.status = 'ok'; result.complete = true; result.modelIds = entries.map((x) => `${m.provider}/${String(x.id || x.name || '').replace(/^models\//, '')}`).filter((x) => x.length > m.provider.length + 1).slice(0, 5000) } else result.status = 'incomplete' }
+              else result.status = 'incomplete'
+            } catch {}
+            results.push(result)
+          }
+          const payload = JSON.stringify({ taskId: process.env.TASK_ID, runId: process.env.RUN_ID, targetRepository: process.env.TARGET_REPO, results })
+          const response = await fetch(`${process.env.HUB_URL.replace(/\/$/, '')}/api/execution/runner/catalog-preflight`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-execution-runner-secret': process.env.RUNNER_SECRET, ...(process.env.CF_ACCESS_CLIENT_ID ? { 'CF-Access-Client-Id': process.env.CF_ACCESS_CLIENT_ID, 'CF-Access-Client-Secret': process.env.CF_ACCESS_CLIENT_SECRET } : {}) }, body: payload })
+          if (!response.ok) throw new Error('Catalog preflight could not be recorded.')
+          const recorded = await response.json()
+          const skipped = new Set((recorded.skipped || []).map((entry) => `${entry.provider}|${entry.modelId}|${entry.slot}`))
+          plan.attempts = (plan.attempts || []).filter((entry) => !skipped.has(`${entry.provider}|${entry.modelId}|${entry.slot}`))
+          plan.maxAttempts = Math.min(plan.maxAttempts, plan.attempts.length)
+          fs.writeFileSync(path.join(state, 'model-plan.json'), JSON.stringify(plan), { mode: 0o600 })
+          fs.writeFileSync(path.join(state, 'catalog-preflight.json'), payload, { mode: 0o600 })
+          })().catch((error) => { console.error(error.message); process.exit(1) })
+          NODE
+
       - name: Run agent
         id: agent
         timeout-minutes: 150

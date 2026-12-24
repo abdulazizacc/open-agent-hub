@@ -65,6 +65,7 @@ import {
   createExecutionGithubAdapter,
   ExecutionRunnerError,
   getRunnerContext,
+  recordRunnerCatalogPreflight,
   getRunnerTargetToken,
   startTaskRun,
   syncTaskRun,
@@ -636,7 +637,8 @@ async function handleApi(request, url, method, config) {
   if (
     pathname === '/api/execution/runner/context' ||
     pathname === '/api/execution/runner/token' ||
-    pathname === '/api/execution/runner/next-attempt'
+    pathname === '/api/execution/runner/next-attempt' ||
+    pathname === '/api/execution/runner/catalog-preflight'
   ) {
     if (method !== 'POST') throw methodNotAllowed(['POST'])
     if (!config.executionStore || !config.githubActions || !config.executionRunnerSecret) {
@@ -653,7 +655,9 @@ async function handleApi(request, url, method, config) {
           ? await getRunnerContext(config.executionStore, body, config.runnerConfig)
           : pathname === '/api/execution/runner/next-attempt'
             ? await claimNextModelAttempt(config.executionStore, body)
-            : await getRunnerTargetToken(config.executionStore, config.githubActions, body, config.runnerConfig)
+            : pathname === '/api/execution/runner/catalog-preflight'
+              ? await recordRunnerCatalogPreflight(config.executionStore, body)
+              : await getRunnerTargetToken(config.executionStore, config.githubActions, body, config.runnerConfig)
       return jsonResponse(200, result)
     } catch (error) {
       throw runnerErrorToHttpError(error)

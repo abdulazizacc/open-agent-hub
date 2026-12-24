@@ -416,7 +416,7 @@ test('runModelPlan tries every planned model and catches thrown attempt errors',
   assert.equal(outcome.attempts.length, 3)
   assert.deepEqual(
     outcome.attempts.map((attempt) => attempt.reason),
-    ['transient', 'transient'],
+    ['transient', 'transient', 'transient'],
   )
 
   let overLimitCalls = 0
@@ -636,7 +636,7 @@ test('buildRoutingPlan demotes cooling models but keeps them as a last resort', 
   })
   assert.deepEqual(
     plan.attempts.map((attempt) => attempt.modelId),
-    ['openrouter/priority/two', 'openrouter/priority/three'],
+    ['openrouter/priority/two', 'openrouter/priority/three', 'openrouter/priority/one'],
   )
   // With room for all models the cooling model is still eligible last.
   const fullPlan = buildRoutingPlan({
