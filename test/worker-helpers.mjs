@@ -159,6 +159,36 @@ export async function startWorkerServer({
   }
 }
 
+export async function startMockModelCatalogServer({ catalog = { data: [] }, status = 200 } = {}) {
+  const requests = []
+  const server = createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    requests.push({
+      url: req.url ?? '/',
+      method: req.method ?? 'GET',
+      headers: req.headers,
+      body: Buffer.concat(chunks).toString('utf8'),
+    })
+    const payload = typeof catalog === 'function' ? catalog(req) : catalog
+    res.writeHead(status, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(payload))
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  const address = server.address()
+  const baseUrl = `http://127.0.0.1:${address.port}`
+  return {
+    baseUrl,
+    requests,
+    async close() {
+      await new Promise((resolve) => server.close(resolve))
+    },
+  }
+}
+
 async function killChild(child) {
   if (child.exitCode !== null || child.signalCode !== null) return
   if (process.platform === 'win32') {

@@ -32,7 +32,11 @@ import {
   createTestGitHubKeyPair,
   startMockGitHubHttpServer,
 } from './github-helpers.mjs'
-import { removeState, startWorkerServer } from './worker-helpers.mjs'
+import {
+  removeState,
+  startMockModelCatalogServer,
+  startWorkerServer,
+} from './worker-helpers.mjs'
 
 const WORKER_PASSWORD_FIXTURE = 'fixture password that must not appear in a hash'
 
@@ -949,6 +953,7 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
   const mock = createMockGitHub({ publicKey: keyPair.publicKey, actionsKey })
   mock.state.appInstallations = [mock.state.installation]
   const mockServer = await startMockGitHubHttpServer(mock)
+  const modelCatalogServer = await startMockModelCatalogServer()
   const callbackSecret = 'worker-test-execution-callback-secret'
   const runnerSecret = 'worker-test-execution-runner-secret'
   const providerKey = 'sk-or-v1-worker-dispatch-secret-key-123456'
@@ -965,6 +970,7 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
         HUB_GITHUB_APP_PRIVATE_KEY: keyPair.privateKeyPem.replace(/\r?\n/g, '\\n'),
         HUB_GITHUB_API_BASE_URL: mockServer.baseUrl,
         HUB_GITHUB_WEB_BASE_URL: mockServer.baseUrl,
+        HUB_MODEL_API_BASE_URL: modelCatalogServer.baseUrl,
         HUB_EXECUTION_CALLBACK_SECRET: callbackSecret,
         HUB_EXECUTION_RUNNER_SECRET: runnerSecret,
       },
@@ -993,6 +999,8 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
     })
     assert.equal(credential.status, 200, JSON.stringify(credential.body))
     assert.equal(credential.body.stored, true)
+    assert.equal(credential.body.credential.validationStatus, 'valid')
+    assert.equal(credential.body.discoveredCount, 0)
     const savedModel = await client.request('/api/github/model-pool/models', {
       method: 'POST',
       body: {
@@ -1379,12 +1387,17 @@ test('Worker saves a sealed model key to GitHub Actions without storing or retur
     assert.equal(before.status, 200, JSON.stringify(before.body))
     assert.equal(before.body.modelSecretName, 'OPEN_AGENT_HUB_MODEL_CONFIG')
     assert.equal(before.body.current, null)
-    assert.equal(before.body.providers.length, 3)
+    assert.equal(before.body.providers.length, 5)
     assert.ok(before.body.providers.some((provider) => provider.id === 'opencode'))
+    for (const provider of before.body.providers) {
+      assert.equal('freeModels' in provider, false)
+      assert.equal('defaultModel' in provider, false)
+      assert.ok(provider.modelPrefixes.length > 0)
+    }
     assert.equal(before.body.projects.length, 1)
     assert.equal(before.body.projects[0].projectId, project.id)
     assert.equal(before.body.projects[0].configured, undefined)
-    assert.equal(before.body.projects[0].providers.length, 3)
+    assert.equal(before.body.projects[0].providers.length, 5)
     for (const provider of before.body.projects[0].providers) {
       assert.equal(provider.configured, false)
     }
@@ -1510,9 +1523,29 @@ test('Worker persists the model pool, multiple slots, and routing in D1 without 
 
     const empty = await client.request('/api/github/model-pool')
     assert.equal(empty.status, 200, JSON.stringify(empty.body))
-    assert.equal(empty.body.providers.length, 3)
+    assert.equal(empty.body.providers.length, 5)
+    for (const provider of empty.body.providers) {
+      assert.equal('freeModels' in provider, false)
+      assert.equal('defaultModel' in provider, false)
+      assert.ok(provider.modelPrefixes.length > 0)
+    }
     assert.equal(empty.body.credentials.length, 0)
     assert.equal(empty.body.projects[0].credentials.length, 0)
+
+    for (const [body, field] of [
+      [{ provider: 'openrouter', apiKey: firstKey, extra: true }, '_form'],
+      [{ provider: 'openrouter', apiKey: 'AIzaWorkerWrongProviderKey123' }, 'apiKey'],
+      [{ provider: 'unknown', apiKey: firstKey }, 'provider'],
+    ]) {
+      const response = await client.request('/api/github/model-pool/discover', {
+        method: 'POST',
+        body,
+      })
+      assert.equal(response.status, 422, JSON.stringify(body))
+      assert.equal(response.body.error.code, 'validation_failed')
+      assert.ok(response.body.error.fields?.[field], `expected field ${field}`)
+      assert.equal(JSON.stringify(response.body).includes(firstKey), false)
+    }
 
     const first = await client.request('/api/github/model-pool/credentials', {
       method: 'POST',

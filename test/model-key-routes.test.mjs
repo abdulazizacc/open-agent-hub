@@ -224,6 +224,8 @@ test('model key route validates strict provider engine input without echoing the
         'apiKey',
       ],
       [{ provider: 'openai', model: 'openai/gpt-5-mini', apiKey: OPENROUTER_KEY }, 'provider'],
+      [{ provider: 'openrouter', apiKey: OPENROUTER_KEY }, 'model'],
+      [{ provider: 'gemini', apiKey: GEMINI_KEY }, 'model'],
       [{ provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: '' }, 'apiKey'],
       [{ provider: 'openrouter', model: OPENROUTER_MODEL, apiKey: 'short' }, 'apiKey'],
       [

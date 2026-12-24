@@ -10,26 +10,15 @@ export const MIN_CREDENTIAL_SLOT = 1
 
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,219}$/
 
+// Model ids are never hardcoded here. Each provider exposes its live catalog
+// endpoint, and the hub discovers available models with the user's supplied
+// API key at save/test/discovery time.
 const PROVIDER_DEFINITIONS = [
   {
     id: 'opencode',
     label: 'OpenCode',
     secretName: 'OPEN_AGENT_HUB_OPENCODE_API_KEY',
     modelPrefixes: ['opencode'],
-    // Free-tier models verified with zero cost in the OpenCode catalog
-    // (https://models.dev) and listed by https://opencode.ai/inference/v1/models.
-    // Free OpenCode models use the opencode/<model-id> format in the OpenCode
-    // CLI. Users can still enter any other valid model id manually.
-    freeModels: [
-      'opencode/deepseek-v4.1-flash-free',
-      'opencode/nemotron-3.5-lightning-free',
-      'opencode/mimo-v2.6-flash-free',
-      'opencode/flint-v1.1-free',
-      'opencode/hy4-flash-free',
-      'opencode/muse-ember-1.1-free',
-      'opencode/iceman-free',
-      'opencode/nemotron-3.5-super-vl-free',
-    ],
     envNames: ['OPENCODE_API_KEY'],
     keyHint: 'oc_sk_...',
     keyPrefixes: ['oc_sk_', 'oc_sk-'],
@@ -41,17 +30,6 @@ const PROVIDER_DEFINITIONS = [
     label: 'OpenRouter',
     secretName: 'OPEN_AGENT_HUB_OPENROUTER_API_KEY',
     modelPrefixes: ['openrouter'],
-    // Curated zero-price chat/tool models verified against
-    // https://openrouter.ai/api/v1/models (pricing.prompt = 0 and
-    // pricing.completion = 0, tools supported) and models.dev (not deprecated).
-    // Users can still enter any valid OpenRouter model id manually when they
-    // want a different model.
-    freeModels: [
-      'openrouter/nvidia/nemotron-3.5-lightning:free',
-      'openrouter/google/gemma-4-31b-it:free',
-      'openrouter/prime-intellect/intellect-4:free',
-      'openrouter/recursive/flint-v1.1:free',
-    ],
     envNames: ['OPENROUTER_API_KEY'],
     keyHint: 'sk-or-v1-...',
     keyPrefixes: ['sk-or-'],
@@ -63,8 +41,6 @@ const PROVIDER_DEFINITIONS = [
     label: 'Google Gemini',
     secretName: 'OPEN_AGENT_HUB_GEMINI_API_KEY',
     modelPrefixes: ['google', 'gemini'],
-    // Gemini Flash has a free tier with rate limits in Google AI Studio.
-    freeModels: ['google/gemini-3.8-flash'],
     envNames: ['GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'GOOGLE_API_KEY'],
     keyHint: 'AIza...',
     keyPrefixes: ['AIza'],
@@ -76,15 +52,6 @@ const PROVIDER_DEFINITIONS = [
     label: 'NVIDIA NIM',
     secretName: 'OPEN_AGENT_HUB_NVIDIA_API_KEY',
     modelPrefixes: ['nvidia'],
-    // NVIDIA NIM offers free-tier API credits via build.nvidia.com using an
-    // OpenAI-compatible endpoint. Users can fetch live models or enter any
-    // nvidia/<org>/<model> id manually.
-    freeModels: [
-      'nvidia/meta/llama-3.3-70b-instruct',
-      'nvidia/deepseek-ai/deepseek-r1',
-      'nvidia/qwen/qwen2.5-coder-32b-instruct',
-      'nvidia/nvidia/llama-3.1-nemotron-70b-instruct',
-    ],
     envNames: ['NVIDIA_API_KEY', 'NVIDIA_NIM_API_KEY'],
     keyHint: 'nvapi-...',
     keyPrefixes: ['nvapi-'],
@@ -96,14 +63,6 @@ const PROVIDER_DEFINITIONS = [
     label: 'Groq',
     secretName: 'OPEN_AGENT_HUB_GROQ_API_KEY',
     modelPrefixes: ['groq'],
-    // Groq offers fast inference with a free tier via console.groq.com.
-    // Users can fetch live models or enter any groq/<model-id> manually.
-    freeModels: [
-      'groq/llama-3.3-70b-versatile',
-      'groq/llama-3.1-8b-instant',
-      'groq/deepseek-r1-distill-llama-70b',
-      'groq/qwen-qwq-32b',
-    ],
     envNames: ['GROQ_API_KEY'],
     keyHint: 'gsk_...',
     keyPrefixes: ['gsk_'],
@@ -116,9 +75,7 @@ export const MODEL_PROVIDERS = Object.freeze(
   PROVIDER_DEFINITIONS.map((provider) =>
     Object.freeze({
       ...provider,
-      defaultModel: provider.freeModels[0],
       modelPrefixes: Object.freeze([...provider.modelPrefixes]),
-      freeModels: Object.freeze([...provider.freeModels]),
       envNames: Object.freeze([...provider.envNames]),
       keyPrefixes: Object.freeze([...provider.keyPrefixes]),
     }),
@@ -129,13 +86,17 @@ function findProvider(id) {
   return MODEL_PROVIDERS.find((provider) => provider.id === id) ?? null
 }
 
+export function modelIdFormatHint(provider) {
+  const prefixes = provider.modelPrefixes.map((prefix) => `${prefix}/`).join(' or ')
+  return `Use a ${provider.label} model id beginning with ${prefixes}.`
+}
+
 export function publicModelProvider(provider) {
   return {
     id: provider.id,
     label: provider.label,
     secretName: provider.secretName,
-    defaultModel: provider.defaultModel,
-    freeModels: [...provider.freeModels],
+    modelPrefixes: [...provider.modelPrefixes],
     envNames: [...provider.envNames],
     keyHint: provider.keyHint,
     maxCredentials: MAX_CREDENTIAL_SLOTS,
@@ -219,10 +180,9 @@ export function isValidModelForProvider(providerId, value) {
 export function normalizeModelForProvider(providerId, value) {
   const provider = getModelProvider(providerId)
   if (!provider) return null
-  if (value === undefined || value === null) return provider.defaultModel
   if (typeof value !== 'string') return null
   let model = value.trim()
-  if (!model) return provider.defaultModel
+  if (!model) return null
   if (provider.id === 'gemini' && model.startsWith('gemini/')) {
     model = `google/${model.slice('gemini/'.length)}`
   }

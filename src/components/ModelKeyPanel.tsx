@@ -27,7 +27,6 @@ interface ModelFormState {
   provider: string
   credentialId: string
   modelId: string
-  customModel: boolean
   displayName: string
   enabled: boolean
   priority: string
@@ -43,7 +42,6 @@ interface RoutingFormState {
 interface TestFormState {
   provider: string
   model: string
-  customModel: boolean
   apiKey: string
   credentialId: string
   modelEntryId: string
@@ -73,12 +71,12 @@ function providerLabel(providers: ModelProviderInfo[], providerId: string): stri
   return providers.find((provider) => provider.id === providerId)?.label ?? providerId
 }
 
-function freeModelsForProvider(provider: ModelProviderInfo | undefined): string[] {
-  if (!provider) return []
-  if (Array.isArray(provider.freeModels) && provider.freeModels.length > 0) {
-    return provider.freeModels
-  }
-  return provider.defaultModel ? [provider.defaultModel] : []
+function modelIdHint(provider: ModelProviderInfo | undefined): string {
+  if (!provider) return 'provider/model-id'
+  const prefixes = (provider.modelPrefixes?.length ? provider.modelPrefixes : [provider.id])
+    .map((prefix) => `${prefix}/`)
+    .join(' or ')
+  return `${prefixes}<model-id>`
 }
 
 function validationLabel(status: ModelValidationStatus): string {
@@ -301,7 +299,6 @@ export function ModelKeyPanel() {
     provider: '',
     credentialId: '',
     modelId: '',
-    customModel: false,
     displayName: '',
     enabled: true,
     priority: '100',
@@ -326,7 +323,6 @@ export function ModelKeyPanel() {
   const [testForm, setTestForm] = useState<TestFormState>({
     provider: '',
     model: '',
-    customModel: false,
     apiKey: '',
     credentialId: '',
     modelEntryId: '',
@@ -357,34 +353,19 @@ export function ModelKeyPanel() {
         )
           ? current.credentialId
           : providerCredentials[0]?.id ?? ''
-        const freeModels = freeModelsForProvider(provider)
-        const fallbackModel = freeModels[0] ?? provider?.defaultModel ?? ''
-        const modelId = current.modelId || fallbackModel
         return {
           ...current,
           provider: providerId,
           credentialId,
-          modelId,
-          customModel: current.modelId
-            ? current.customModel || !freeModels.includes(modelId)
-            : false,
         }
       })
-      setTestForm((current) => {
-        const provider =
-          next.providers.find((entry) => entry.id === current.provider) ?? firstProvider
-        const freeModels = freeModelsForProvider(provider)
-        const fallbackModel = freeModels[0] ?? provider?.defaultModel ?? ''
-        const model = current.model || fallbackModel
-        return {
-          ...current,
-          provider: provider?.id ?? '',
-          model,
-          customModel: current.model
-            ? current.customModel || !freeModels.includes(model)
-            : false,
-        }
-      })
+      setTestForm((current) => ({
+        ...current,
+        provider:
+          next.providers.some((entry) => entry.id === current.provider)
+            ? current.provider
+            : firstProvider?.id ?? '',
+      }))
       if (syncRouting) {
         setRoutingForm({
           maxAttempts: String(next.routing.maxAttempts),
@@ -424,29 +405,31 @@ export function ModelKeyPanel() {
   )
   const modelFormProvider = providers.find((provider) => provider.id === modelForm.provider)
   const liveModelsForForm = discoveredModels[modelForm.provider] ?? []
-  const modelFormFreeModels =
-    liveModelsForForm.length > 0
-      ? liveModelsForForm.map((entry) => entry.modelId)
-      : freeModelsForProvider(modelFormProvider)
   const modelFormCredentials = credentials.filter(
     (credential) => credential.provider === modelForm.provider,
   )
   const testProvider = providers.find((provider) => provider.id === testForm.provider)
-  const testFormFreeModels = freeModelsForProvider(testProvider)
   const testCredentials = credentials.filter(
     (credential) => credential.provider === testForm.provider,
   )
   const testModels = models.filter((model) => model.provider === testForm.provider)
+  const testModelOptions = Array.from(
+    new Set([
+      ...testModels.map((model) => model.modelId),
+      ...(discoveredModels[testForm.provider] ?? []).map((entry) => entry.modelId),
+    ]),
+  )
   const enabledModels = models.filter((model) => model.enabled)
-  const enabledWithCredential = enabledModels.filter((model) =>
-    credentials.some((credential) => credential.id === model.credentialId),
+  const enabledWithCredential = enabledModels.filter(
+    (model) =>
+      model.validationStatus !== 'invalid' &&
+      credentials.some((credential) => credential.id === model.credentialId),
   )
   const poolReady = enabledWithCredential.length > 0
 
   function updateModelForm(field: 'provider' | 'credentialId' | 'modelId' | 'displayName' | 'priority' | 'enabled', value: string | boolean) {
     setModelForm((current) => {
       if (field === 'provider' && typeof value === 'string') {
-        const provider = providers.find((entry) => entry.id === value)
         const matchingCredentials = credentials.filter(
           (credential) => credential.provider === value,
         )
@@ -458,23 +441,12 @@ export function ModelKeyPanel() {
           )
             ? current.credentialId
             : matchingCredentials[0]?.id ?? '',
-          modelId: freeModelsForProvider(provider)[0] ?? provider?.defaultModel ?? '',
-          customModel: false,
+          modelId: '',
         }
       }
       return { ...current, [field]: value }
     })
     setModelErrors((current) => ({ ...current, [field]: '' }))
-  }
-
-  function selectModelPreset(value: string) {
-    setModelForm((current) => {
-      if (value === '__custom__') {
-        return { ...current, customModel: true, modelId: '' }
-      }
-      return { ...current, customModel: false, modelId: value }
-    })
-    setModelErrors((current) => ({ ...current, modelId: '' }))
   }
 
   async function handleDiscoverModels() {
@@ -486,18 +458,26 @@ export function ModelKeyPanel() {
         provider: modelForm.provider,
         ...(discoverKey.trim() ? { apiKey: discoverKey.trim() } : {}),
       })
-      setDiscoverMessage(response.message)
-      if (response.ok && response.models.length > 0) {
+      if (response.ok) {
+        const freeModels = response.models.filter((entry) => entry.isFree)
         setDiscoveredModels((current) => ({
           ...current,
-          [modelForm.provider]: response.models,
+          [modelForm.provider]: freeModels,
         }))
-        setModelForm((current) => ({
-          ...current,
-          modelId: response.models[0].modelId,
-          customModel: false,
-        }))
-        setDiscoverKey('')
+        setDiscoverMessage(
+          freeModels.length > 0
+            ? `Loaded ${freeModels.length} free model${freeModels.length === 1 ? '' : 's'} from ${response.provider}.`
+            : `No free models were reported by ${response.provider}'s live catalog. Enter a free-tier model id manually if the provider offers one.`,
+        )
+        if (freeModels.length > 0) {
+          setModelForm((current) => ({
+            ...current,
+            modelId: current.modelId || freeModels[0].modelId,
+          }))
+          setDiscoverKey('')
+        }
+      } else {
+        setDiscoverMessage(response.message)
       }
     } catch (error) {
       setDiscoverMessage(errorMessage(error, 'Could not fetch live models.'))
@@ -542,12 +522,23 @@ export function ModelKeyPanel() {
       await loadStatus()
       if (response.stored) {
         const failed = response.results.filter((result) => !result.ok).length
+        const catalogSummary = [
+          `added ${response.discoveredCount ?? 0} free live model${(response.discoveredCount ?? 0) === 1 ? '' : 's'}`,
+        ]
+        if ((response.staleCount ?? 0) > 0) {
+          catalogSummary.push(
+            `marked ${response.staleCount} no longer listed as unavailable`,
+          )
+        }
+        if ((response.restoredCount ?? 0) > 0) {
+          catalogSummary.push(`restored ${response.restoredCount} previously unavailable`)
+        }
         setNotice({
           tone: failed === 0 ? 'success' : 'warning',
           title: failed === 0 ? 'Provider key saved' : 'Provider key partially saved',
           message:
             failed === 0
-              ? `Saved ${response.credential?.label ?? 'the credential'} to GitHub Actions secrets and added ${response.discoveredCount ?? 0} available free models. The raw key is not stored in the hub.`
+              ? `Saved ${response.credential?.label ?? 'the credential'} to GitHub Actions secrets; the live catalog ${catalogSummary.join(', ')}. The raw key is not stored in the hub.`
               : 'The hub secret was saved, but some project metadata could not be validated. Check the results below.',
         })
       } else {
@@ -602,8 +593,7 @@ export function ModelKeyPanel() {
       })
       setModelForm((current) => ({
         ...current,
-        modelId: modelFormFreeModels[0] ?? modelFormProvider?.defaultModel ?? '',
-        customModel: false,
+        modelId: '',
         displayName: '',
       }))
       await loadStatus()
@@ -778,13 +768,14 @@ export function ModelKeyPanel() {
           <h2 id="model-pool-heading">Model pool and routing</h2>
           <p className="hint">
             Save up to three write-only API keys per provider, then add the provider models the
-            hub may route tasks to. Free models (including OpenCode&apos;s free models such as
-            opencode/deepseek-v4.1-flash-free) are listed by default; you can still enter a
-            custom model id by hand when needed. The hub only stores metadata and a masked key
-            hint in its database; raw keys are written to GitHub Actions secrets and never
-            returned here. Each task routes by capability tags, enabled state, and priority,
-            then falls back on rate limits, transient provider errors, timeouts, and unavailable
-            models.
+            hub may route tasks to. Saving or rotating a key fetches that provider&apos;s live
+            model catalog and imports free or zero-price models automatically; retired models
+            disappear from routing, and you can also fetch the free catalog models or enter a
+            free-tier model id by hand when the catalog does not publish pricing. The hub only
+            stores metadata and a masked key hint in its database; raw keys are written to
+            GitHub Actions secrets and never returned here. Each task routes by capability tags,
+            enabled state, and priority, then falls back on rate limits, transient provider
+            errors, timeouts, and unavailable models.
           </p>
         </div>
       </div>
@@ -1123,58 +1114,30 @@ export function ModelKeyPanel() {
               </div>
               <div className="field-row">
                 <div className="field">
-                  <label htmlFor={modelForm.customModel ? 'pool-model-id' : 'pool-model-preset'}>
-                    Model
-                  </label>
-                  {modelForm.customModel || modelFormFreeModels.length === 0 ? (
-                    <>
-                      <input
-                        id="pool-model-id"
-                        type="text"
-                        value={modelForm.modelId}
-                        onChange={(event) =>
-                          updateModelForm('modelId', event.target.value)
-                        }
-                        placeholder={modelFormProvider?.defaultModel ?? ''}
-                        autoComplete="off"
-                        spellCheck={false}
-                        disabled={savingModel || loading}
-                        aria-invalid={Boolean(modelErrors.modelId)}
-                      />
-                      {modelFormFreeModels.length > 0 ? (
-                        <button
-                          type="button"
-                          className="button secondary small"
-                          onClick={() => selectModelPreset(modelFormFreeModels[0])}
-                          disabled={savingModel || loading}
-                        >
-                          Use a free model
-                        </button>
-                      ) : null}
-                    </>
-                  ) : (
-                    <select
-                      id="pool-model-preset"
-                      value={
-                        modelFormFreeModels.includes(modelForm.modelId)
-                          ? modelForm.modelId
-                          : modelFormFreeModels[0]
-                      }
-                      onChange={(event) => selectModelPreset(event.target.value)}
-                      disabled={savingModel || loading}
-                      aria-invalid={Boolean(modelErrors.modelId)}
-                    >
-                      {modelFormFreeModels.map((modelId) => (
-                        <option key={modelId} value={modelId}>
-                          {modelId}
-                        </option>
-                      ))}
-                      <option value="__custom__">Custom model id (enter manually)...</option>
-                    </select>
-                  )}
+                  <label htmlFor="pool-model-id">Model</label>
+                  <input
+                    id="pool-model-id"
+                    type="text"
+                    list="pool-model-options"
+                    value={modelForm.modelId}
+                    onChange={(event) => updateModelForm('modelId', event.target.value)}
+                    placeholder={modelIdHint(modelFormProvider)}
+                    autoComplete="off"
+                    spellCheck={false}
+                    disabled={savingModel || loading}
+                    aria-invalid={Boolean(modelErrors.modelId)}
+                  />
+                  <datalist id="pool-model-options">
+                    {liveModelsForForm.map((entry) => (
+                      <option key={entry.modelId} value={entry.modelId}>
+                        {entry.label}
+                      </option>
+                    ))}
+                  </datalist>
                   <p className="hint">
-                    Free models are listed by default. Use Fetch live models to load the latest
-                    catalog, or choose custom to enter another model id by hand.
+                    Use Fetch live models to load free models from the current catalog, or enter
+                    a free-tier provider model id by hand when pricing or free markers are not
+                    published. Saving a provider key also imports free live models automatically.
                   </p>
                   <div className="button-row" style={{ marginTop: '0.35rem' }}>
                     {!modelFormProvider?.supportsPublicCatalog ? (
@@ -1182,7 +1145,7 @@ export function ModelKeyPanel() {
                         type="password"
                         value={discoverKey}
                         onChange={(event) => setDiscoverKey(event.target.value)}
-                        placeholder={`Optional ${modelFormProvider?.label ?? 'provider'} key to list live models`}
+                        placeholder={`${modelFormProvider?.label ?? 'Provider'} key to fetch live models`}
                         autoComplete="new-password"
                         spellCheck={false}
                         disabled={discoveringModels || savingModel || loading}
@@ -1198,6 +1161,14 @@ export function ModelKeyPanel() {
                       {discoveringModels ? 'Fetching...' : 'Fetch live models'}
                     </button>
                   </div>
+                  {liveModelsForForm.length > 0 ? (
+                    <p className="hint" style={{ marginTop: '0.25rem' }}>
+                      {liveModelsForForm.length} live model
+                      {liveModelsForForm.length === 1 ? '' : 's'} loaded for{' '}
+                      {modelFormProvider?.label ?? modelForm.provider}. Start typing the model
+                      field to pick one.
+                    </p>
+                  ) : null}
                   {discoverMessage ? (
                     <p className="hint" style={{ marginTop: '0.25rem' }}>
                       {discoverMessage}
@@ -1214,7 +1185,7 @@ export function ModelKeyPanel() {
                     type="text"
                     value={modelForm.displayName}
                     onChange={(event) => updateModelForm('displayName', event.target.value)}
-                    placeholder="DeepSeek Flash"
+                    placeholder="Optional display name"
                     autoComplete="off"
                     disabled={savingModel || loading}
                     aria-invalid={Boolean(modelErrors.displayName)}
@@ -1410,15 +1381,13 @@ export function ModelKeyPanel() {
                     value={testForm.provider}
                     onChange={(event) => {
                       const value = event.target.value
-                      const provider = providers.find((entry) => entry.id === value)
                       const matchingCredentials = credentials.filter(
                         (credential) => credential.provider === value,
                       )
                       setTestForm((current) => ({
                         ...current,
                         provider: value,
-                        model: freeModelsForProvider(provider)[0] ?? provider?.defaultModel ?? '',
-                        customModel: false,
+                        model: '',
                         credentialId: matchingCredentials[0]?.id ?? '',
                         modelEntryId: '',
                       }))
@@ -1439,78 +1408,33 @@ export function ModelKeyPanel() {
                   ) : null}
                 </div>
                 <div className="field">
-                  <label htmlFor={testForm.customModel ? 'pool-test-model' : 'pool-test-model-preset'}>
-                    Model
-                  </label>
-                  {testForm.customModel || testFormFreeModels.length === 0 ? (
-                    <>
-                      <input
-                        id="pool-test-model"
-                        type="text"
-                        value={testForm.model}
-                        onChange={(event) => {
-                          setTestForm((current) => ({
-                            ...current,
-                            model: event.target.value,
-                            customModel: true,
-                          }))
-                          setTestErrors((current) => ({ ...current, model: '' }))
-                        }}
-                        placeholder={testProvider?.defaultModel ?? ''}
-                        autoComplete="off"
-                        spellCheck={false}
-                        disabled={testing || loading}
-                        aria-invalid={Boolean(testErrors.model)}
-                      />
-                      {testFormFreeModels.length > 0 ? (
-                        <button
-                          type="button"
-                          className="button secondary small"
-                          onClick={() => {
-                            setTestForm((current) => ({
-                              ...current,
-                              model: testFormFreeModels[0],
-                              customModel: false,
-                            }))
-                            setTestErrors((current) => ({ ...current, model: '' }))
-                          }}
-                          disabled={testing || loading}
-                        >
-                          Use a free model
-                        </button>
-                      ) : null}
-                    </>
-                  ) : (
-                    <select
-                      id="pool-test-model-preset"
-                      value={
-                        testFormFreeModels.includes(testForm.model)
-                          ? testForm.model
-                          : testFormFreeModels[0]
-                      }
-                      onChange={(event) => {
-                        const value = event.target.value
-                        setTestForm((current) =>
-                          value === '__custom__'
-                            ? { ...current, model: '', customModel: true }
-                            : { ...current, model: value, customModel: false },
-                        )
-                        setTestErrors((current) => ({ ...current, model: '' }))
-                      }}
-                      disabled={testing || loading}
-                      aria-invalid={Boolean(testErrors.model)}
-                    >
-                      {testFormFreeModels.map((modelId) => (
-                        <option key={modelId} value={modelId}>
-                          {modelId}
-                        </option>
-                      ))}
-                      <option value="__custom__">Custom model id (enter manually)...</option>
-                    </select>
-                  )}
+                  <label htmlFor="pool-test-model">Model</label>
+                  <input
+                    id="pool-test-model"
+                    type="text"
+                    list="pool-test-model-options"
+                    value={testForm.model}
+                    onChange={(event) => {
+                      setTestForm((current) => ({
+                        ...current,
+                        model: event.target.value,
+                      }))
+                      setTestErrors((current) => ({ ...current, model: '' }))
+                    }}
+                    placeholder={modelIdHint(testProvider)}
+                    autoComplete="off"
+                    spellCheck={false}
+                    disabled={testing || loading}
+                    aria-invalid={Boolean(testErrors.model)}
+                  />
+                  <datalist id="pool-test-model-options">
+                    {testModelOptions.map((modelId) => (
+                      <option key={modelId} value={modelId} />
+                    ))}
+                  </datalist>
                   <p className="hint">
-                    Free models are listed by default. Choose custom to enter another model id by
-                    hand.
+                    Enter a free-tier provider model id. Configured pool models and live-fetched
+                    free models appear as suggestions.
                   </p>
                   {testErrors.model ? (
                     <p className="field-error">{testErrors.model}</p>

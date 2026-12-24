@@ -489,6 +489,47 @@ test('routing diagnostics explain invalid credentials and empty eligible pools',
   assert.match(tagMessage, /coding/)
 })
 
+test('buildRoutingPlan skips models marked invalid by validation or catalog reconciliation', () => {
+  const plan = buildRoutingPlan({
+    prompt: 'Implement the feature and add tests',
+    credentials: CREDENTIALS,
+    models: [
+      model({
+        modelId: 'openrouter/retired/model',
+        priority: 1,
+        credentialId: 'mcr_or_1',
+        validationStatus: 'invalid',
+      }),
+      model({
+        modelId: 'openrouter/current/model',
+        priority: 2,
+        credentialId: 'mcr_or_1',
+        validationStatus: 'valid',
+      }),
+    ],
+  })
+  assert.deepEqual(
+    plan.attempts.map((attempt) => attempt.modelId),
+    ['openrouter/current/model'],
+  )
+  assert.equal(plan.diagnostics.skipped.invalid_model_status, 1)
+
+  const onlyInvalid = buildRoutingPlan({
+    credentials: CREDENTIALS,
+    models: [
+      model({
+        modelId: 'openrouter/retired/model',
+        credentialId: 'mcr_or_1',
+        validationStatus: 'invalid',
+      }),
+    ],
+  })
+  assert.equal(onlyInvalid.attempts.length, 0)
+  const message = describeEmptyRoutingPlan(onlyInvalid)
+  assert.match(message, /marked unavailable/i)
+  assert.match(message, /refresh the provider catalog/i)
+})
+
 test('model health outcomes set bounded cooldowns and recover on success', () => {
   const now = Date.parse('2026-01-01T00:00:00.000Z')
   const failed = applyModelHealthOutcome(

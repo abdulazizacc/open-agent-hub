@@ -10,6 +10,10 @@ import {
   normalizeModelForProvider,
 } from '../server/model-providers.mjs'
 import {
+  MAX_DISCOVERED_MODEL_IMPORTS,
+  planCatalogReconciliation,
+} from '../server/model-pool.mjs'
+import {
   getAgentRouting,
   getModelCredential,
   getModelHealth,
@@ -148,29 +152,110 @@ function mockProviderResponse(status, payload) {
   }
 }
 
-test('saving a key imports free catalog models without re-enabling existing entries', async () => {
-  const modelFetch = async () => mockProviderResponse(200, { data: [
+test('saving a key imports the live catalog, retires missing models, and restores them on return', async () => {
+  let catalog = [
     { id: 'acme/coder:free', name: 'Acme Coder', pricing: { prompt: '0', completion: '0' } },
     { id: 'acme/paid', name: 'Acme Paid', pricing: { prompt: '0.01', completion: '0.01' } },
-  ] })
+  ]
+  const modelFetch = async () =>
+    mockProviderResponse(200, {
+      data: catalog,
+    })
   const { server, client } = await setupPoolServer({ modelFetch })
   try {
     const saved = await saveCredential(client, { provider: 'openrouter', apiKey: OPENROUTER_KEY })
     assert.equal(saved.status, 200)
     assert.equal(saved.body.discoveredCount, 1)
+    assert.equal(saved.body.staleCount, 0)
+    assert.equal(saved.body.restoredCount, 0)
     let status = await client.request('/api/github/model-pool')
-    assert.deepEqual(status.body.models.map((entry) => entry.modelId), ['openrouter/acme/coder:free'])
-    assert.deepEqual(status.body.models[0].tags, ['coding'])
-    const disabled = await client.request(`/api/github/model-pool/models/${status.body.models[0].id}`, {
-      method: 'PATCH', body: { enabled: false },
+    assert.deepEqual(
+      status.body.models.map((entry) => entry.modelId),
+      ['openrouter/acme/coder:free'],
+    )
+    const freeModel = status.body.models[0]
+    assert.deepEqual(freeModel.tags, ['coding'])
+    const disabled = await client.request(`/api/github/model-pool/models/${freeModel.id}`, {
+      method: 'PATCH',
+      body: { enabled: false },
     })
     assert.equal(disabled.status, 200)
     const rotated = await saveCredential(client, {
-      provider: 'openrouter', slot: 1, apiKey: OPENROUTER_KEY_2,
+      provider: 'openrouter',
+      slot: 1,
+      apiKey: OPENROUTER_KEY_2,
     })
     assert.equal(rotated.body.discoveredCount, 0)
     status = await client.request('/api/github/model-pool')
-    assert.equal(status.body.models[0].enabled, false)
+    assert.equal(
+      status.body.models.find((entry) => entry.id === freeModel.id).enabled,
+      false,
+    )
+
+    // A model missing from the next successful catalog fetch is retired from
+    // routing without deleting the user's configuration, then restored when
+    // the provider lists it again.
+    catalog = [
+      { id: 'acme/paid', name: 'Acme Paid', pricing: { prompt: '0.01', completion: '0.01' } },
+    ]
+    const retired = await saveCredential(client, {
+      provider: 'openrouter',
+      slot: 1,
+      apiKey: OPENROUTER_KEY_3,
+    })
+    assert.equal(retired.status, 200)
+    assert.equal(retired.body.staleCount, 1)
+    assert.equal(retired.body.restoredCount, 0)
+    status = await client.request('/api/github/model-pool')
+    const stale = status.body.models.find((entry) => entry.id === freeModel.id)
+    assert.equal(stale.validationStatus, 'invalid')
+    assert.match(stale.validationMessage, /current model catalog/)
+
+    catalog = [
+      { id: 'acme/coder:free', name: 'Acme Coder', pricing: { prompt: '0', completion: '0' } },
+      { id: 'acme/paid', name: 'Acme Paid', pricing: { prompt: '0.01', completion: '0.01' } },
+    ]
+    const restored = await saveCredential(client, {
+      provider: 'openrouter',
+      slot: 1,
+      apiKey: OPENROUTER_ROTATED,
+    })
+    assert.equal(restored.status, 200)
+    assert.equal(restored.body.staleCount, 0)
+    assert.equal(restored.body.restoredCount, 1)
+    status = await client.request('/api/github/model-pool')
+    const back = status.body.models.find((entry) => entry.id === freeModel.id)
+    assert.equal(back.validationStatus, 'unknown')
+    assert.equal(back.enabled, false)
+  } finally {
+    await server.close()
+  }
+})
+
+test('saving a key records credential validation from the live catalog and stays unknown on temporary failures', async () => {
+  let nextResponse = mockProviderResponse(401, { error: 'invalid api key' })
+  const modelFetch = async () => nextResponse
+  const { server, client } = await setupPoolServer({ modelFetch })
+  try {
+    const rejected = await saveCredential(client, {
+      provider: 'openrouter',
+      apiKey: OPENROUTER_KEY,
+    })
+    assert.equal(rejected.status, 200, JSON.stringify(rejected.body))
+    assert.equal(rejected.body.credential.validationStatus, 'invalid')
+    assert.match(rejected.body.credential.validationMessage, /rejected the API key/)
+    assert.equal(rejected.body.discoveredCount, 0)
+
+    nextResponse = mockProviderResponse(503, { error: 'unavailable' })
+    const temporary = await saveCredential(client, {
+      provider: 'openrouter',
+      slot: 1,
+      apiKey: OPENROUTER_KEY_2,
+    })
+    assert.equal(temporary.status, 200, JSON.stringify(temporary.body))
+    assert.equal(temporary.body.credential.validationStatus, 'unknown')
+    assert.equal(temporary.body.credential.validationMessage, undefined)
+    assert.equal(temporary.body.discoveredCount, 0)
   } finally {
     await server.close()
   }
@@ -240,19 +325,11 @@ test('credentials save up to three slots per provider without storing or returni
     assert.equal(initial.body.providers.length, 5)
     assert.equal(initial.body.providers[0].maxCredentials, 3)
     assert.deepEqual(initial.body.providers, listModelProviders())
-    const opencodeProvider = initial.body.providers.find((provider) => provider.id === 'opencode')
-    const openrouterProvider = initial.body.providers.find(
-      (provider) => provider.id === 'openrouter',
-    )
-    const geminiProvider = initial.body.providers.find((provider) => provider.id === 'gemini')
-    assert.ok(opencodeProvider.freeModels.length > 0)
-    assert.ok(opencodeProvider.freeModels.includes(OPENCODE_MODEL))
-    assert.ok(opencodeProvider.freeModels.every((modelId) => modelId.endsWith('-free')))
-    assert.equal(opencodeProvider.defaultModel, opencodeProvider.freeModels[0])
-    assert.ok(openrouterProvider.freeModels.length > 0)
-    assert.ok(openrouterProvider.freeModels.every((modelId) => modelId.endsWith(':free')))
-    assert.equal(openrouterProvider.defaultModel, openrouterProvider.freeModels[0])
-    assert.deepEqual(geminiProvider.freeModels, [GEMINI_MODEL])
+    for (const provider of initial.body.providers) {
+      assert.equal('freeModels' in provider, false)
+      assert.equal('defaultModel' in provider, false)
+      assert.ok(provider.modelPrefixes.length > 0)
+    }
     assert.deepEqual(initial.body.routing, {
       maxAttempts: 3,
       fallbackAcrossTags: true,
@@ -273,7 +350,7 @@ test('credentials save up to three slots per provider without storing or returni
     assert.equal(first.body.credential.secretName, 'OPEN_AGENT_HUB_OPENROUTER_API_KEY')
     assert.equal(first.body.credential.label, 'OpenRouter key 1')
     assert.equal(first.body.credential.keyHint, `sk-or-****${OPENROUTER_KEY.slice(-4)}`)
-    assert.equal(first.body.credential.validationStatus, 'unknown')
+    assert.equal(first.body.credential.validationStatus, 'valid')
     assert.equal(first.body.results.length, 1)
     assert.equal(first.body.results[0].ok, true)
     assert.equal(first.body.results[0].secretName, 'OPEN_AGENT_HUB_OPENROUTER_API_KEY')
@@ -405,6 +482,75 @@ test('credential input validation rejects unsupported fields, providers, slots, 
       assertNoSecrets(response.body, [OPENROUTER_KEY, GEMINI_KEY])
     }
     assert.equal((await client.request('/api/github/model-pool')).body.credentials.length, 0)
+  } finally {
+    await server.close()
+  }
+})
+
+test('model pool discovery validates input and returns live catalog results without echoing keys', async () => {
+  const calls = []
+  let nextResponse = mockProviderResponse(200, {
+    data: [
+      { id: 'acme/paid', name: 'Acme Paid', pricing: { prompt: '0.01', completion: '0.01' } },
+      { id: 'acme/coder:free', name: 'Acme Coder', pricing: { prompt: '0', completion: '0' } },
+    ],
+  })
+  const modelFetch = async (url, init) => {
+    calls.push({ url: String(url), init })
+    return nextResponse
+  }
+  const { server, client } = await setupPoolServer({ modelFetch })
+  try {
+    for (const [body, field] of [
+      [{ provider: 'openrouter', apiKey: OPENROUTER_KEY, extra: true }, '_form'],
+      [{}, 'provider'],
+      [{ provider: 'unknown', apiKey: OPENROUTER_KEY }, 'provider'],
+      [{ provider: 'openrouter', apiKey: GEMINI_KEY }, 'apiKey'],
+      [{ provider: 'openrouter', apiKey: 123 }, 'apiKey'],
+      [{ provider: 'openrouter', apiKey: 'short' }, 'apiKey'],
+    ]) {
+      const response = await client.request('/api/github/model-pool/discover', {
+        method: 'POST',
+        body,
+      })
+      assert.equal(response.status, 422, JSON.stringify(body))
+      assert.equal(response.body.error.code, 'validation_failed')
+      assert.ok(response.body.error.fields?.[field], `expected field ${field}`)
+      assertNoSecrets(response.body, [OPENROUTER_KEY, GEMINI_KEY])
+    }
+    assert.equal(calls.length, 0)
+
+    const discovered = await client.request('/api/github/model-pool/discover', {
+      method: 'POST',
+      body: { provider: 'openrouter', apiKey: OPENROUTER_KEY },
+    })
+    assert.equal(discovered.status, 200, JSON.stringify(discovered.body))
+    assert.equal(discovered.body.ok, true)
+    assert.deepEqual(
+      discovered.body.models.map((entry) => entry.modelId),
+      ['openrouter/acme/coder:free', 'openrouter/acme/paid'],
+    )
+    assert.equal(calls.at(-1).url, 'https://openrouter.ai/api/v1/models')
+    assert.equal(calls.at(-1).init.headers.Authorization, `Bearer ${OPENROUTER_KEY}`)
+    assertNoSecrets(discovered.body, [OPENROUTER_KEY])
+
+    const missingKey = await client.request('/api/github/model-pool/discover', {
+      method: 'POST',
+      body: { provider: 'gemini' },
+    })
+    assert.equal(missingKey.status, 200)
+    assert.equal(missingKey.body.ok, false)
+    assert.equal(missingKey.body.code, 'invalid_key')
+
+    nextResponse = mockProviderResponse(401, { error: 'invalid api key' })
+    const rejected = await client.request('/api/github/model-pool/discover', {
+      method: 'POST',
+      body: { provider: 'openrouter', apiKey: OPENROUTER_KEY },
+    })
+    assert.equal(rejected.status, 200)
+    assert.equal(rejected.body.ok, false)
+    assert.equal(rejected.body.code, 'invalid_key')
+    assertNoSecrets(rejected.body, [OPENROUTER_KEY])
   } finally {
     await server.close()
   }
@@ -925,28 +1071,21 @@ test('OpenCode credentials use the OpenCode secret and connection test', async (
   }
 })
 
-test('providers default to free models while still accepting custom model ids by hand', () => {
+test('provider metadata exposes no hardcoded models and requires explicit model ids', () => {
   const providers = listModelProviders()
   assert.deepEqual(
     providers.map((provider) => provider.id),
     ['opencode', 'openrouter', 'gemini', 'nvidia', 'groq'],
   )
   for (const provider of providers) {
-    assert.ok(Array.isArray(provider.freeModels) && provider.freeModels.length > 0)
-    assert.equal(provider.defaultModel, provider.freeModels[0])
-    for (const modelId of provider.freeModels) {
-      assert.equal(normalizeModelForProvider(provider.id, modelId), modelId)
-    }
+    assert.equal('freeModels' in provider, false)
+    assert.equal('defaultModel' in provider, false)
+    assert.ok(provider.modelPrefixes.length > 0)
+    assert.equal(normalizeModelForProvider(provider.id, undefined), null)
+    assert.equal(normalizeModelForProvider(provider.id, ''), null)
+    assert.equal(normalizeModelForProvider(provider.id, '   '), null)
+    assert.equal(normalizeModelForProvider(provider.id, 'unprefixed-model'), null)
   }
-  const opencode = providers.find((provider) => provider.id === 'opencode')
-  assert.ok(opencode.freeModels.includes(OPENCODE_MODEL))
-  assert.ok(opencode.freeModels.every((modelId) => modelId.endsWith('-free')))
-  assert.ok(
-    providers
-      .find((provider) => provider.id === 'openrouter')
-      .freeModels.every((modelId) => modelId.endsWith(':free')),
-  )
-  // Manual model ids remain valid for users who want to override the free defaults.
   assert.equal(
     normalizeModelForProvider('opencode', 'opencode/custom-manual-model'),
     'opencode/custom-manual-model',
@@ -959,6 +1098,71 @@ test('providers default to free models while still accepting custom model ids by
     normalizeModelForProvider('gemini', 'google/gemini-custom-model'),
     'google/gemini-custom-model',
   )
+  assert.equal(
+    normalizeModelForProvider('gemini', 'gemini/gemini-custom-model'),
+    'google/gemini-custom-model',
+  )
+  assert.equal(normalizeModelForProvider('openrouter', OPENCODE_MODEL), null)
+})
+
+test('catalog reconciliation imports only provider-reported free models and respects the cap', () => {
+  const paidOnly = planCatalogReconciliation({
+    providerId: 'gemini',
+    discovered: {
+      ok: true,
+      models: [{ modelId: 'google/gemini-custom-model', label: 'Gemini Custom', isFree: false }],
+    },
+    existingModels: [],
+  })
+  assert.equal(paidOnly.applied, true)
+  assert.equal(paidOnly.newModels.length, 0)
+  assert.equal(paidOnly.catalogSize, 1)
+
+  const mixed = planCatalogReconciliation({
+    providerId: 'openrouter',
+    discovered: {
+      ok: true,
+      models: [
+        { modelId: 'openrouter/acme/paid', label: 'Paid', isFree: false },
+        { modelId: 'openrouter/acme/free:free', label: 'Free', isFree: true },
+      ],
+    },
+    existingModels: [
+      {
+        id: 'mdl_existing',
+        provider: 'openrouter',
+        modelId: 'openrouter/acme/paid',
+        validationStatus: 'unknown',
+      },
+    ],
+  })
+  assert.deepEqual(
+    mixed.newModels.map((entry) => entry.modelId),
+    ['openrouter/acme/free:free'],
+  )
+  assert.equal(mixed.staleModels.length, 0)
+
+  const manyFree = planCatalogReconciliation({
+    providerId: 'openrouter',
+    discovered: {
+      ok: true,
+      models: Array.from({ length: MAX_DISCOVERED_MODEL_IMPORTS + 5 }, (_, index) => ({
+        modelId: `openrouter/acme/model-${index}:free`,
+        label: `Free ${index}`,
+        isFree: true,
+      })),
+    },
+    existingModels: [],
+  })
+  assert.equal(manyFree.newModels.length, MAX_DISCOVERED_MODEL_IMPORTS)
+
+  const failedFetch = planCatalogReconciliation({
+    providerId: 'openrouter',
+    discovered: { ok: false, models: [] },
+    existingModels: [],
+  })
+  assert.equal(failedFetch.applied, false)
+  assert.equal(failedFetch.newModels.length, 0)
 })
 
 test('UI panels render configured and disabled states and separate configuration from temporary failures', () => {
@@ -975,11 +1179,26 @@ test('UI panels render configured and disabled states and separate configuration
   assert.match(panel, /Temporary provider failure/)
   assert.match(panel, /type="password"/)
   assert.match(panel, /apiKey: ''/)
-  assert.match(panel, /Free models are listed by default/)
-  assert.match(panel, /Custom model id/)
-  assert.match(panel, /Use a free model/)
-  assert.match(panel, /freeModelsForProvider/)
+  assert.match(panel, /fetches that provider&apos;s live\s+model catalog/)
+  assert.match(panel, /imports free or zero-price models automatically/)
+  assert.match(panel, /imports free live models automatically/)
+  assert.match(panel, /Fetch live models/)
+  assert.match(panel, /free models/)
+  assert.match(panel, /free-tier provider model id by hand/)
+  assert.match(panel, /entry\.isFree/)
+  assert.match(panel, /modelIdHint/)
+  assert.match(panel, /datalist/)
+  assert.equal(/freeModelsForProvider|defaultModel|Use a free model/.test(panel), false)
+  assert.equal(/DeepSeek|Gemini Flash|llama|flint/i.test(panel), false)
   assert.equal(/localStorage|sessionStorage/.test(panel), false)
+
+  const apiKeysPage = readFileSync(
+    new URL('../src/pages/ApiKeysPage.tsx', import.meta.url),
+    'utf8',
+  )
+  assert.match(apiKeysPage, /No model IDs are hardcoded/)
+  assert.match(apiKeysPage, /imports free or zero-price models/)
+  assert.equal(/deepseek|free models such/i.test(apiKeysPage), false)
 
   const taskDetail = readFileSync(
     new URL('../src/pages/TaskDetailPage.tsx', import.meta.url),

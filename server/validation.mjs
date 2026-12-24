@@ -6,6 +6,7 @@ import {
   MAX_CREDENTIAL_SLOTS,
   MIN_CREDENTIAL_SLOT,
   MODEL_PROVIDERS,
+  modelIdFormatHint,
   normalizeModelForProvider,
 } from './model-providers.mjs'
 import {
@@ -277,7 +278,7 @@ export function validateModelKeyBody(body) {
     } else {
       model = normalizeModelForProvider(provider.id, body.model)
       if (!model) {
-        errors.model = `Use a ${provider.label} model id such as ${provider.defaultModel}.`
+        errors.model = modelIdFormatHint(provider)
       }
     }
   }
@@ -359,12 +360,12 @@ function validateStrictApiKey(value, provider, errors, required = true) {
 
 function validateStrictModelId(value, provider, errors, field = 'modelId') {
   if (typeof value !== 'string' || !value.trim()) {
-    errors[field] = 'Enter a model id.'
+    errors[field] = `Enter a model id. ${modelIdFormatHint(provider)}`
     return null
   }
   const model = normalizeModelForProvider(provider.id, value)
   if (!model) {
-    errors[field] = `Use a ${provider.label} model id such as ${provider.defaultModel}.`
+    errors[field] = modelIdFormatHint(provider)
     return null
   }
   return model
@@ -440,6 +441,33 @@ export function validateModelCredentialBody(body) {
       provider: provider.id,
       slot,
       label,
+      apiKey,
+    },
+    errors: {},
+  }
+}
+
+export function validateModelDiscoverBody(body) {
+  if (!isRecord(body)) {
+    return { errors: { _form: 'Request body must be a JSON object.' } }
+  }
+  if (!hasOnlyKeys(body, ['provider', 'apiKey'])) {
+    return { errors: { _form: 'Request body contains an unsupported field.' } }
+  }
+  const errors = {}
+  const provider = validateProviderField(body.provider, errors)
+  let apiKey
+  if (body.apiKey !== undefined) {
+    if (typeof body.apiKey !== 'string') {
+      errors.apiKey = 'The model API key must be text.'
+    } else if (body.apiKey.trim()) {
+      apiKey = validateStrictApiKey(body.apiKey, provider, errors, false)
+    }
+  }
+  if (hasErrors(errors)) return { errors }
+  return {
+    values: {
+      provider: provider.id,
       apiKey,
     },
     errors: {},

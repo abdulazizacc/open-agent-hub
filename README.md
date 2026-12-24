@@ -6,7 +6,7 @@ phone-first and works comfortably in desktop browsers.
 Open Agent Hub dispatches a GitHub Actions workflow that runs the OpenCode CLI agent, executes the
 project's checks, pushes an isolated branch, opens a pull request, and reports real status, logs,
 tests, changed files, and PR data back to the hub. The hub's model pool manages up to three
-write-only API keys per provider (OpenRouter and Google Gemini), model entries with capability tags
+write-only API keys per provider (OpenCode, OpenRouter, Google Gemini, NVIDIA NIM, and Groq), model entries with capability tags
 and priority, and bounded retry/fallback routing; every model requires a saved provider API key,
 with no keyless path. OpenCode is only the CLI runner, not the model provider.
 
@@ -127,24 +127,32 @@ central-runner token endpoint returns only a short-lived repository-scoped token
      `CF_ACCESS_CLIENT_SECRET` in the hub repository Actions secrets. The workflow sends both
      headers to Access; the hub still verifies its own runner and callback secrets.
 5. In the hub's **API keys** page, manage the model pool:
-   - Save up to three provider keys per provider (OpenCode, OpenRouter, or Google Gemini). Slot 1
-     writes `OPEN_AGENT_HUB_OPENCODE_API_KEY` / `OPEN_AGENT_HUB_OPENROUTER_API_KEY` /
-     `OPEN_AGENT_HUB_GEMINI_API_KEY`; slots 2 and 3 write the same names with `_2` / `_3` suffixes.
-     Saving an existing slot rotates that slot's key. Raw keys are written to the hub repository's
-     GitHub Actions secrets, never returned to the browser, and only metadata plus a
-     masked key hint are stored in D1.
-     Saving a key also fetches that provider's current catalog and adds up to 40 newly discovered
-     free models to the pool. Existing model settings, including disabled models, are preserved.
-     Providers whose catalogs do not publish prices are limited to the hub's explicit free-tier list.
-     Catalog names provide conservative capability hints; otherwise models remain general. Healthy
-     general models at the same priority are spread across different task prompts.
+   - Save up to three provider keys per provider (OpenCode, OpenRouter, Google Gemini, NVIDIA NIM,
+     or Groq). Slot 1 writes `OPEN_AGENT_HUB_OPENCODE_API_KEY` /
+     `OPEN_AGENT_HUB_OPENROUTER_API_KEY` / `OPEN_AGENT_HUB_GEMINI_API_KEY` /
+     `OPEN_AGENT_HUB_NVIDIA_API_KEY` / `OPEN_AGENT_HUB_GROQ_API_KEY`; slots 2 and 3 write the same
+     names with `_2` / `_3` suffixes. Saving an existing slot rotates that slot's key. Raw keys are
+     written to the hub repository's GitHub Actions secrets, never returned to the browser, and
+     only metadata plus a masked key hint are stored in D1.
+     No model IDs are hardcoded in the hub. Saving a key fetches that provider's live catalog and
+     imports up to 40 provider-reported free models (models whose id/name ends in `:free` or
+     `-free`, or whose catalog pricing is zero for both prompt and completion). Paid models are
+     never imported automatically, and catalogs that do not publish pricing or free markers
+     (Google Gemini, NVIDIA NIM, Groq) do not get guessed models imported. Existing model
+     settings, including disabled models, priority, and tags, are preserved. Models for that
+     provider that are missing from the live catalog are marked unavailable and skipped by
+     routing instead of being retried; they are restored automatically if they reappear in a
+     later catalog fetch. Catalog names provide conservative capability hints; otherwise models
+     remain general. Healthy general models at the same priority are spread across different task
+     prompts.
    - Add multiple model entries per provider with a display name, enabled flag, priority (lower runs
      first among equally matching models), and capability tags (`general`, `coding`, `planning`, `fast`, `simple`, `review`,
-     `docs`). The model picker lists free models by default: OpenCode free models such as
-     `opencode/deepseek-v4.1-flash-free`, OpenRouter `:free` models, and Gemini Flash's free tier.
-     Choose **Custom model id** to enter any other valid provider model id by hand. Free model
-     catalogs can change over time; refresh the picker or use a custom model id if one is retired.
-     Enabled models with a valid saved credential participate in routing.
+     `docs`). Use **Fetch live models** with a pasted key to load the provider's current free
+     catalog models and pick a returned id, or enter a free-tier provider model id by hand when
+     the catalog does not publish pricing/free markers. Catalogs change over time, so refresh
+     discovery or use **Test connection** to verify a model id. Enabled models with a valid saved
+     credential participate in routing; models marked invalid by validation or catalog
+     reconciliation are skipped.
    - Adjust routing limits: maximum attempts (1–5), attempt timeout (30–3600 seconds), and whether
      to fall back across enabled models that do not match the task's capability tags. Maximum
      attempts times attempt timeout must stay within 140 minutes so the runner finishes before the

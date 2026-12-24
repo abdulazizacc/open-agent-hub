@@ -10,6 +10,7 @@ import {
   isValidCredentialSlot,
   MAX_CREDENTIAL_SLOTS,
   MIN_CREDENTIAL_SLOT,
+  modelIdFormatHint,
   normalizeModelForProvider,
   secretNameForSlot,
 } from './model-providers.mjs'
@@ -196,21 +197,77 @@ export function inferredModelTags(model) {
   return tags.length ? tags : ['general']
 }
 
-export function freeCatalogModels({ providerId, discovered, existingModels = [] }) {
-  if (!discovered?.ok || !Array.isArray(discovered.models)) return []
+export const MAX_DISCOVERED_MODEL_IMPORTS = 40
+export const CATALOG_MISSING_VALIDATION_MESSAGE =
+  "Not listed in the provider's current model catalog."
+
+/**
+ * Plan how a successful live catalog fetch changes a provider's model pool.
+ * Only provider-reported free models (free markers or zero prompt/completion
+ * pricing) are imported up to the cap. Providers whose catalogs do not publish
+ * pricing or free markers (Gemini, NVIDIA, Groq) do not get guessed models
+ * imported. Existing entries absent from the live catalog are marked stale
+ * without deleting user configuration, and previously stale entries that
+ * reappear are restored.
+ */
+export function planCatalogReconciliation({
+  providerId,
+  discovered,
+  existingModels = [],
+  limit = MAX_DISCOVERED_MODEL_IMPORTS,
+}) {
+  if (!discovered?.ok || !Array.isArray(discovered.models)) {
+    return { applied: false, newModels: [], staleModels: [], restoredModels: [], catalogSize: 0 }
+  }
   const provider = getModelProvider(providerId)
-  if (!provider) return []
-  const existing = new Set(existingModels.map((model) => model.modelId))
-  const seen = new Set()
-  return discovered.models.filter((model) => {
-    if (!model?.isFree || existing.has(model.modelId) || seen.has(model.modelId)) return false
-    if (!normalizeModelForProvider(providerId, model.modelId)) return false
-    // Catalogs without prices only advertise free-tier access. Limit those
-    // providers to the explicit free-tier list already exposed by the hub.
-    if (['gemini', 'nvidia', 'groq'].includes(providerId) && !provider.freeModels.includes(model.modelId)) return false
-    seen.add(model.modelId)
-    return true
-  }).slice(0, 40)
+  if (!provider) {
+    return { applied: false, newModels: [], staleModels: [], restoredModels: [], catalogSize: 0 }
+  }
+  const catalogIds = new Set()
+  const entries = []
+  for (const model of discovered.models) {
+    const modelId = normalizeModelForProvider(providerId, model?.modelId)
+    if (!modelId || catalogIds.has(modelId)) continue
+    catalogIds.add(modelId)
+    entries.push({
+      modelId,
+      label:
+        typeof model?.label === 'string' && model.label.trim() ? model.label.trim() : modelId,
+      isFree: Boolean(model?.isFree),
+    })
+  }
+  entries.sort((a, b) => {
+    if (a.isFree !== b.isFree) return a.isFree ? -1 : 1
+    return a.modelId.localeCompare(b.modelId)
+  })
+  const existingForProvider = existingModels.filter(
+    (model) => model && model.provider === providerId,
+  )
+  const existingIds = new Set(existingForProvider.map((model) => model.modelId))
+  const newModels = entries
+    .filter((entry) => entry.isFree && !existingIds.has(entry.modelId))
+    .slice(0, Math.max(0, limit))
+  const staleModels = existingForProvider.filter(
+    (model) =>
+      !catalogIds.has(model.modelId) &&
+      !(
+        model.validationStatus === 'invalid' &&
+        model.validationMessage === CATALOG_MISSING_VALIDATION_MESSAGE
+      ),
+  )
+  const restoredModels = existingForProvider.filter(
+    (model) =>
+      catalogIds.has(model.modelId) &&
+      model.validationStatus === 'invalid' &&
+      model.validationMessage === CATALOG_MISSING_VALIDATION_MESSAGE,
+  )
+  return {
+    applied: true,
+    newModels,
+    staleModels,
+    restoredModels,
+    catalogSize: catalogIds.size,
+  }
 }
 
 export async function saveCredentialSecretToProjects({
@@ -274,7 +331,7 @@ export function buildModelRecord({ input, credential, existing = null, now }) {
     return {
       error: {
         code: 'invalid_model',
-        message: `Use a ${provider.label} model id such as ${provider.defaultModel}.`,
+        message: modelIdFormatHint(provider),
       },
     }
   }
@@ -426,19 +483,129 @@ export async function runModelConnectionCheck({
   providerId,
   modelId,
   apiKey,
+  baseUrl = '',
   fetchImpl,
   now,
 }) {
-  return probeProviderModel({ providerId, modelId, apiKey, fetchImpl, now })
+  return probeProviderModel({ providerId, modelId, apiKey, baseUrl, fetchImpl, now })
 }
 
 export async function runModelDiscovery({
   providerId,
   apiKey,
+  baseUrl = '',
   fetchImpl,
   now,
 }) {
-  return discoverProviderModels({ providerId, apiKey, fetchImpl, now })
+  return discoverProviderModels({ providerId, apiKey, baseUrl, fetchImpl, now })
+}
+
+/**
+ * Apply a successful live catalog fetch to the model pool. The callbacks are
+ * injected so the Node server and Worker can reuse the same reconciliation
+ * logic with their own database accessors.
+ */
+export async function reconcileModelPoolCatalog({
+  providerId,
+  credential,
+  discovered,
+  existingModels = [],
+  now,
+  insertModel,
+  setModelValidation,
+}) {
+  const plan = planCatalogReconciliation({ providerId, discovered, existingModels })
+  const summary = { discoveredCount: 0, staleCount: 0, restoredCount: 0 }
+  if (!plan.applied) return summary
+  for (const entry of plan.newModels) {
+    const built = buildModelRecord({
+      input: {
+        provider: providerId,
+        credentialId: credential.id,
+        modelId: entry.modelId,
+        displayName: entry.label,
+        tags: inferredModelTags(entry),
+      },
+      credential,
+      now,
+    })
+    if (!built.model) continue
+    await insertModel(built.model)
+    summary.discoveredCount += 1
+  }
+  const timestamp = new Date(now()).toISOString()
+  for (const model of plan.staleModels) {
+    await setModelValidation(model.id, {
+      status: 'invalid',
+      message: CATALOG_MISSING_VALIDATION_MESSAGE,
+      validatedAt: timestamp,
+    })
+    summary.staleCount += 1
+  }
+  for (const model of plan.restoredModels) {
+    await setModelValidation(model.id, {
+      status: 'unknown',
+      message: null,
+      validatedAt: null,
+    })
+    summary.restoredCount += 1
+  }
+  return summary
+}
+
+/**
+ * Discover the provider catalog after a credential save and apply the result
+ * to both the credential validation state and the model pool. Shared by the
+ * Node server and Cloudflare Worker so key saves behave identically.
+ */
+export async function syncModelPoolCatalogAfterCredentialSave({
+  providerId,
+  apiKey,
+  credential,
+  baseUrl = '',
+  fetchImpl,
+  now,
+  listModels,
+  insertModel,
+  setModelValidation,
+  setCredentialValidation,
+}) {
+  const discovered = await runModelDiscovery({
+    providerId,
+    apiKey,
+    baseUrl,
+    fetchImpl,
+    now,
+  })
+  const validation = discovered.ok
+    ? { status: 'valid', message: discovered.message, validatedAt: discovered.fetchedAt }
+    : discovered.code === 'invalid_key'
+      ? { status: 'invalid', message: discovered.message, validatedAt: discovered.fetchedAt }
+      : null
+  if (validation && setCredentialValidation) {
+    await setCredentialValidation(credential.id, validation)
+  }
+  const nextCredential = validation
+    ? {
+        ...credential,
+        validationStatus: validation.status,
+        validationMessage: validation.message,
+        validatedAt: validation.validatedAt,
+      }
+    : credential
+  let summary = { discoveredCount: 0, staleCount: 0, restoredCount: 0 }
+  if (discovered.ok) {
+    summary = await reconcileModelPoolCatalog({
+      providerId,
+      credential: nextCredential,
+      discovered,
+      existingModels: await listModels(),
+      now,
+      insertModel,
+      setModelValidation,
+    })
+  }
+  return { credential: nextCredential, summary, discovered }
 }
 
 export { parseRepositoryUrlSafe as parseRepositoryUrlForPool }

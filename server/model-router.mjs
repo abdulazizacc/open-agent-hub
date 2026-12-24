@@ -267,6 +267,7 @@ export function buildRoutingPlan({
       disabled: 0,
       unsupported_provider: 0,
       invalid_model: 0,
+      invalid_model_status: 0,
       missing_credential: 0,
       invalid_credential: 0,
       invalid_credential_slot: 0,
@@ -289,6 +290,10 @@ export function buildRoutingPlan({
     }
     if (!isValidModelForProvider(provider.id, model.modelId)) {
       diagnostics.skipped.invalid_model += 1
+      continue
+    }
+    if (model.validationStatus === 'invalid') {
+      diagnostics.skipped.invalid_model_status += 1
       continue
     }
     const credential = credentialsById.get(model.credentialId)
@@ -453,6 +458,11 @@ export function describeEmptyRoutingPlan(plan) {
   if (skipped.invalid_model > 0) {
     issues.push(
       `${pluralModels(skipped.invalid_model)} have an invalid model id; update the model in API keys`,
+    )
+  }
+  if (skipped.invalid_model_status > 0) {
+    issues.push(
+      `${pluralModels(skipped.invalid_model_status)} are marked unavailable; add a current model or refresh the provider catalog in API keys`,
     )
   }
   if (issues.length > 0 && diagnostics.eligibleModels === 0) {

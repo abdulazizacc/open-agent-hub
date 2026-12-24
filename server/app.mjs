@@ -81,6 +81,7 @@ import {
   validateAgentRoutingBody,
   validateAgentRoutingBudget,
   validateModelCredentialBody,
+  validateModelDiscoverBody,
   validateModelKeyBody,
   validateModelTestBody,
   validateProjectCreate,
@@ -96,8 +97,6 @@ import {
   buildCredentialRecord,
   buildModelPoolStatus,
   buildModelRecord,
-  freeCatalogModels,
-  inferredModelTags,
   mergeAgentRouting,
   planCredentialSlot,
   publicAgentModel,
@@ -106,6 +105,7 @@ import {
   runModelConnectionCheck,
   runModelDiscovery,
   saveCredentialSecretToProjects,
+  syncModelPoolCatalogAfterCredentialSave,
 } from './model-pool.mjs'
 
 const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
@@ -199,6 +199,11 @@ export function createHubApp(options = {}) {
   const githubProvider = options.githubProvider ?? null
   const executionStore = options.executionStore ?? createExecutionStore(db)
   const modelFetch = options.modelFetch ?? globalThis.fetch
+  const modelBaseUrl =
+    options.modelBaseUrl ??
+    (typeof process.env.HUB_MODEL_API_BASE_URL === 'string'
+      ? process.env.HUB_MODEL_API_BASE_URL.trim()
+      : '')
   const executionCallbackSecret = options.executionCallbackSecret ?? null
   const envRunnerSecret =
     typeof process.env.HUB_EXECUTION_RUNNER_SECRET === 'string' &&
@@ -1248,29 +1253,29 @@ export function createHubApp(options = {}) {
           if (planned.existing) updateModelCredential(db, record)
           else insertModelCredential(db, record)
         }
-        let discoveredCount = 0
+        let discoverySummary = { discoveredCount: 0, staleCount: 0, restoredCount: 0 }
+        let responseCredential = record
         if (stored) {
-          const discovered = await runModelDiscovery({
-            providerId: values.provider, apiKey: values.apiKey, fetchImpl: modelFetch, now,
+          const synced = await syncModelPoolCatalogAfterCredentialSave({
+            providerId: values.provider,
+            apiKey: values.apiKey,
+            credential: record,
+            baseUrl: modelBaseUrl,
+            fetchImpl: modelFetch,
+            now,
+            listModels: () => listAgentModels(db),
+            insertModel: (model) => insertAgentModel(db, model),
+            setModelValidation: (id, result) => setAgentModelValidation(db, id, result),
+            setCredentialValidation: (id, result) =>
+              setModelCredentialValidation(db, id, result),
           })
-          for (const model of freeCatalogModels({
-            providerId: values.provider, discovered, existingModels: listAgentModels(db),
-          })) {
-            const built = buildModelRecord({
-              input: { provider: values.provider, credentialId: record.id,
-                modelId: model.modelId, displayName: model.label, tags: inferredModelTags(model) },
-              credential: record, now,
-            })
-            if (built.model) {
-              insertAgentModel(db, built.model)
-              discoveredCount += 1
-            }
-          }
+          responseCredential = synced.credential
+          discoverySummary = synced.summary
         }
         sendJson(res, 200, {
           stored,
-          credential: stored ? publicModelCredential(record) : null,
-          discoveredCount,
+          credential: stored ? publicModelCredential(responseCredential) : null,
+          ...discoverySummary,
           results,
         })
         return
@@ -1372,6 +1377,7 @@ export function createHubApp(options = {}) {
           providerId: values.provider,
           modelId: values.model,
           apiKey: values.apiKey,
+          baseUrl: modelBaseUrl,
           fetchImpl: modelFetch,
           now,
         })
@@ -1413,16 +1419,14 @@ export function createHubApp(options = {}) {
         }
         assertJsonContentType(req)
         const body = await readJsonBody(req, 64 * 1024)
-        const providerId = typeof body?.provider === 'string' ? body.provider.trim().toLowerCase() : ''
-        const apiKey = typeof body?.apiKey === 'string' ? body.apiKey.trim() : ''
-        if (!providerId) {
-          throw new HttpError(422, 'validation_failed', 'Choose a provider.', {
-            provider: 'Choose a provider.',
-          })
+        const { values, errors } = validateModelDiscoverBody(body)
+        if (hasErrors(errors)) {
+          throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', errors)
         }
         const discovered = await runModelDiscovery({
-          providerId,
-          apiKey,
+          providerId: values.provider,
+          apiKey: values.apiKey,
+          baseUrl: modelBaseUrl,
           fetchImpl: modelFetch,
           now,
         })

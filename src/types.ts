@@ -123,8 +123,7 @@ export interface ModelProviderInfo {
   id: string
   label: string
   secretName: string
-  defaultModel: string
-  freeModels?: string[]
+  modelPrefixes: string[]
   envNames: string[]
   keyHint: string
   maxCredentials?: number
@@ -289,6 +288,8 @@ export interface ModelPoolCredentialSaveResponse {
   stored: boolean
   credential: ModelCredentialInfo | null
   discoveredCount?: number
+  staleCount?: number
+  restoredCount?: number
   results: ModelPoolSaveResultItem[]
 }
 

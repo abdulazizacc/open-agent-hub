@@ -5,10 +5,22 @@
 
 import {
   getModelProvider,
+  modelIdFormatHint,
   normalizeModelForProvider,
 } from './model-providers.mjs'
 
 const DEFAULT_TIMEOUT_MS = 10_000
+
+function resolveEndpoint(url, baseUrl = '') {
+  const trimmed = typeof baseUrl === 'string' ? baseUrl.trim().replace(/\/+$/, '') : ''
+  if (!trimmed) return url
+  try {
+    const parsed = new URL(url)
+    return `${trimmed}${parsed.pathname}${parsed.search}`
+  } catch {
+    return url
+  }
+}
 
 export const PROVIDER_TEST_CODES = Object.freeze({
   ok: 'ok',
@@ -56,6 +68,7 @@ export async function probeProviderModel({
   providerId,
   modelId,
   apiKey,
+  baseUrl = '',
   fetchImpl = globalThis.fetch,
   now = () => Date.now(),
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -75,7 +88,7 @@ export async function probeProviderModel({
     return result({
       ok: false,
       code: PROVIDER_TEST_CODES.invalidModel,
-      message: `Use a ${provider.label} model id such as ${provider.defaultModel}.`,
+      message: modelIdFormatHint(provider),
       checkedAt,
       provider: provider.id,
     })
@@ -106,7 +119,11 @@ export async function probeProviderModel({
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
     if (provider.id === 'opencode') {
-      const response = await fetchImpl('https://opencode.ai/inference/v1/models', {
+      const endpoint = resolveEndpoint(
+        provider.modelsEndpoint || 'https://opencode.ai/inference/v1/models',
+        baseUrl,
+      )
+      const response = await fetchImpl(endpoint, {
         method: 'GET',
         headers: {
           Authorization: `Bearer ${apiKey.trim()}`,
@@ -186,7 +203,11 @@ export async function probeProviderModel({
     }
 
     if (provider.id === 'openrouter') {
-      const response = await fetchImpl('https://openrouter.ai/api/v1/models', {
+      const endpoint = resolveEndpoint(
+        provider.modelsEndpoint || 'https://openrouter.ai/api/v1/models',
+        baseUrl,
+      )
+      const response = await fetchImpl(endpoint, {
         method: 'GET',
         headers: {
           Authorization: `Bearer ${apiKey.trim()}`,
@@ -266,11 +287,13 @@ export async function probeProviderModel({
     }
 
     if (provider.id === 'nvidia' || provider.id === 'groq') {
-      const endpoint =
+      const endpoint = resolveEndpoint(
         provider.modelsEndpoint ||
-        (provider.id === 'nvidia'
-          ? 'https://integrate.api.nvidia.com/v1/models'
-          : 'https://api.groq.com/openai/v1/models')
+          (provider.id === 'nvidia'
+            ? 'https://integrate.api.nvidia.com/v1/models'
+            : 'https://api.groq.com/openai/v1/models'),
+        baseUrl,
+      )
       const response = await fetchImpl(endpoint, {
         method: 'GET',
         headers: {
@@ -352,7 +375,10 @@ export async function probeProviderModel({
 
     // Google Gemini
     const response = await fetchImpl(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(bare)}`,
+      resolveEndpoint(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(bare)}`,
+        baseUrl,
+      ),
       {
         method: 'GET',
         headers: {
@@ -458,6 +484,7 @@ export async function probeProviderModel({
 export async function discoverProviderModels({
   providerId,
   apiKey = '',
+  baseUrl = '',
   fetchImpl = globalThis.fetch,
   now = () => Date.now(),
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -499,7 +526,7 @@ export async function discoverProviderModels({
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
     const isGemini = provider.id === 'gemini'
-    const url = provider.modelsEndpoint
+    const url = resolveEndpoint(provider.modelsEndpoint, baseUrl)
     const headers = { Accept: 'application/json' }
     if (trimmedKey) {
       if (isGemini) headers['x-goog-api-key'] = trimmedKey
@@ -551,7 +578,9 @@ export async function discoverProviderModels({
           return {
             modelId,
             label: typeof entry.displayName === 'string' && entry.displayName ? entry.displayName : bare,
-            isFree: /flash/i.test(bare),
+            // Gemini's catalog does not publish per-model pricing. Do not guess
+            // free-tier access from model names.
+            isFree: false,
           }
         })
     } else if (Array.isArray(body?.data)) {
@@ -586,7 +615,7 @@ export async function discoverProviderModels({
       code: PROVIDER_TEST_CODES.ok,
       message: `Loaded ${entries.length} model${entries.length === 1 ? '' : 's'} from ${provider.label}.`,
       provider: provider.id,
-      models: entries.slice(0, 200),
+      models: entries,
       fetchedAt,
     }
   } catch (error) {
