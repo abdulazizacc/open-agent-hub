@@ -430,6 +430,7 @@ export async function startTaskRun(store, github, taskId, config = {}) {
   const run = {
     id: createId('run'),
     taskId: task.id,
+    conversationId: task.conversationId ?? null,
     repositoryUrl: project.repositoryUrl,
     branchName: task.branchName,
     status: 'running',
@@ -439,6 +440,10 @@ export async function startTaskRun(store, github, taskId, config = {}) {
     updatedAt: now,
   }
   await store.insertExecutionRun(run)
+
+  if (task.conversationId && typeof store.noteTaskRun === 'function') {
+    await store.noteTaskRun(task.id, run.id)
+  }
 
   // Snapshot the dynamically built plan for this run. Model-pool or routing
   // changes made later only affect newly started runs, never this executing run.
@@ -870,6 +875,20 @@ function toRunnerModelPlan(plan) {
 
 export async function getRunnerContext(store, input, _config = {}) {
   const context = await loadRunnerTargetContext(store, input)
+  let prompt = context.task.prompt
+  if (context.task.conversationId && typeof store.listConversationMessages === 'function') {
+    const messages = await store.listConversationMessages(context.task.conversationId)
+    const currentIndex = messages.findIndex((message) => message.taskId === context.task.id && message.role === 'user')
+    if (currentIndex > 0) {
+      const history = messages.slice(0, currentIndex).slice(-12)
+      const lines = history.map((message) => `${message.role === 'agent' ? 'Agent' : 'User'}: ${message.content}`)
+      const prefix = 'Previous conversation (context only):\n'
+      const suffix = '\n\nCurrent request:\n' + context.task.prompt
+      const available = Math.max(0, 4000 - prefix.length - suffix.length)
+      const historyText = lines.join('\n\n').slice(-available)
+      if (historyText) prompt = prefix + historyText + suffix
+    }
+  }
   let storedPlan
   try {
     storedPlan =
@@ -901,7 +920,7 @@ export async function getRunnerContext(store, input, _config = {}) {
   return {
     taskId: context.task.id,
     runId: context.run.id,
-    prompt: context.task.prompt,
+    prompt,
     targetRepository: context.targetRepository,
     defaultBranch: context.defaultBranch,
     branchName: context.branchName,
@@ -1375,6 +1394,9 @@ export async function applyExecutionCallback(store, payload) {
     pullRequest: payload.pullRequest !== undefined ? payload.pullRequest : run.pullRequest,
   }
   await store.updateExecutionRun(run.id, runPatch)
+  if (task.conversationId && typeof store.noteTaskRun === 'function') {
+    await store.noteTaskRun(task.id, run.id)
+  }
   if (payload.modelRouting) {
     const previousAttempts = Array.isArray(run.modelRouting?.attempts)
       ? run.modelRouting.attempts
@@ -1510,6 +1532,9 @@ export async function syncTaskRun(store, github, taskId, config = {}) {
     runUrl,
     pullRequest: run.pullRequest ?? null,
   })
+  if (task.conversationId && typeof store.noteTaskRun === 'function') {
+    await store.noteTaskRun(task.id, run.id)
+  }
   runSyncTimes.delete(key)
   return getTaskRun(store, taskId)
 }
@@ -1543,6 +1568,9 @@ export function createExecutionGithubAdapter(provider, config = {}) {
     },
     async createTargetToken({ owner, repo }) {
       return provider.createRepositoryToken({ owner, repo })
+    },
+    async getPullRequestState({ owner, repo, number }) {
+      return provider.getPullRequestState({ owner, repo, number })
     },
   }
 }

@@ -48,6 +48,15 @@ import {
   updateModelCredential,
   updateProject,
   createExecutionStore,
+  buildTaskInsertStatements,
+  listConversations,
+  getConversation,
+  insertConversation,
+  updateConversation,
+  listConversationMessages,
+  insertConversationMessage,
+  getExecutionRun,
+  listExecutionRuns,
 } from './db.mjs'
 import { importLegacyData } from './migration.mjs'
 import {
@@ -493,6 +502,27 @@ function projectNotFound() {
 
 function taskNotFound() {
   return new HttpError(404, 'task_not_found', 'Task not found.')
+}
+
+function conversationNotFound() {
+  return new HttpError(404, 'conversation_not_found', 'Conversation not found.')
+}
+
+async function buildConversationMessages(db, conversationId) {
+  const messages = await listConversationMessages(db, conversationId)
+  return Promise.all(
+    messages.map(async (message) => {
+      const task = message.taskId ? await getTask(db, message.taskId) : null
+      let run = message.executionRunId
+        ? await getExecutionRun(db, message.executionRunId)
+        : null
+      if (!run && task) {
+        const runs = await listExecutionRuns(db, task.id)
+        run = runs.length > 0 ? runs[runs.length - 1] : null
+      }
+      return { ...message, task, run }
+    }),
+  )
 }
 
 function githubCallbackUrl(request, config) {
@@ -1557,6 +1587,224 @@ async function handleApi(request, url, method, config) {
     throw methodNotAllowed(['GET', 'PATCH', 'DELETE'])
   }
 
+
+  if (pathname === '/api/conversations') {
+    if (method === 'GET') {
+      let projectId = null
+      try {
+        const url = new URL(request.url ?? '/', 'http://localhost')
+        const queryProjectId = url.searchParams.get('projectId')
+        if (queryProjectId !== null) projectId = queryProjectId
+      } catch {
+        // Ignore malformed query strings and list all conversations.
+      }
+      if (projectId !== null && !(await getProject(db, projectId))) throw projectNotFound()
+      return jsonResponse(200, {
+        conversations: await listConversations(db, {
+          projectId: projectId !== null ? projectId : null,
+        }),
+      })
+    }
+    if (method === 'POST') {
+      assertJsonContentType(request)
+      const body = await readJsonBody(request, 64 * 1024)
+      if (!isRecord(body) || !hasOnlyKeys(body, ['projectId', 'title'])) {
+        throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', {
+          projectId: 'Choose a project.',
+          title: 'The conversation title is invalid.',
+        })
+      }
+      if (typeof body.projectId !== 'string' || !body.projectId) {
+        throw new HttpError(422, 'validation_failed', 'Choose a project.', {
+          projectId: 'Choose a project.',
+        })
+      }
+      const project = await getProject(db, body.projectId)
+      if (!project) {
+        throw new HttpError(422, 'validation_failed', 'That project is not registered.', {
+          projectId: 'That project is not registered.',
+        })
+      }
+      if (body.title !== undefined && (typeof body.title !== 'string' || body.title.length > 200)) {
+        throw new HttpError(422, 'validation_failed', 'The conversation title is invalid.', {
+          title: 'The conversation title must be a string of at most 200 characters.',
+        })
+      }
+      const timestamp = new Date(now()).toISOString()
+      const conversation = {
+        id: createId('conv'),
+        projectId: project.id,
+        title: body.title ?? '',
+        archived: false,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      }
+      await insertConversation(db, conversation)
+      return jsonResponse(201, { conversation })
+    }
+    throw methodNotAllowed(['GET', 'POST'])
+  }
+
+  const conversationArchiveMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/archive$/)
+  if (conversationArchiveMatch) {
+    const conversationId = decodeSegment(conversationArchiveMatch[1])
+    if (method !== 'POST') throw methodNotAllowed(['POST'])
+    const conversation = await getConversation(db, conversationId)
+    if (!conversation) throw conversationNotFound()
+    await updateConversation(db, conversation.id, { archived: !conversation.archived })
+    const updated = await getConversation(db, conversation.id)
+    return jsonResponse(200, { conversation: updated })
+  }
+
+  const conversationMatch = pathname.match(/^\/api\/conversations\/([^/]+)$/)
+  if (conversationMatch) {
+    const conversationId = decodeSegment(conversationMatch[1])
+    if (method === 'GET') {
+      const conversation = await getConversation(db, conversationId)
+      if (!conversation) throw conversationNotFound()
+      return jsonResponse(200, {
+        conversation,
+        messages: await buildConversationMessages(db, conversation.id),
+      })
+    }
+    if (method === 'PATCH') {
+      assertJsonContentType(request)
+      const current = await getConversation(db, conversationId)
+      if (!current) throw conversationNotFound()
+      const body = await readJsonBody(request, 64 * 1024)
+      if (!isRecord(body) || !hasOnlyKeys(body, ['title'])) {
+        throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', {
+          title: 'The conversation title is invalid.',
+        })
+      }
+      if (body.title !== undefined && (typeof body.title !== 'string' || body.title.length > 200)) {
+        throw new HttpError(422, 'validation_failed', 'The conversation title is invalid.', {
+          title: 'The conversation title must be a string of at most 200 characters.',
+        })
+      }
+      if (body.title !== undefined) {
+        await updateConversation(db, current.id, { title: body.title })
+      }
+      const updated = await getConversation(db, current.id)
+      return jsonResponse(200, { conversation: updated })
+    }
+    throw methodNotAllowed(['GET', 'PATCH'])
+  }
+
+  const conversationMessagesMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/messages$/)
+  if (conversationMessagesMatch) {
+    const conversationId = decodeSegment(conversationMessagesMatch[1])
+    if (method === 'GET') {
+      const conversation = await getConversation(db, conversationId)
+      if (!conversation) throw conversationNotFound()
+      return jsonResponse(200, {
+        messages: await buildConversationMessages(db, conversation.id),
+      })
+    }
+    if (method === 'POST') {
+      assertJsonContentType(request)
+      const body = await readJsonBody(request, 64 * 1024)
+      if (!isRecord(body) || !hasOnlyKeys(body, ['content'])) {
+        throw new HttpError(422, 'validation_failed', 'The message content is required.', {
+          content: 'Enter a message.',
+        })
+      }
+      if (typeof body.content !== 'string' || body.content.length === 0 || body.content.length > 4000) {
+        throw new HttpError(422, 'validation_failed', 'The message content is invalid.', {
+          content: 'The message must be between 1 and 4000 characters.',
+        })
+      }
+      const conversation = await getConversation(db, conversationId)
+      if (!conversation) throw conversationNotFound()
+      if (conversation.archived) {
+        throw new HttpError(409, 'conversation_archived', 'Unarchive this conversation before adding messages.')
+      }
+      const active = await db
+        .prepare(
+          "SELECT 1 AS found FROM tasks WHERE conversation_id = ? AND status IN ('queued', 'running', 'needs_approval') LIMIT 1",
+        )
+        .bind(conversationId)
+        .first()
+      if (active) {
+        throw new HttpError(409, 'conversation_run_in_progress', 'This conversation already has an active request.')
+      }
+      const previous = await db
+        .prepare(
+          'SELECT * FROM tasks WHERE conversation_id = ? AND pull_request_url IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT 1',
+        )
+        .bind(conversationId)
+        .first()
+      const project = await getProject(db, conversation.projectId)
+      if (!project) throw projectNotFound()
+      let reusableBranch = previous?.branch_name ?? null
+      if (previous && config.githubActions?.getPullRequestState) {
+        const repository = new URL(project.repositoryUrl).pathname.split('/').filter(Boolean)
+        const pullNumber = previous.pull_request_number ?? Number(previous.pull_request_url?.match(/\/pull\/(\d+)$/)?.[1])
+        const state = await config.githubActions.getPullRequestState({
+          owner: repository[0], repo: repository[1], number: pullNumber,
+        })
+        if (state !== 'open') reusableBranch = null
+      }
+      const branchName = previous && reusableBranch === previous.branch_name
+        ? previous.branch_name
+        : makeBranchName(body.content, createId('run').slice(-6))
+      const timestamp = new Date(now()).toISOString()
+      const task = {
+        id: createId('tsk'),
+        projectId: conversation.projectId,
+        prompt: body.content,
+        status: 'queued',
+        branchName,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        logs: [
+          {
+            id: createId('log'),
+            at: timestamp,
+            level: 'info',
+            message: `Task queued for ${project.name}. Waiting for an execution provider to start it.`,
+          },
+        ],
+        tests: [],
+        changedFiles: [],
+        conversationId: conversation.id,
+      }
+      const positionRow = await db
+        .prepare(
+          'SELECT COALESCE(MAX(position), -1) + 1 AS next_position FROM conversation_messages WHERE conversation_id = ?',
+        )
+        .bind(conversationId)
+        .first()
+      const message = {
+        id: createId('msg'),
+        conversationId,
+        position: positionRow.next_position,
+        role: 'user',
+        content: body.content,
+        taskId: task.id,
+        executionRunId: null,
+        createdAt: timestamp,
+      }
+      try {
+        await db.batch([
+          ...buildTaskInsertStatements(db, task),
+          db.prepare(
+            `INSERT INTO conversation_messages
+             (id, conversation_id, position, role, content, task_id, execution_run_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          ).bind(message.id, message.conversationId, message.position, message.role,
+            message.content, message.taskId, null, message.createdAt),
+        ])
+      } catch (error) {
+        if (String(error).includes('UNIQUE constraint failed')) {
+          throw new HttpError(409, 'conversation_run_in_progress', 'This conversation already has an active request.')
+        }
+        throw error
+      }
+      return jsonResponse(201, { conversation, message, task })
+    }
+    throw methodNotAllowed(['GET', 'POST'])
+  }
   if (pathname === '/api/migration/import') {
     if (method !== 'POST') throw methodNotAllowed(['POST'])
     assertJsonContentType(request)

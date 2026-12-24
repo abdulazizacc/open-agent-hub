@@ -319,3 +319,38 @@ export interface TaskModelRouting {
   selectedModel: string | null
   attempts: TaskRoutingAttempt[]
 }
+
+export interface Conversation {
+  id: string
+  projectId: string
+  title: string
+  archived: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ExecutionRunSummary {
+  id: string
+  taskId: string
+  conversationId?: string | null
+  status: string
+  branchName: string
+  createdAt: string
+  updatedAt: string
+  runUrl?: string | null
+  pullRequest?: PullRequestInfo
+  modelRouting?: TaskModelRouting
+}
+
+export interface ConversationMessage {
+  id: string
+  conversationId: string
+  position: number
+  role: 'user' | 'agent'
+  content: string
+  taskId?: string | null
+  executionRunId?: string | null
+  createdAt: string
+  task?: Task | null
+  run?: ExecutionRunSummary | null
+}

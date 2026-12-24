@@ -1079,6 +1079,23 @@ export function createGitHubProvider(config, options = {}) {
     return updatedAt ? { configured: true, updatedAt } : { configured: true }
   }
 
+  async function getPullRequestState({ owner, repo, number }) {
+    if (!Number.isInteger(number) || number < 1) {
+      throw new GitHubProviderError('invalid_pull_request', 'The pull request number is invalid.')
+    }
+    const installationId = await requireActiveInstallationId()
+    const installationToken = await createInstallationToken(installationId)
+    const response = await request(
+      `${apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${number}`,
+      { headers: apiHeaders(installationToken) },
+    )
+    const payload = await readJson(response)
+    if (!response.ok || !isRecord(payload) || typeof payload.state !== 'string') {
+      throw new GitHubProviderError('github_api_failed', 'GitHub could not read the pull request state.')
+    }
+    return payload.state
+  }
+
   async function setActionsSecret({ owner, repo, secretName, value }) {
     validateSecretRequest(owner, repo, secretName)
     if (!isValidActionsSecretValue(value)) {
@@ -1194,6 +1211,7 @@ export function createGitHubProvider(config, options = {}) {
     dispatchWorkflow,
     getWorkflowRun,
     createRepositoryToken,
+    getPullRequestState,
     getActionsSecret,
     setActionsSecret,
     deleteActionsSecret,

@@ -65,6 +65,30 @@ async function signedInClient(server) {
   return client
 }
 
+test('Worker creates conversation requests atomically and rejects concurrent submissions', async () => {
+  const server = await startWorkerServer()
+  try {
+    const client = await signedInClient(server)
+    const project = await createProject(client)
+    const created = await client.request('/api/conversations', {
+      method: 'POST', body: { projectId: project.id, title: 'Fix the app' },
+    })
+    assert.equal(created.status, 201, JSON.stringify(created.body))
+    const path = `/api/conversations/${created.body.conversation.id}/messages`
+    const responses = await Promise.all([
+      client.request(path, { method: 'POST', body: { content: 'First change' } }),
+      client.request(path, { method: 'POST', body: { content: 'Second change' } }),
+    ])
+    assert.deepEqual(responses.map((response) => response.status).sort(), [201, 409])
+    const detail = await client.request(`/api/conversations/${created.body.conversation.id}`)
+    assert.equal(detail.status, 200)
+    assert.equal(detail.body.messages.length, 1)
+    assert.equal(detail.body.messages[0].task.status, 'queued')
+  } finally {
+    await server.close()
+  }
+})
+
 test('worker-compatible password, session, and cookie helpers preserve security properties', async () => {
   const encoded = await hashPasswordPbkdf2(WORKER_PASSWORD_FIXTURE)
   assert.match(encoded, /^pbkdf2-sha256\$100000\$[0-9a-f]{32}\$[0-9a-f]{64}$/)
@@ -623,7 +647,9 @@ test('Worker imports legacy data atomically, skips demo/invalid records, and ded
     const importedRich = tasksAfterFirst.body.tasks.find(
       (task) => task.id === 'tsk_legacy_rich',
     )
-    assert.deepEqual(importedRich, richTask)
+    assert.ok(importedRich.conversationId)
+    const { conversationId: _conversationId, ...importedRichWithoutConversation } = importedRich
+    assert.deepEqual(importedRichWithoutConversation, richTask)
     const existingLink = tasksAfterFirst.body.tasks.find(
       (task) => task.id === 'tsk_legacy_existing_link',
     )
@@ -1480,6 +1506,7 @@ test('Worker persists the model pool, multiple slots, and routing in D1 without 
   const actionsKey = createTestActionsKeyPair()
   const mock = createMockGitHub({ publicKey: keyPair.publicKey, actionsKey })
   const mockServer = await startMockGitHubHttpServer(mock)
+  const catalogServer = await startMockModelCatalogServer()
   const firstKey = 'sk-or-v1-worker-pool-key-first-1234567890'
   const secondKey = 'sk-or-v1-worker-pool-key-second-9876543210'
   let server
@@ -1493,6 +1520,7 @@ test('Worker persists the model pool, multiple slots, and routing in D1 without 
         HUB_GITHUB_APP_PRIVATE_KEY: keyPair.privateKeyPem.replace(/\r?\n/g, '\\n'),
         HUB_GITHUB_API_BASE_URL: mockServer.baseUrl,
         HUB_GITHUB_WEB_BASE_URL: mockServer.baseUrl,
+        HUB_MODEL_API_BASE_URL: catalogServer.baseUrl,
       },
     })
     const client = await signedInClient(server)
@@ -1634,5 +1662,6 @@ test('Worker persists the model pool, multiple slots, and routing in D1 without 
   } finally {
     if (server) await server.close()
     await mockServer.close()
+    await catalogServer.close()
   }
 })

@@ -929,6 +929,27 @@ test('central runner serves stored context and only mints a token for the regist
   assert.deepEqual(calls, [{ owner: 'o', repo: 'r' }])
 })
 
+test('runner context includes bounded conversation history before a follow-up', async () => {
+  const task = createTask({ conversationId: 'conv_one', prompt: 'Also update the tests.' })
+  const store = createModelPoolStore({
+    task,
+    legacyConfig: { provider: 'openrouter', model: 'openrouter/example/model' },
+  })
+  store.listConversationMessages = async () => [
+    { role: 'user', taskId: 'tsk_previous', content: 'Add a dark mode toggle.' },
+    { role: 'agent', taskId: 'tsk_previous', content: 'Request completed. Pull request: https://github.com/o/r/pull/7' },
+    { role: 'user', taskId: task.id, content: task.prompt },
+  ]
+  const github = createFakeGithub({ workflow: { id: '42', path: 'open-agent-hub.yml' } })
+  const started = await startTaskRun(store, github, task.id)
+  const context = await getRunnerContext(store, {
+    taskId: task.id, runId: started.run.id, targetRepository: 'o/r',
+  })
+  assert.match(context.prompt, /Add a dark mode toggle/)
+  assert.match(context.prompt, /Current request:\nAlso update the tests/)
+  assert.ok(context.prompt.length <= 4000)
+})
+
 test('startTaskRun refuses to dispatch when no enabled model has a credential', async () => {
   const task = createTask()
   const store = createModelPoolStore({

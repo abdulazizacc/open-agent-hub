@@ -111,6 +111,20 @@ central-runner token endpoint returns only a short-lived repository-scoped token
 
 ## GitHub Actions execution
 
+Project conversations keep several coding requests in one thread. Each user message creates a
+separate task and execution run; the chat starts queued runs and refreshes their results. The
+runner receives the current request plus up to 12 recent messages within its 4,000-character
+prompt limit. A follow-up to an open pull request checks out the existing remote branch and
+updates that PR. Once the PR is closed or merged, the next request starts a new branch. Only one
+request can be queued or running in a conversation at a time.
+
+The `conversations` and `conversation_messages` tables store threads and ordered messages.
+Tasks and runs retain their own logs, checks, changed files, and PR links. Existing tasks are
+backfilled into one-message conversations. Authenticated conversation routes are
+`GET/POST /api/conversations`, `GET/PATCH /api/conversations/:id`,
+`POST /api/conversations/:id/archive`, and `GET/POST /api/conversations/:id/messages`.
+Mutations require the same CSRF token and Origin checks as other hub routes.
+
 1. Generate a long random secret and store it on the hub as `HUB_EXECUTION_CALLBACK_SECRET`
    (`npx wrangler secret put HUB_EXECUTION_CALLBACK_SECRET` or `.env`/`.dev.vars` locally).
 2. Apply migrations (`0003_execution_runs.sql` through `0008_model_health.sql`). `0006` preserves any

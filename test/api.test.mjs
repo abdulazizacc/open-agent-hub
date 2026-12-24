@@ -639,7 +639,9 @@ test('imports legacy data safely, skips invalid and demo records, and deduplicat
     const importedRich = tasksAfterFirst.body.tasks.find(
       (task) => task.id === 'tsk_legacy_rich',
     )
-    assert.deepEqual(importedRich, richTask)
+    assert.ok(importedRich.conversationId)
+    const { conversationId: _conversationId, ...importedRichWithoutConversation } = importedRich
+    assert.deepEqual(importedRichWithoutConversation, richTask)
 
     const existingLink = tasksAfterFirst.body.tasks.find(
       (task) => task.id === 'tsk_legacy_existing_link',

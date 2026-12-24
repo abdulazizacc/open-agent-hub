@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { normalizeRouting } from '../server/model-router.mjs'
 
 function toProject(row) {
@@ -15,6 +16,7 @@ function toTaskBase(row) {
   const task = {
     id: row.id,
     projectId: row.project_id,
+    conversationId: row.conversation_id ?? null,
     prompt: row.prompt,
     status: row.status,
     branchName: row.branch_name,
@@ -269,8 +271,8 @@ export function buildTaskInsertStatements(db, task) {
         `INSERT INTO tasks (
            id, project_id, prompt, status, branch_name, created_at, updated_at,
            run_url, pull_request_url, pull_request_number, pull_request_title,
-           approval_note, error_message
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           approval_note, error_message, conversation_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         task.id,
@@ -286,6 +288,7 @@ export function buildTaskInsertStatements(db, task) {
         task.pullRequest?.title ?? null,
         task.approvalNote ?? null,
         task.errorMessage ?? null,
+        task.conversationId ?? null,
       ),
   ]
 
@@ -544,6 +547,7 @@ function toExecutionRun(row) {
   const run = {
     id: row.id,
     taskId: row.task_id,
+    conversationId: row.conversation_id ?? null,
     repositoryUrl: row.repository_url,
     branchName: row.branch_name,
     status: row.status,
@@ -569,8 +573,9 @@ export async function insertExecutionRun(db, run) {
       .prepare(
         `INSERT INTO execution_runs (
            id, task_id, repository_url, branch_name, status, workflow_id, workflow_name,
-           created_at, updated_at, run_url, pull_request_url, pull_request_number, pull_request_title
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           created_at, updated_at, run_url, pull_request_url, pull_request_number,
+           pull_request_title, conversation_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         run.id,
@@ -586,6 +591,7 @@ export async function insertExecutionRun(db, run) {
         run.pullRequest?.url ?? null,
         run.pullRequest?.number ?? null,
         run.pullRequest?.title ?? null,
+        run.conversationId ?? null,
       ),
   ])
 }
@@ -1133,6 +1139,9 @@ export async function saveModelHealth(db, record) {
 
 export function createExecutionStore(db) {
   return {
+    async listConversationMessages(conversationId) {
+      return listConversationMessages(db, conversationId)
+    },
     async getAgentConfig() {
       return getAgentConfig(db)
     },
@@ -1190,5 +1199,190 @@ export function createExecutionStore(db) {
     async setTaskResult(taskId, data) {
       await setTaskResult(db, taskId, data)
     },
+    async noteTaskRun(taskId, runId) {
+      await noteTaskRun(db, taskId, runId)
+    },
   }
+}
+
+function toConversationWorker(row) {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    title: row.title,
+    archived: Boolean(row.archived),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
+}
+
+function toConversationMessageWorker(row) {
+  return {
+    id: row.id,
+    conversationId: row.conversation_id,
+    position: row.position,
+    role: row.role,
+    content: row.content,
+    taskId: row.task_id,
+    executionRunId: row.execution_run_id,
+    createdAt: row.created_at,
+  }
+}
+
+const WORKER_TERMINAL_RUN_STATUSES = new Set(['completed', 'failed', 'cancelled'])
+
+function createWorkerId(prefix) {
+  return `${prefix}_${randomUUID()}`
+}
+
+export async function listConversations(db, { projectId = null } = {}) {
+  let sql = 'SELECT * FROM conversations'
+  const params = []
+  if (projectId) {
+    sql += ' WHERE project_id = ?'
+    params.push(projectId)
+  }
+  sql += ' ORDER BY created_at DESC, rowid DESC'
+  const { results } = await db.prepare(sql).bind(...params).all()
+  return (results ?? []).map(toConversationWorker)
+}
+
+export async function getConversation(db, id) {
+  const row = await db.prepare('SELECT * FROM conversations WHERE id = ?').bind(id).first()
+  return row ? toConversationWorker(row) : null
+}
+
+export async function insertConversation(db, conversation) {
+  await db
+    .prepare(
+      'INSERT INTO conversations (id, project_id, title, archived, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    )
+    .bind(
+      conversation.id,
+      conversation.projectId,
+      conversation.title,
+      conversation.archived ? 1 : 0,
+      conversation.createdAt,
+      conversation.updatedAt,
+    )
+    .run()
+}
+
+export async function updateConversation(db, id, patch) {
+  const sets = []
+  const params = []
+  if (patch.title !== undefined) {
+    sets.push('title = ?')
+    params.push(patch.title)
+  }
+  if (patch.archived !== undefined) {
+    sets.push('archived = ?')
+    params.push(patch.archived ? 1 : 0)
+  }
+  if (sets.length === 0) return
+  sets.push('updated_at = ?')
+  params.push(new Date().toISOString())
+  params.push(id)
+  await db
+    .prepare(`UPDATE conversations SET ${sets.join(', ')} WHERE id = ?`)
+    .bind(...params)
+    .run()
+}
+
+export async function listConversationMessages(db, conversationId) {
+  const { results } = await db
+    .prepare(
+      'SELECT * FROM conversation_messages WHERE conversation_id = ? ORDER BY position ASC',
+    )
+    .bind(conversationId)
+    .all()
+  return (results ?? []).map(toConversationMessageWorker)
+}
+
+export async function insertConversationMessage(db, message) {
+  await db
+    .prepare(
+      `INSERT INTO conversation_messages (
+         id, conversation_id, position, role, content, task_id, execution_run_id, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      message.id,
+      message.conversationId,
+      message.position,
+      message.role,
+      message.content,
+      message.taskId ?? null,
+      message.executionRunId ?? null,
+      message.createdAt,
+    )
+    .run()
+}
+
+export async function setConversationMessageRun(db, messageId, runId) {
+  await db
+    .prepare('UPDATE conversation_messages SET execution_run_id = ? WHERE id = ?')
+    .bind(runId, messageId)
+    .run()
+}
+
+export async function setTaskConversation(db, taskId, conversationId) {
+  await db
+    .prepare('UPDATE tasks SET conversation_id = ? WHERE id = ?')
+    .bind(conversationId, taskId)
+    .run()
+}
+
+export async function setExecutionRunConversation(db, runId, conversationId) {
+  await db
+    .prepare('UPDATE execution_runs SET conversation_id = ? WHERE id = ?')
+    .bind(conversationId, runId)
+    .run()
+}
+
+export async function noteTaskRun(db, taskId, runId) {
+  const taskRow = await db
+    .prepare('SELECT conversation_id FROM tasks WHERE id = ?')
+    .bind(taskId)
+    .first()
+  if (!taskRow || !taskRow.conversation_id) return
+  await db
+    .prepare(
+      'UPDATE conversation_messages SET execution_run_id = ? WHERE task_id = ? AND execution_run_id IS NULL AND role = ?',
+    )
+    .bind(runId, taskId, 'user')
+    .run()
+  const run = await db.prepare('SELECT * FROM execution_runs WHERE id = ?').bind(runId).first()
+  if (!run || !WORKER_TERMINAL_RUN_STATUSES.has(run.status)) return
+  const exists = await db
+    .prepare(
+      'SELECT 1 AS found FROM conversation_messages WHERE execution_run_id = ? AND role = ? LIMIT 1',
+    )
+    .bind(runId, 'agent')
+    .first()
+  if (exists) return
+  const positionRow = await db
+    .prepare(
+      'SELECT COALESCE(MAX(position), -1) + 1 AS next_position FROM conversation_messages WHERE conversation_id = ?',
+    )
+    .bind(taskRow.conversation_id)
+    .first()
+  const task = await getTask(db, taskId)
+  const summary = [
+    `Request ${run.status}.`,
+    task?.errorMessage || null,
+    task?.pullRequest?.url ? `Pull request: ${task.pullRequest.url}` : null,
+    task?.tests?.length ? `Checks: ${task.tests.filter((item) => item.outcome === 'passed').length}/${task.tests.length} passed.` : null,
+    task?.changedFiles?.length ? `Changed files: ${task.changedFiles.map((item) => item.path).slice(0, 8).join(', ')}.` : null,
+  ].filter(Boolean).join('\n')
+  await insertConversationMessage(db, {
+    id: createWorkerId('msg'),
+    conversationId: taskRow.conversation_id,
+    position: positionRow.next_position,
+    role: 'agent',
+    content: summary,
+    taskId,
+    executionRunId: runId,
+    createdAt: run.updatedAt ?? new Date().toISOString(),
+  })
 }

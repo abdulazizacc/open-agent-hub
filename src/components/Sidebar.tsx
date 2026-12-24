@@ -155,6 +155,16 @@ export function Sidebar({
             <span className="sidebar-count sidebar-label">{projects.length}</span>
           </NavLink>
           <NavLink
+            to="/conversations"
+            className={navClass}
+            onClick={onCloseMobile}
+            aria-label="Conversations"
+            title="Conversations"
+          >
+            <FolderIcon />
+            <span className="sidebar-label">Conversations</span>
+          </NavLink>
+          <NavLink
             to="/api-keys"
             className={navClass}
             onClick={onCloseMobile}

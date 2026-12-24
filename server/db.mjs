@@ -1,5 +1,6 @@
 import { mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { normalizeRouting } from './model-router.mjs'
 
@@ -204,6 +205,216 @@ CREATE TABLE IF NOT EXISTS model_health (
 );
 `
 
+function columnExists(db, table, column) {
+  return db.prepare(`PRAGMA table_info(${table})`).all().some((row) => row.name === column)
+}
+
+function createId(prefix) {
+  return `${prefix}_${randomUUID()}`
+}
+
+function conversationTitleFromPrompt(prompt) {
+  const firstLine = String(prompt).split('\n')[0] ?? ''
+  const cleaned = firstLine.trim().replace(/\s+/g, ' ')
+  return cleaned.length > 120 ? cleaned.slice(0, 120) : cleaned
+}
+
+export function applyConversationSchema(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS conversations (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  title TEXT NOT NULL DEFAULT '',
+  archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+)`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_conversations_project_id ON conversations(project_id)`);
+  db.exec(`CREATE TABLE IF NOT EXISTS conversation_messages (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('user', 'agent')),
+  content TEXT NOT NULL,
+  task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  execution_run_id TEXT REFERENCES execution_runs(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (conversation_id, position)
+)`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_conversation_messages_conversation_id
+  ON conversation_messages(conversation_id)`);
+  if (!columnExists(db, 'tasks', 'conversation_id')) {
+    db.exec(
+      'ALTER TABLE tasks ADD COLUMN conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL',
+    )
+  }
+  if (!columnExists(db, 'execution_runs', 'conversation_id')) {
+    db.exec(
+      'ALTER TABLE execution_runs ADD COLUMN conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL',
+    )
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_conversation_id ON tasks(conversation_id)');
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_conversation_task ON tasks(conversation_id) WHERE conversation_id IS NOT NULL AND status IN ('queued', 'running', 'needs_approval')");
+  db.exec('CREATE INDEX IF NOT EXISTS idx_execution_runs_conversation_id ON execution_runs(conversation_id)');
+}
+
+function toConversation(row) {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    title: row.title,
+    archived: Boolean(row.archived),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
+}
+
+function toConversationMessage(row) {
+  return {
+    id: row.id,
+    conversationId: row.conversation_id,
+    position: row.position,
+    role: row.role,
+    content: row.content,
+    taskId: row.task_id,
+    executionRunId: row.execution_run_id,
+    createdAt: row.created_at,
+  }
+}
+
+export function listConversations(db, { projectId = null } = {}) {
+  let sql = 'SELECT * FROM conversations'
+  const params = []
+  if (projectId !== null && projectId !== undefined) {
+    sql += ' WHERE project_id = ?'
+    params.push(projectId)
+  }
+  sql += ' ORDER BY created_at DESC, rowid DESC'
+  return db.prepare(sql).all(...params).map(toConversation)
+}
+
+export function getConversation(db, id) {
+  const row = db.prepare('SELECT * FROM conversations WHERE id = ?').get(id)
+  return row ? toConversation(row) : null
+}
+
+export function insertConversation(db, conversation) {
+  db.prepare(
+    `INSERT INTO conversations (id, project_id, title, archived, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(
+    conversation.id,
+    conversation.projectId,
+    conversation.title,
+    conversation.archived ? 1 : 0,
+    conversation.createdAt,
+    conversation.updatedAt,
+  )
+}
+
+export function updateConversationRows(db, id, patch) {
+  const sets = []
+  const params = []
+  if (patch.title !== undefined) {
+    sets.push('title = ?')
+    params.push(patch.title)
+  }
+  if (patch.archived !== undefined) {
+    sets.push('archived = ?')
+    params.push(patch.archived ? 1 : 0)
+  }
+  if (sets.length === 0) return
+  sets.push('updated_at = ?')
+  params.push(new Date().toISOString())
+  params.push(id)
+  db.prepare(`UPDATE conversations SET ${sets.join(', ')} WHERE id = ?`).run(...params)
+}
+
+export function listConversationMessages(db, conversationId) {
+  return db
+    .prepare(
+      'SELECT * FROM conversation_messages WHERE conversation_id = ? ORDER BY position ASC',
+    )
+    .all(conversationId)
+    .map(toConversationMessage)
+}
+
+export function insertConversationMessage(db, message) {
+  db.prepare(
+    `INSERT INTO conversation_messages (
+       id, conversation_id, position, role, content, task_id, execution_run_id, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    message.id,
+    message.conversationId,
+    message.position,
+    message.role,
+    message.content,
+    message.taskId ?? null,
+    message.executionRunId ?? null,
+    message.createdAt,
+  )
+}
+
+export function setConversationMessageRun(db, messageId, runId) {
+  db.prepare('UPDATE conversation_messages SET execution_run_id = ? WHERE id = ?').run(
+    runId,
+    messageId,
+  )
+}
+
+export function setTaskConversation(db, taskId, conversationId) {
+  db.prepare('UPDATE tasks SET conversation_id = ? WHERE id = ?').run(conversationId, taskId)
+}
+
+export function setExecutionRunConversation(db, runId, conversationId) {
+  db.prepare('UPDATE execution_runs SET conversation_id = ? WHERE id = ?').run(
+    conversationId,
+    runId,
+  )
+}
+
+const TERMINAL_RUN_STATUSES = new Set(['completed', 'failed', 'cancelled'])
+
+export function noteTaskRun(db, taskId, runId) {
+  const taskRow = db.prepare('SELECT conversation_id FROM tasks WHERE id = ?').get(taskId)
+  if (!taskRow || !taskRow.conversation_id) return
+  db.prepare(
+    'UPDATE conversation_messages SET execution_run_id = ? WHERE task_id = ? AND execution_run_id IS NULL AND role = ?',
+  ).run(runId, taskId, 'user')
+  const run = db.prepare('SELECT * FROM execution_runs WHERE id = ?').get(runId)
+  if (!run || !TERMINAL_RUN_STATUSES.has(run.status)) return
+  const exists = db
+    .prepare(
+      'SELECT 1 AS found FROM conversation_messages WHERE execution_run_id = ? AND role = ? LIMIT 1',
+    )
+    .get(runId, 'agent')
+  if (exists) return
+  const conversationId = taskRow.conversation_id
+  const positionRow = db
+    .prepare(
+      'SELECT COALESCE(MAX(position), -1) + 1 AS next_position FROM conversation_messages WHERE conversation_id = ?',
+    )
+    .get(conversationId)
+  const task = getTask(db, taskId)
+  const summary = [
+    `Request ${run.status}.`,
+    task?.errorMessage || null,
+    task?.pullRequest?.url ? `Pull request: ${task.pullRequest.url}` : null,
+    task?.tests?.length ? `Checks: ${task.tests.filter((item) => item.outcome === 'passed').length}/${task.tests.length} passed.` : null,
+    task?.changedFiles?.length ? `Changed files: ${task.changedFiles.map((item) => item.path).slice(0, 8).join(', ')}.` : null,
+  ].filter(Boolean).join('\n')
+  insertConversationMessage(db, {
+    id: createId('msg'),
+    conversationId,
+    position: positionRow.next_position,
+    role: 'agent',
+    content: summary,
+    taskId,
+    executionRunId: runId,
+    createdAt: run.updatedAt ?? new Date().toISOString(),
+  })
+}
+
 export function openDatabase(dbPath) {
   const isMemory = dbPath === ':memory:'
   if (!isMemory) {
@@ -216,7 +427,47 @@ export function openDatabase(dbPath) {
     db.exec('PRAGMA journal_mode = WAL;')
   }
   db.exec(SCHEMA)
+  applyConversationSchema(db)
+  migrateConversations(db)
   return db
+}
+
+export function migrateConversations(db) {
+  const tasks = db
+    .prepare('SELECT * FROM tasks ORDER BY created_at ASC, rowid ASC')
+    .all()
+  for (const task of tasks) {
+    if (task.conversation_id) continue
+    withTransaction(db, () => {
+      const now = task.created_at
+      const conversation = {
+        id: createId('conv'),
+        projectId: task.project_id,
+        title: conversationTitleFromPrompt(task.prompt),
+        archived: false,
+        createdAt: now,
+        updatedAt: now,
+      }
+      insertConversation(db, conversation)
+      setTaskConversation(db, task.id, conversation.id)
+      const runs = db
+        .prepare('SELECT * FROM execution_runs WHERE task_id = ? ORDER BY created_at ASC, rowid ASC')
+        .all(task.id)
+      for (const run of runs) {
+        setExecutionRunConversation(db, run.id, conversation.id)
+      }
+      insertConversationMessage(db, {
+        id: createId('msg'),
+        conversationId: conversation.id,
+        position: 0,
+        role: 'user',
+        content: task.prompt,
+        taskId: task.id,
+        executionRunId: runs.length > 0 ? runs[runs.length - 1].id : null,
+        createdAt: task.created_at,
+      })
+    })
+  }
 }
 
 export function withTransaction(db, callback) {
@@ -250,6 +501,7 @@ function toTaskBase(row) {
   const task = {
     id: row.id,
     projectId: row.project_id,
+    conversationId: row.conversation_id ?? null,
     prompt: row.prompt,
     status: row.status,
     branchName: row.branch_name,
@@ -425,8 +677,8 @@ export function insertTaskRows(db, task) {
     `INSERT INTO tasks (
        id, project_id, prompt, status, branch_name, created_at, updated_at,
        run_url, pull_request_url, pull_request_number, pull_request_title,
-       approval_note, error_message
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       approval_note, error_message, conversation_id
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     task.id,
     task.projectId,
@@ -441,6 +693,7 @@ export function insertTaskRows(db, task) {
     task.pullRequest?.title ?? null,
     task.approvalNote ?? null,
     task.errorMessage ?? null,
+    task.conversationId ?? null,
   )
 
   const insertLog = db.prepare(
@@ -509,8 +762,9 @@ export function insertExecutionRunRows(db, run) {
   db.prepare(
     `INSERT INTO execution_runs (
        id, task_id, repository_url, branch_name, status, workflow_id, workflow_name,
-       created_at, updated_at, run_url, pull_request_url, pull_request_number, pull_request_title
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       created_at, updated_at, run_url, pull_request_url, pull_request_number,
+       pull_request_title, conversation_id
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     run.id,
     run.taskId,
@@ -525,6 +779,7 @@ export function insertExecutionRunRows(db, run) {
     run.pullRequest?.url ?? null,
     run.pullRequest?.number ?? null,
     run.pullRequest?.title ?? null,
+    run.conversationId ?? null,
   )
 }
 
@@ -532,6 +787,7 @@ function toExecutionRun(row) {
   const run = {
     id: row.id,
     taskId: row.task_id,
+    conversationId: row.conversation_id ?? null,
     repositoryUrl: row.repository_url,
     branchName: row.branch_name,
     status: row.status,
@@ -1043,6 +1299,9 @@ export function saveModelHealth(db, record) {
 
 export function createExecutionStore(db) {
   return {
+    async listConversationMessages(conversationId) {
+      return listConversationMessages(db, conversationId)
+    },
     async getAgentConfig() {
       return getAgentConfig(db)
     },
@@ -1099,6 +1358,9 @@ export function createExecutionStore(db) {
     },
     async setTaskResult(taskId, data) {
       setTaskResultRows(db, taskId, data)
+    },
+    async noteTaskRun(taskId, runId) {
+      noteTaskRun(db, taskId, runId)
     },
   }
 }

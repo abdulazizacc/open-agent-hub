@@ -11,6 +11,8 @@ const NewTaskPage = lazy(() => import('./pages/NewTaskPage'))
 const ProjectsPage = lazy(() => import('./pages/ProjectsPage'))
 const ApiKeysPage = lazy(() => import('./pages/ApiKeysPage'))
 const TaskDetailPage = lazy(() => import('./pages/TaskDetailPage'))
+const ConversationsPage = lazy(() => import('./pages/ConversationsPage'))
+const ConversationDetailPage = lazy(() => import('./pages/ConversationDetailPage'))
 const GitHubCallbackPage = lazy(() => import('./pages/GitHubCallbackPage'))
 const NotFoundPage = lazy(() => import('./pages/NotFoundPage'))
 
@@ -62,6 +64,22 @@ export default function App() {
             element={
               <LazyPage>
                 <TaskDetailPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="conversations"
+            element={
+              <LazyPage>
+                <ConversationsPage />
+              </LazyPage>
+            }
+          />
+          <Route
+            path="conversations/:conversationId"
+            element={
+              <LazyPage>
+                <ConversationDetailPage />
               </LazyPage>
             }
           />

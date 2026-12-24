@@ -79,7 +79,18 @@ export async function importLegacyData(db, payload) {
       continue
     }
 
-    statements.push(...buildTaskInsertStatements(db, { ...task, projectId: mappedProjectId }))
+    const conversationId = `conv_legacy_${task.id}`
+    statements.push(db.prepare(
+      'INSERT INTO conversations (id, project_id, title, archived, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)',
+    ).bind(conversationId, mappedProjectId, task.prompt.trim().slice(0, 120), task.createdAt, task.updatedAt))
+    statements.push(...buildTaskInsertStatements(db, {
+      ...task, projectId: mappedProjectId, conversationId,
+    }))
+    statements.push(db.prepare(
+      `INSERT INTO conversation_messages
+       (id, conversation_id, position, role, content, task_id, execution_run_id, created_at)
+       VALUES (?, ?, 0, 'user', ?, ?, NULL, ?)`,
+    ).bind(`msg_legacy_${task.id}`, conversationId, task.prompt, task.id, task.createdAt))
     seenTaskIds.add(task.id)
     result.tasks.imported += 1
   }

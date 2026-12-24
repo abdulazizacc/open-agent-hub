@@ -26,6 +26,15 @@ import {
   insertProjectRows,
   insertSession,
   insertTaskRows,
+  listConversations,
+  listExecutionRuns,
+  getExecutionRun,
+  getConversation,
+  insertConversation,
+  listConversationMessages,
+  insertConversationMessage,
+  migrateConversations,
+  updateConversationRows,
   listProjects,
   listTasks,
   openDatabase,
@@ -429,6 +438,18 @@ export function createHubApp(options = {}) {
 
   function taskNotFound() {
     return new HttpError(404, 'task_not_found', 'Task not found.')
+  }
+
+  function buildConversationMessages(db, conversationId) {
+    return listConversationMessages(db, conversationId).map((message) => {
+      const task = message.taskId ? getTask(db, message.taskId) : null
+      let run = message.executionRunId ? getExecutionRun(db, message.executionRunId) : null
+      if (!run && task) {
+        const runs = listExecutionRuns(db, task.id)
+        run = runs.length > 0 ? runs[runs.length - 1] : null
+      }
+      return { ...message, task, run }
+    })
   }
 
   function runnerErrorToHttpError(error) {
@@ -1659,6 +1680,248 @@ export function createHubApp(options = {}) {
       return
     }
 
+    if (pathname === '/api/conversations') {
+      if (method === 'GET') {
+        let projectId = null
+        try {
+          const url = new URL(req.url ?? '/', 'http://localhost')
+          const queryProjectId = url.searchParams.get('projectId')
+          if (queryProjectId !== null) projectId = queryProjectId
+        } catch {
+          // Ignore malformed query strings and list all conversations.
+        }
+        if (projectId !== null && !getProject(db, projectId)) {
+          throw projectNotFound()
+        }
+        sendJson(res, 200, {
+          conversations: listConversations(db, {
+            projectId: projectId !== null ? projectId : null,
+          }),
+        })
+        return
+      }
+      if (method === 'POST') {
+        assertJsonContentType(req)
+        const body = await readJsonBody(req, 64 * 1024)
+        if (!isRecord(body) || !hasOnlyKeys(body, ['projectId', 'title'])) {
+          throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', {
+            projectId: 'Choose a project.',
+            title: 'The conversation title is invalid.',
+          })
+        }
+        if (typeof body.projectId !== 'string' || !body.projectId) {
+          throw new HttpError(422, 'validation_failed', 'Choose a project.', {
+            projectId: 'Choose a project.',
+          })
+        }
+        const project = getProject(db, body.projectId)
+        if (!project) {
+          throw new HttpError(422, 'validation_failed', 'That project is not registered.', {
+            projectId: 'That project is not registered.',
+          })
+        }
+        if (body.title !== undefined && (typeof body.title !== 'string' || body.title.length > 200)) {
+          throw new HttpError(422, 'validation_failed', 'The conversation title is invalid.', {
+            title: 'The conversation title must be a string of at most 200 characters.',
+          })
+        }
+        const timestamp = new Date(now()).toISOString()
+        const conversation = {
+          id: createId('conv'),
+          projectId: project.id,
+          title: body.title ?? '',
+          archived: false,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        }
+        insertConversation(db, conversation)
+        sendJson(res, 201, { conversation })
+        return
+      }
+      methodNotAllowed(res, ['GET', 'POST'])
+      return
+    }
+
+    const conversationArchiveMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/archive$/)
+    if (conversationArchiveMatch) {
+      const conversationId = decodeSegment(conversationArchiveMatch[1])
+      if (method !== 'POST') {
+        methodNotAllowed(res, ['POST'])
+        return
+      }
+      const conversation = getConversation(db, conversationId)
+      if (!conversation) {
+        throw new HttpError(404, 'conversation_not_found', 'Conversation not found.')
+      }
+      updateConversationRows(db, conversation.id, { archived: !conversation.archived })
+      const updated = getConversation(db, conversation.id)
+      sendJson(res, 200, { conversation: updated })
+      return
+    }
+
+    const conversationMatch = pathname.match(/^\/api\/conversations\/([^/]+)$/)
+    if (conversationMatch) {
+      const conversationId = decodeSegment(conversationMatch[1])
+      if (method === 'GET') {
+        const conversation = getConversation(db, conversationId)
+        if (!conversation) {
+          throw new HttpError(404, 'conversation_not_found', 'Conversation not found.')
+        }
+        sendJson(res, 200, {
+          conversation,
+          messages: buildConversationMessages(db, conversation.id),
+        })
+        return
+      }
+      if (method === 'PATCH') {
+        assertJsonContentType(req)
+        const current = getConversation(db, conversationId)
+        if (!current) {
+          throw new HttpError(404, 'conversation_not_found', 'Conversation not found.')
+        }
+        const body = await readJsonBody(req, 64 * 1024)
+        if (!isRecord(body) || !hasOnlyKeys(body, ['title'])) {
+          throw new HttpError(422, 'validation_failed', 'Check the highlighted fields.', {
+            title: 'The conversation title is invalid.',
+          })
+        }
+        if (body.title !== undefined && (typeof body.title !== 'string' || body.title.length > 200)) {
+          throw new HttpError(422, 'validation_failed', 'The conversation title is invalid.', {
+            title: 'The conversation title must be a string of at most 200 characters.',
+          })
+        }
+        if (body.title !== undefined) {
+          updateConversationRows(db, current.id, { title: body.title })
+        }
+        const updated = getConversation(db, current.id)
+        sendJson(res, 200, { conversation: updated })
+        return
+      }
+      methodNotAllowed(res, ['GET', 'PATCH'])
+      return
+    }
+
+    const conversationMessagesMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/messages$/)
+    if (conversationMessagesMatch) {
+      const conversationId = decodeSegment(conversationMessagesMatch[1])
+      if (method === 'GET') {
+        const conversation = getConversation(db, conversationId)
+        if (!conversation) {
+          throw new HttpError(404, 'conversation_not_found', 'Conversation not found.')
+        }
+        sendJson(res, 200, { messages: buildConversationMessages(db, conversation.id) })
+        return
+      }
+      if (method === 'POST') {
+        assertJsonContentType(req)
+        const body = await readJsonBody(req, 64 * 1024)
+        if (!isRecord(body) || !hasOnlyKeys(body, ['content'])) {
+          throw new HttpError(422, 'validation_failed', 'The message content is required.', {
+            content: 'Enter a message.',
+          })
+        }
+        if (
+          typeof body.content !== 'string' ||
+          body.content.length === 0 ||
+          body.content.length > 4000
+        ) {
+          throw new HttpError(422, 'validation_failed', 'The message content is invalid.', {
+            content: 'The message must be between 1 and 4000 characters.',
+          })
+        }
+        const previousPr = db.prepare(
+          'SELECT t.branch_name, t.pull_request_number, t.pull_request_url, p.repository_url FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.conversation_id = ? AND t.pull_request_url IS NOT NULL ORDER BY t.created_at DESC, t.rowid DESC LIMIT 1',
+        ).get(conversationId)
+        let reusableBranch = previousPr?.branch_name ?? null
+        if (previousPr && githubActions?.getPullRequestState) {
+          const repository = new URL(previousPr.repository_url).pathname.split('/').filter(Boolean)
+          const pullNumber = previousPr.pull_request_number ?? Number(previousPr.pull_request_url?.match(/\/pull\/(\d+)$/)?.[1])
+          const state = await githubActions.getPullRequestState({
+            owner: repository[0], repo: repository[1], number: pullNumber,
+          })
+          if (state !== 'open') reusableBranch = null
+        }
+        const result = withTransaction(db, () => {
+          const conversation = getConversation(db, conversationId)
+          if (!conversation) {
+            throw new HttpError(404, 'conversation_not_found', 'Conversation not found.')
+          }
+          if (conversation.archived) {
+            throw new HttpError(
+              409,
+              'conversation_archived',
+              'Unarchive this conversation before adding messages.',
+            )
+          }
+          const active = db
+            .prepare(
+              "SELECT 1 AS found FROM tasks WHERE conversation_id = ? AND status IN ('queued', 'running', 'needs_approval') LIMIT 1",
+            )
+            .get(conversationId)
+          if (active) {
+            throw new HttpError(
+              409,
+              'conversation_run_in_progress',
+              'This conversation already has an active request.',
+            )
+          }
+          const previous = db
+            .prepare(
+              'SELECT * FROM tasks WHERE conversation_id = ? AND pull_request_url IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT 1',
+            )
+            .get(conversationId)
+          const branchName = previous && reusableBranch === previous.branch_name
+            ? previous.branch_name
+            : makeBranchName(body.content, createId('run').slice(-6))
+          const project = getProject(db, conversation.projectId)
+          if (!project) throw projectNotFound()
+          const timestamp = new Date(now()).toISOString()
+          const task = {
+            id: createId('tsk'),
+            projectId: conversation.projectId,
+            prompt: body.content,
+            status: 'queued',
+            branchName,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+            logs: [
+              {
+                id: createId('log'),
+                at: timestamp,
+                level: 'info',
+                message: `Task queued for ${project.name}. Waiting for an execution provider to start it.`,
+              },
+            ],
+            tests: [],
+            changedFiles: [],
+            conversationId: conversation.id,
+          }
+          insertTaskRows(db, task)
+          const positionRow = db
+            .prepare(
+              'SELECT COALESCE(MAX(position), -1) + 1 AS next_position FROM conversation_messages WHERE conversation_id = ?',
+            )
+            .get(conversationId)
+          const message = {
+            id: createId('msg'),
+            conversationId,
+            position: positionRow.next_position,
+            role: 'user',
+            content: body.content,
+            taskId: task.id,
+            executionRunId: null,
+            createdAt: timestamp,
+          }
+          insertConversationMessage(db, message)
+          return { conversation, message, task }
+        })
+        sendJson(res, 201, result)
+        return
+      }
+      methodNotAllowed(res, ['GET', 'POST'])
+      return
+    }
+
     if (pathname === '/api/migration/import') {
       if (method !== 'POST') {
         methodNotAllowed(res, ['POST'])
@@ -1683,6 +1946,7 @@ export function createHubApp(options = {}) {
         throw new HttpError(413, 'payload_too_large', 'Migration data is too large.')
       }
       const result = importLegacyData(db, body)
+      migrateConversations(db)
       sendJson(res, 200, result)
       return
     }

@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process'
+import { createServer as createHttpServer } from 'node:http'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -161,7 +162,7 @@ export async function startWorkerServer({
 
 export async function startMockModelCatalogServer({ catalog = { data: [] }, status = 200 } = {}) {
   const requests = []
-  const server = createServer(async (req, res) => {
+  const server = createHttpServer(async (req, res) => {
     const chunks = []
     for await (const chunk of req) chunks.push(chunk)
     requests.push({

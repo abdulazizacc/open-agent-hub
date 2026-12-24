@@ -528,11 +528,24 @@ jobs:
           else
             rm -f "$CLONE_LOG"
           fi
+          # Fetch an existing conversation branch before dropping the checkout token.
+          # A follow-up must start from the prior commit, not the default branch.
+          EXISTING_TASK_BRANCH=false
+          if git -c http.extraHeader="AUTHORIZATION: basic ${AUTH_B64}" \
+            ls-remote --exit-code --heads "$REPO_URL" "refs/heads/${TASK_BRANCH}" >/dev/null 2>&1; then
+            git -c http.extraHeader="AUTHORIZATION: basic ${AUTH_B64}" \
+              fetch --depth 1 "$REPO_URL" "refs/heads/${TASK_BRANCH}" >/dev/null 2>&1 \
+              || fail "Fetching the existing task branch failed."
+            EXISTING_TASK_BRANCH=true
+          fi
           unset TARGET_TOKEN AUTH_B64
           git config --local --unset-all http.extraHeader 2>/dev/null || true
           git config --local --unset-all credential.helper 2>/dev/null || true
           CHECKOUT_LOG=$(mktemp)
-          if ! git checkout -B "$TASK_BRANCH" >/dev/null 2>"$CHECKOUT_LOG"; then
+          if [ "$EXISTING_TASK_BRANCH" = true ]; then
+            git checkout -B "$TASK_BRANCH" FETCH_HEAD >/dev/null 2>"$CHECKOUT_LOG" \
+              || fail "Checking out the existing task branch failed."
+          elif ! git checkout -B "$TASK_BRANCH" >/dev/null 2>"$CHECKOUT_LOG"; then
             CHECKOUT_ERROR=$(tr '\r\n\t' '   ' < "$CHECKOUT_LOG" 2>/dev/null | tr -s ' ' | cut -c1-400 || true)
             rm -f "$CHECKOUT_LOG"
             fail "Creating task branch ${TASK_BRANCH} failed: ${CHECKOUT_ERROR:-git checkout failed.}"
