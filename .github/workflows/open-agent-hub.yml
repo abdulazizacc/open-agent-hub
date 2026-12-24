@@ -908,9 +908,7 @@ jobs:
             const remainingModels = Math.max(1, plan.attempts.length - index)
             const remainingBudget = Math.max(1000, totalWatchdogMs - (Date.now() - watchdogStartedAt))
             const attemptTimeoutMs = Math.min(timeoutMs, Math.max(1000, Math.floor(remainingBudget / remainingModels)))
-            const attemptInactivityMs = Math.min(attemptTimeoutMs, 10 * 60 * 1000)
             return new Promise((resolve) => {
-            new Promise((resolve) => {
               const secret = providerSecrets[attempt.provider]
               const apiKey = process.env[secret.keys[attempt.slot - 1]] || ''
               if (!apiKey) {
