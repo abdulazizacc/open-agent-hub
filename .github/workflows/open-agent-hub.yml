@@ -251,7 +251,6 @@ jobs:
                 'No enabled model is available for this task. Add an OpenCode, OpenRouter, or Google Gemini API key and an enabled model in Open Agent Hub.',
               )
             }
-            if (plan.attempts.length > 5) fail('The model routing plan has too many attempts.')
             if (
               !Number.isInteger(plan.maxAttempts) ||
               plan.maxAttempts < 1 ||
@@ -265,9 +264,6 @@ jobs:
               plan.timeoutSeconds > 3600
             ) {
               fail('The model routing plan timeout is invalid.')
-            }
-            if (plan.maxAttempts * plan.timeoutSeconds > MAX_TOTAL_ATTEMPT_SECONDS) {
-              fail('The model routing plan exceeds the 140-minute total attempt budget.')
             }
             const normalized = plan.attempts.map((attempt, index) => {
               if (!isRecord(attempt)) fail(`Model plan attempt ${index + 1} is invalid.`)

@@ -774,9 +774,6 @@ function validateStoredModelPlan(plan) {
     ) {
       return null
     }
-    if (plan.maxAttempts * plan.timeoutSeconds > MAX_TOTAL_ATTEMPT_SECONDS) {
-      return null
-    }
     const candidates = []
     for (const candidate of plan.candidates) {
       if (!isRecord(candidate)) return null
@@ -832,9 +829,6 @@ function validateStoredModelPlan(plan) {
     plan.timeoutSeconds < MIN_ATTEMPT_TIMEOUT_SECONDS ||
     plan.timeoutSeconds > MAX_ATTEMPT_TIMEOUT_SECONDS
   ) {
-    return null
-  }
-  if (plan.maxAttempts * plan.timeoutSeconds > MAX_TOTAL_ATTEMPT_SECONDS) {
     return null
   }
   const candidates = []

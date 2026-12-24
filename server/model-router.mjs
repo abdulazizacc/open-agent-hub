@@ -25,7 +25,7 @@ export const MODEL_TAGS = Object.freeze([
 // longer capped by a configured attempt count; the plan is bounded only by the
 // number of eligible models and the watchdog budget.
 export const MAX_ATTEMPTS_LIMIT = Number.MAX_SAFE_INTEGER
-export const MAX_PLAN_CANDIDATES = 20
+export const MAX_PLAN_CANDIDATES = 1000
 export const MIN_ATTEMPT_TIMEOUT_SECONDS = 30
 export const MAX_ATTEMPT_TIMEOUT_SECONDS = 3600
 // Keep the total watchdog budget below the 150-minute agent step so the runner
