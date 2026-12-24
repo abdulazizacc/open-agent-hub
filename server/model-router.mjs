@@ -21,7 +21,10 @@ export const MODEL_TAGS = Object.freeze([
   'docs',
 ])
 
-export const MAX_ATTEMPTS_LIMIT = 5
+// Kept as an export for callers compiled against older versions.  Runs are no
+// longer capped by a configured attempt count; the plan is bounded only by the
+// number of eligible models and the watchdog budget.
+export const MAX_ATTEMPTS_LIMIT = Number.MAX_SAFE_INTEGER
 export const MAX_PLAN_CANDIDATES = 20
 export const MIN_ATTEMPT_TIMEOUT_SECONDS = 30
 export const MAX_ATTEMPT_TIMEOUT_SECONDS = 3600
@@ -30,7 +33,7 @@ export const MAX_ATTEMPT_TIMEOUT_SECONDS = 3600
 export const MAX_TOTAL_ATTEMPT_SECONDS = 8400
 
 export const DEFAULT_ROUTING = Object.freeze({
-  maxAttempts: 3,
+  maxAttempts: null,
   fallbackAcrossTags: true,
   attemptTimeoutSeconds: 1800,
 })
@@ -44,6 +47,8 @@ export const ATTEMPT_REASONS = Object.freeze([
   'user_input',
   'agent_error',
   'missing_key',
+  'authentication',
+  'provider_error',
 ])
 
 // Model unavailability and a missing key fall back to the next configured
@@ -72,7 +77,7 @@ export function isAttemptBudgetExceeded({ maxAttempts, attemptTimeoutSeconds }) 
 export function normalizeRouting(raw) {
   const source = raw && typeof raw === 'object' ? raw : {}
   return {
-    maxAttempts: clampInt(source.maxAttempts, 1, MAX_ATTEMPTS_LIMIT, DEFAULT_ROUTING.maxAttempts),
+    maxAttempts: Number.isInteger(source.maxAttempts) && source.maxAttempts > 0 ? source.maxAttempts : null,
     fallbackAcrossTags:
       typeof source.fallbackAcrossTags === 'boolean'
         ? source.fallbackAcrossTags
@@ -344,14 +349,6 @@ export function buildRoutingPlan({
   const eligible = settings.fallbackAcrossTags
     ? ordered
     : ordered.filter((candidate) => candidate.matched)
-  // Older saved settings may predate the total-budget validation; cap the
-  // number of attempts at plan time so the run still fits the agent step.
-  const maxAttemptsForBudget = Math.max(
-    1,
-    Math.floor(MAX_TOTAL_ATTEMPT_SECONDS / settings.attemptTimeoutSeconds),
-  )
-  const effectiveMaxAttempts = Math.min(settings.maxAttempts, maxAttemptsForBudget)
-
   const reasonFor = (candidate) =>
     candidate.reason ??
     (taskTags.length === 0
@@ -370,7 +367,10 @@ export function buildRoutingPlan({
     reason: reasonFor(candidate),
   })
 
-  const attempts = eligible.slice(0, effectiveMaxAttempts).map(toAttempt)
+  // Every eligible model is planned. The runner divides the remaining
+  // watchdog budget at attempt time, so unused time is naturally available to
+  // later models.
+  const attempts = eligible.map(toAttempt)
   const planCandidates = eligible
     .slice(0, MAX_PLAN_CANDIDATES)
     .map((candidate) => ({
@@ -397,7 +397,7 @@ export function buildRoutingPlan({
 
   return {
     taskTags,
-    maxAttempts: effectiveMaxAttempts,
+    maxAttempts: attempts.length,
     timeoutSeconds: settings.attemptTimeoutSeconds,
     attempts,
     candidates: planCandidates.slice(0, MAX_PLAN_CANDIDATES),
@@ -479,6 +479,16 @@ export function describeEmptyRoutingPlan(plan) {
 }
 
 export function classifyProviderFailure(input) {
+  if (input && typeof input === 'object' && !Array.isArray(input)) {
+    const structured = input.errorType ?? input.type ?? input.status
+    if (typeof structured === 'string') {
+      const normalized = structured.toLowerCase().replace(/[ -]/g, '_')
+      if (['rate_limit', 'rate_limited', '429'].includes(normalized)) return 'rate_limit'
+      if (['timeout', 'timed_out'].includes(normalized)) return 'timeout'
+      if (['missing_key', 'model_unavailable', 'user_input', 'authentication', 'provider_error'].includes(normalized)) return normalized
+      if (['transient', 'socket_closed', 'connection_reset'].includes(normalized)) return 'transient'
+    }
+  }
   const text = typeof input === 'string' ? input : String(input ?? '')
   // Check rate-limit and quota-exceeded signals BEFORE authentication: free-tier
   // quota errors (e.g. Google Gemini 429 RESOURCE_EXHAUSTED) frequently include
@@ -514,7 +524,7 @@ export function classifyProviderFailure(input) {
   if (/(context length|maximum context|context window|too many tokens|bad request|\b400\b|invalid (?:request|argument|input)|validation failed)/i.test(text)) {
     return 'user_input'
   }
-  return 'agent_error'
+  return 'provider_error'
 }
 
 export function isRetryableAttemptReason(reason) {
@@ -523,22 +533,17 @@ export function isRetryableAttemptReason(reason) {
 
 /**
  * Execute a routing plan with an injected attempt runner. Stops on the first
- * success, on non-retryable failures, and after the bounded attempt limit.
+ * success or an invalid task; opaque provider failures continue to fallback.
  * Timeouts and transient/rate-limit failures fall back to the next attempt.
  */
 export async function runModelPlan({
   plan,
   runAttempt,
   classifyFailure = classifyProviderFailure,
-  maxAttemptsLimit = MAX_ATTEMPTS_LIMIT,
+  maxAttemptsLimit = Number.MAX_SAFE_INTEGER,
 }) {
   const planned = Array.isArray(plan?.attempts) ? plan.attempts : []
-  const requested = Number.isInteger(plan?.maxAttempts) ? plan.maxAttempts : planned.length
-  const limit = Math.min(
-    clampInt(requested, 1, maxAttemptsLimit, maxAttemptsLimit),
-    planned.length,
-    maxAttemptsLimit,
-  )
+  const limit = Math.min(planned.length, maxAttemptsLimit)
   const attempts = []
 
   for (let index = 0; index < limit; index += 1) {
@@ -581,7 +586,7 @@ export async function runModelPlan({
       outcome: 'failed',
       reason,
     })
-    if (!isRetryableAttemptReason(reason)) {
+    if (reason === 'user_input') {
       return { selectedModel: null, attempts, stoppedOnNonRetryable: true }
     }
   }

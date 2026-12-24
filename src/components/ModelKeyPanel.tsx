@@ -14,7 +14,6 @@ import type {
 import { Notice } from './StateViews'
 
 const CAPABILITY_TAGS = ['general', 'coding', 'planning', 'fast', 'simple', 'review', 'docs'] as const
-const MAX_TOTAL_ATTEMPT_SECONDS = 8400
 
 interface CredentialFormState {
   provider: string
@@ -34,7 +33,6 @@ interface ModelFormState {
 }
 
 interface RoutingFormState {
-  maxAttempts: string
   fallbackAcrossTags: boolean
   attemptTimeoutSeconds: string
 }
@@ -313,7 +311,6 @@ export function ModelKeyPanel() {
   const [discoverKey, setDiscoverKey] = useState('')
 
   const [routingForm, setRoutingForm] = useState<RoutingFormState>({
-    maxAttempts: '3',
     fallbackAcrossTags: true,
     attemptTimeoutSeconds: '1800',
   })
@@ -368,7 +365,6 @@ export function ModelKeyPanel() {
       }))
       if (syncRouting) {
         setRoutingForm({
-          maxAttempts: String(next.routing.maxAttempts),
           fallbackAcrossTags: next.routing.fallbackAcrossTags,
           attemptTimeoutSeconds: String(next.routing.attemptTimeoutSeconds),
         })
@@ -618,21 +614,10 @@ export function ModelKeyPanel() {
     event.preventDefault()
     setRoutingErrors({})
     setNotice(null)
-    const maxAttempts = Number(routingForm.maxAttempts)
     const timeout = Number(routingForm.attemptTimeoutSeconds)
     const nextErrors: Record<string, string> = {}
-    if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 5) {
-      nextErrors.maxAttempts = 'Choose between 1 and 5 attempts.'
-    }
     if (!Number.isInteger(timeout) || timeout < 30 || timeout > 3600) {
       nextErrors.attemptTimeoutSeconds = 'Choose a timeout between 30 and 3600 seconds.'
-    }
-    if (
-      !nextErrors.maxAttempts &&
-      !nextErrors.attemptTimeoutSeconds &&
-      maxAttempts * timeout > MAX_TOTAL_ATTEMPT_SECONDS
-    ) {
-      nextErrors.attemptTimeoutSeconds = 'Maximum attempts times attempt timeout must be at most 140 minutes.'
     }
     if (Object.keys(nextErrors).length > 0) {
       setRoutingErrors(nextErrors)
@@ -641,7 +626,6 @@ export function ModelKeyPanel() {
     setSavingRouting(true)
     try {
       const response = await api.saveAgentRouting({
-        maxAttempts,
         fallbackAcrossTags: routingForm.fallbackAcrossTags,
         attemptTimeoutSeconds: timeout,
       })
@@ -666,7 +650,6 @@ export function ModelKeyPanel() {
 
   function applyRouting(routing: AgentRoutingSettings) {
     setRoutingForm({
-      maxAttempts: String(routing.maxAttempts),
       fallbackAcrossTags: routing.fallbackAcrossTags,
       attemptTimeoutSeconds: String(routing.attemptTimeoutSeconds),
     })
@@ -1279,30 +1262,6 @@ export function ModelKeyPanel() {
             <form className="form" onSubmit={handleRoutingSubmit} noValidate>
               <div className="field-row">
                 <div className="field">
-                  <label htmlFor="pool-routing-attempts">Maximum attempts per task</label>
-                  <input
-                    id="pool-routing-attempts"
-                    type="number"
-                    min={1}
-                    max={5}
-                    step={1}
-                    value={routingForm.maxAttempts}
-                    onChange={(event) => {
-                      setRoutingForm((current) => ({
-                        ...current,
-                        maxAttempts: event.target.value,
-                      }))
-                      setRoutingErrors((current) => ({ ...current, maxAttempts: '' }))
-                    }}
-                    disabled={savingRouting || loading}
-                    aria-invalid={Boolean(routingErrors.maxAttempts)}
-                  />
-                  <p className="hint">Bounded between 1 and 5 model attempts.</p>
-                  {routingErrors.maxAttempts ? (
-                    <p className="field-error">{routingErrors.maxAttempts}</p>
-                  ) : null}
-                </div>
-                <div className="field">
                   <label htmlFor="pool-routing-timeout">Attempt timeout (seconds)</label>
                   <input
                     id="pool-routing-timeout"
@@ -1325,8 +1284,8 @@ export function ModelKeyPanel() {
                     aria-invalid={Boolean(routingErrors.attemptTimeoutSeconds)}
                   />
                   <p className="hint">
-                    Idle or timed-out attempts fall back to the next model. Attempts × timeout must
-                    stay within 140 minutes.
+                    Every eligible model may be tried. The 140-minute watchdog is divided across
+                    remaining models, and unused time carries forward.
                   </p>
                   {routingErrors.attemptTimeoutSeconds ? (
                     <p className="field-error">{routingErrors.attemptTimeoutSeconds}</p>

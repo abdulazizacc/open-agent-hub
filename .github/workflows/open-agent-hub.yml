@@ -655,10 +655,7 @@ jobs:
             !plan ||
             !Array.isArray(plan.attempts) ||
             !Number.isInteger(plan.timeoutSeconds) ||
-            !Number.isInteger(plan.maxAttempts) ||
-            plan.maxAttempts < 1 ||
-            plan.maxAttempts > 5 ||
-            plan.maxAttempts > plan.attempts.length ||
+            plan.attempts.length < 1 ||
             !/^[0-9a-f]{40,64}$/i.test(baseSha)
           ) {
             try {
@@ -671,10 +668,12 @@ jobs:
             process.exit(1)
           }
           const timeoutMs = plan.timeoutSeconds * 1000
-          const maxAttempts = plan.maxAttempts
+          const watchdogStartedAt = Date.now()
+          const totalWatchdogMs = 8400 * 1000
+          const maxAttempts = plan.attempts.length
           const INACTIVITY_TIMEOUT_MS = Math.min(timeoutMs, 10 * 60 * 1000)
           const attempts = []
-          const RETRYABLE = new Set(['rate_limit', 'transient', 'timeout', 'model_unavailable', 'missing_key'])
+          const RETRYABLE = new Set(['rate_limit', 'transient', 'timeout', 'model_unavailable', 'missing_key', 'provider_error', 'authentication'])
           const providerSecrets = {
             opencode: {
               label: 'OpenCode',
@@ -798,7 +797,7 @@ jobs:
             if (/(model[^\n]{0,60}(?:not found|does not exist|not available|unavailable|not supported|unsupported)|unknown model|invalid model|\b404\b)/i.test(text)) return 'model_unavailable'
             if (/(service unavailable|overloaded|temporarily unavailable|try again later|backend error|internal server error|\b500\b|\b502\b|\b503\b|\b504\b|timed? ?out|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|socket hang up|network error|fetch failed)/i.test(text)) return 'transient'
             if (/(context length|maximum context|context window|too many tokens|bad request|\b400\b|invalid (?:request|argument|input)|validation failed)/i.test(text)) return 'user_input'
-            return 'agent_error'
+            return 'provider_error'
           }
           const HUB_BASE_URL = (process.env.HUB_URL || '').replace(/\/+$/, '')
           const RUNNER_SECRET = process.env.RUNNER_SECRET || ''
@@ -902,7 +901,12 @@ jobs:
               return { kind: 'fallback' }
             }
           }
-          const runAttempt = (attempt, index) =>
+          const runAttempt = (attempt, index) => {
+            const remainingModels = Math.max(1, plan.attempts.length - index)
+            const remainingBudget = Math.max(1000, totalWatchdogMs - (Date.now() - watchdogStartedAt))
+            const attemptTimeoutMs = Math.min(timeoutMs, Math.max(1000, Math.floor(remainingBudget / remainingModels)))
+            const attemptInactivityMs = Math.min(attemptTimeoutMs, 10 * 60 * 1000)
+            return new Promise((resolve) => {
             new Promise((resolve) => {
               const secret = providerSecrets[attempt.provider]
               const apiKey = process.env[secret.keys[attempt.slot - 1]] || ''
@@ -1001,7 +1005,7 @@ jobs:
               }
               child.stdout.on('data', append)
               child.stderr.on('data', append)
-              timer = setTimeout(() => killChild('timeout'), timeoutMs)
+              timer = setTimeout(() => killChild('timeout'), attemptTimeoutMs)
               noteActivity()
               const finish = (result) => {
                 if (finished) return
@@ -1032,6 +1036,7 @@ jobs:
                 })
               })
             })
+          }
           const planSummary = plan.attempts
             .map(
               (attempt, index) =>
@@ -1048,13 +1053,14 @@ jobs:
           }
           ;(async () => {
             let attempt = plan.attempts[0]
+            const rejectedCredentials = new Set()
             const pickFallbackAttempt = () => {
               const used = new Set(
                 attempts.map((entry) => `${entry.provider}|${entry.modelId}`),
               )
               for (let index = attempts.length; index < plan.attempts.length; index += 1) {
                 const candidate = plan.attempts[index]
-                if (!used.has(`${candidate.provider}|${candidate.modelId}`)) return candidate
+                if (!used.has(`${candidate.provider}|${candidate.modelId}`) && !rejectedCredentials.has(`${candidate.provider}|${candidate.slot}`)) return candidate
               }
               return null
             }
@@ -1153,6 +1159,7 @@ jobs:
               }
               attempts.push(entry)
               writeAttempts()
+              if (reason === 'authentication') rejectedCredentials.add(`${attempt.provider}|${attempt.slot}`)
               if (!RETRYABLE.has(reason)) {
                 failForReason(attempt, reason, detail)
                 return
@@ -1206,7 +1213,7 @@ jobs:
 
       - name: Run checks
         id: checks
-        if: success()
+        if: always()
         timeout-minutes: 30
         env:
           STATE_DIR: ${{ runner.temp }}/open-agent-hub
@@ -1448,7 +1455,13 @@ jobs:
           let metadata
           try { metadata = JSON.parse(fs.readFileSync('.open-agent-hub-result.json', 'utf8')) } catch { metadata = null }
           const valid = value => typeof value === 'string' && value.length > 0 && value.length <= 120 && !/[\r\n\x00-\x1f]/.test(value)
-          if (!metadata || !valid(metadata.commitSubject) || !/^(feat|fix|docs|chore|refactor|test|build|ci|perf): .+/.test(metadata.commitSubject) || !valid(metadata.prTitle) || typeof metadata.prBody !== 'string' || metadata.prBody.length > 4000 || !metadata.prBody.includes('## Summary') || !metadata.prBody.includes('## Verification')) throw new Error('Agent result metadata is missing or invalid; refusing to push.')
+          if (!metadata || !valid(metadata.commitSubject) || !/^(feat|fix|docs|chore|refactor|test|build|ci|perf): .+/.test(metadata.commitSubject) || typeof metadata.prTitle !== 'string' || typeof metadata.prBody !== 'string') {
+            metadata = {
+              commitSubject: 'chore: preserve incomplete conversation work',
+              prTitle: 'Preserve incomplete conversation work',
+              prBody: '## Summary\n\nPreserved the workspace after an incomplete run.\n\n## Verification\n\nThe run did not complete successfully; continue from this branch.',
+            }
+          }
           for (const [name, value] of Object.entries({ 'commit-subject.txt': metadata.commitSubject, 'pr-title.txt': metadata.prTitle, 'pr-body.txt': metadata.prBody })) fs.writeFileSync(`${process.env.STATE_DIR}/${name}`, value, { mode: 0o600 })
           fs.rmSync('.open-agent-hub-result.json')
           NODE

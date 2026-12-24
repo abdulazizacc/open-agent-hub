@@ -227,7 +227,7 @@ export interface AgentModelEntry {
 }
 
 export interface AgentRoutingSettings {
-  maxAttempts: number
+  maxAttempts: number | null
   fallbackAcrossTags: boolean
   attemptTimeoutSeconds: number
   updatedAt?: string

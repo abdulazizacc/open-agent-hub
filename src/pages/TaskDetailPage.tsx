@@ -29,6 +29,7 @@ function reasonLabel(reason: string): string {
     authentication: 'Provider rejected the API key',
     user_input: 'Prompt or input rejected',
     agent_error: 'Agent failed',
+    provider_error: 'Unknown provider failure',
     completed: 'Completed',
   }
   return labels[reason] ?? reason.replace(/_/g, ' ')

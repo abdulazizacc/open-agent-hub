@@ -50,12 +50,12 @@ test('deriveTaskTags classifies common task types', () => {
   assert.ok(deriveTaskTags('Update the README documentation').includes('docs'))
 })
 
-test('normalizeRouting clamps settings to bounded defaults', () => {
+test('normalizeRouting preserves timeout and does not cap model count', () => {
   assert.deepEqual(normalizeRouting(null), DEFAULT_ROUTING)
   assert.deepEqual(
     normalizeRouting({ maxAttempts: 99, fallbackAcrossTags: false, attemptTimeoutSeconds: 5 }),
     {
-      maxAttempts: MAX_ATTEMPTS_LIMIT,
+      maxAttempts: 99,
       fallbackAcrossTags: false,
       attemptTimeoutSeconds: 30,
     },
@@ -63,7 +63,7 @@ test('normalizeRouting clamps settings to bounded defaults', () => {
   assert.deepEqual(
     normalizeRouting({ maxAttempts: 0, attemptTimeoutSeconds: 999999 }),
     {
-      maxAttempts: 1,
+      maxAttempts: null,
       fallbackAcrossTags: true,
       attemptTimeoutSeconds: 3600,
     },
@@ -71,7 +71,7 @@ test('normalizeRouting clamps settings to bounded defaults', () => {
   assert.equal(normalizeRouting({ maxAttempts: 'three' }).maxAttempts, DEFAULT_ROUTING.maxAttempts)
 })
 
-test('buildRoutingPlan caps attempts to stay within the total attempt budget', () => {
+test('buildRoutingPlan includes every eligible model within the watchdog plan', () => {
   const plan = buildRoutingPlan({
     prompt: 'Implement the feature and add tests',
     credentials: CREDENTIALS,
@@ -86,9 +86,8 @@ test('buildRoutingPlan caps attempts to stay within the total attempt budget', (
     ),
   })
   assert.equal(Math.floor(MAX_TOTAL_ATTEMPT_SECONDS / 3600), 2)
-  assert.equal(plan.maxAttempts, 2)
-  assert.equal(plan.attempts.length, 2)
-  assert.ok(plan.maxAttempts * plan.timeoutSeconds <= MAX_TOTAL_ATTEMPT_SECONDS)
+  assert.equal(plan.maxAttempts, 5)
+  assert.equal(plan.attempts.length, 5)
   assert.equal(isAttemptBudgetExceeded({ maxAttempts: 5, attemptTimeoutSeconds: 3600 }), true)
   assert.equal(isAttemptBudgetExceeded({ maxAttempts: 2, attemptTimeoutSeconds: 1800 }), false)
 })
@@ -167,7 +166,7 @@ test('buildRoutingPlan orders enabled models by capability tags and priority wit
   )
 })
 
-test('buildRoutingPlan can fall back across unmatched tags and respects maxAttempts', () => {
+test('buildRoutingPlan can fall back across unmatched tags', () => {
   const config = {
     prompt: 'Write user documentation for onboarding',
     credentials: CREDENTIALS,
@@ -198,7 +197,7 @@ test('buildRoutingPlan can fall back across unmatched tags and respects maxAttem
   const withFallback = buildRoutingPlan(config)
   assert.deepEqual(
     withFallback.attempts.map((attempt) => attempt.modelId),
-    ['google/gemini-3.8-flash', 'openrouter/planning/one'],
+    ['google/gemini-3.8-flash', 'openrouter/planning/one', 'openrouter/coding/two'],
   )
   assert.equal(withFallback.attempts[0].reason, 'capability:docs')
   assert.equal(withFallback.attempts[1].reason, 'priority fallback')
@@ -294,16 +293,18 @@ test('classifyProviderFailure separates retryable provider failures from configu
   assert.equal(classifyProviderFailure('Invalid API key supplied'), 'authentication')
   assert.equal(classifyProviderFailure('401 Unauthorized'), 'authentication')
   assert.equal(classifyProviderFailure('400 Bad Request: context length exceeded'), 'user_input')
-  assert.equal(classifyProviderFailure('something unexpected happened'), 'agent_error')
+  assert.equal(classifyProviderFailure('something unexpected happened'), 'provider_error')
+  assert.equal(classifyProviderFailure({ status: 429 }), 'rate_limit')
+  assert.equal(classifyProviderFailure({ errorType: 'socket_closed' }), 'transient')
 
   assert.equal(isRetryableAttemptReason('rate_limit'), true)
   assert.equal(isRetryableAttemptReason('transient'), true)
   assert.equal(isRetryableAttemptReason('timeout'), true)
   assert.equal(isRetryableAttemptReason('model_unavailable'), true)
   assert.equal(isRetryableAttemptReason('missing_key'), true)
-  assert.equal(isRetryableAttemptReason('authentication'), false)
+  assert.equal(isRetryableAttemptReason('authentication'), true)
   assert.equal(isRetryableAttemptReason('user_input'), false)
-  assert.equal(isRetryableAttemptReason('agent_error'), false)
+  assert.equal(isRetryableAttemptReason('provider_error'), true)
 })
 
 test('runModelPlan falls back on rate limits, transient errors, timeouts, and unavailable models', async () => {
@@ -375,9 +376,9 @@ test('runModelPlan skips missing keys and stops immediately on non-retryable fai
       return { ok: false, output: '401 Unauthorized: invalid API key' }
     },
   })
-  assert.equal(calls, 1)
+  assert.equal(calls, 3)
   assert.equal(authFailure.selectedModel, null)
-  assert.equal(authFailure.stoppedOnNonRetryable, true)
+  assert.equal(authFailure.stoppedOnNonRetryable, false)
   assert.equal(authFailure.attempts[0].reason, 'authentication')
 
   calls = 0
@@ -393,7 +394,7 @@ test('runModelPlan skips missing keys and stops immediately on non-retryable fai
   assert.equal(userInputFailure.stoppedOnNonRetryable, true)
 })
 
-test('runModelPlan caps attempts at the plan maxAttempts and catches thrown attempt errors', async () => {
+test('runModelPlan tries every planned model and catches thrown attempt errors', async () => {
   const plan = {
     maxAttempts: 2,
     attempts: [
@@ -410,9 +411,9 @@ test('runModelPlan caps attempts at the plan maxAttempts and catches thrown atte
       throw new Error('spawn ETIMEDOUT')
     },
   })
-  assert.equal(calls, 2)
+  assert.equal(calls, 3)
   assert.equal(outcome.selectedModel, null)
-  assert.equal(outcome.attempts.length, 2)
+  assert.equal(outcome.attempts.length, 3)
   assert.deepEqual(
     outcome.attempts.map((attempt) => attempt.reason),
     ['transient', 'transient'],
@@ -433,8 +434,8 @@ test('runModelPlan caps attempts at the plan maxAttempts and catches thrown atte
       return { ok: false, output: '429 rate limit' }
     },
   })
-  assert.equal(overLimitCalls, MAX_ATTEMPTS_LIMIT)
-  assert.equal(capped.attempts.length, MAX_ATTEMPTS_LIMIT)
+  assert.equal(overLimitCalls, 8)
+  assert.equal(capped.attempts.length, 8)
 })
 
 test('routing diagnostics explain invalid credentials and empty eligible pools', () => {

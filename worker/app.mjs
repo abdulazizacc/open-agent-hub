@@ -1742,21 +1742,13 @@ async function handleApi(request, url, method, config) {
       }
       const previous = await db
         .prepare(
-          'SELECT * FROM tasks WHERE conversation_id = ? AND pull_request_url IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT 1',
+          'SELECT * FROM tasks WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
         )
         .bind(conversationId)
         .first()
       const project = await getProject(db, conversation.projectId)
       if (!project) throw projectNotFound()
       let reusableBranch = previous?.branch_name ?? null
-      if (previous && config.githubActions?.getPullRequestState) {
-        const repository = new URL(project.repositoryUrl).pathname.split('/').filter(Boolean)
-        const pullNumber = previous.pull_request_number ?? Number(previous.pull_request_url?.match(/\/pull\/(\d+)$/)?.[1])
-        const state = await config.githubActions.getPullRequestState({
-          owner: repository[0], repo: repository[1], number: pullNumber,
-        })
-        if (state !== 'open') reusableBranch = null
-      }
       const branchName = previous && reusableBranch === previous.branch_name
         ? previous.branch_name
         : makeBranchName(body.content, createId('run').slice(-6))

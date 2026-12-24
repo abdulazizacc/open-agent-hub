@@ -1882,7 +1882,7 @@ export function createHubApp(options = {}) {
           }
           const previous = db
             .prepare(
-              'SELECT * FROM tasks WHERE conversation_id = ? AND pull_request_url IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT 1',
+              'SELECT * FROM tasks WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
             )
             .get(conversationId)
           const branchName = previous && reusableBranch === previous.branch_name

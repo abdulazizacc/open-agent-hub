@@ -167,18 +167,18 @@ Mutations require the same CSRF token and Origin checks as other hub routes.
      discovery or use **Test connection** to verify a model id. Enabled models with a valid saved
      credential participate in routing; models marked invalid by validation or catalog
      reconciliation are skipped.
-   - Adjust routing limits: maximum attempts (1–5), attempt timeout (30–3600 seconds), and whether
-     to fall back across enabled models that do not match the task's capability tags. Maximum
-     attempts times attempt timeout must stay within 140 minutes so the runner finishes before the
-     150-minute agent step ends and can report failures back to the hub.
+   - Adjust the per-model timeout (30–3600 seconds) and whether to fall back across enabled models
+     that do not match the task's capability tags. Every eligible model is planned within the
+     8,400-second watchdog budget; unused time carries forward to later models.
    - Use **Test connection** with a pasted key to validate a provider key/model without revealing
      the key; configuration errors (invalid key, unavailable model) are reported separately from
      temporary provider failures (rate limits, timeouts, service errors).
    Task dispatch sends task and run identifiers plus the registered repository name. The workflow
    fetches the model plan and task details from the hub before checkout, then
-   tries each attempt within the timeout and inactivity limit, falling back on rate limits,
-   transient provider errors, timeouts, unavailable models, and missing keys. Authentication,
-   user-input, and agent errors stop fallback immediately. After each retryable failure the workflow
+   tries each eligible model within the timeout and inactivity limit, falling back on rate limits,
+   transient provider errors, timeouts, unavailable models, missing keys, and opaque provider
+   errors. A rejected credential skips only models using that credential; invalid task input stops
+   fallback immediately. After each retryable failure the workflow
    asks the hub's `runner/next-attempt` endpoint which model to try next; the hub records the
    outcome in per-model health memory (cooldowns and counters), re-ranks the run's stored candidate
    snapshot, and returns only a non-secret model/provider/slot reference. If the hub cannot be

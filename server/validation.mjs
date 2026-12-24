@@ -592,7 +592,7 @@ export function validateAgentRoutingBody(body) {
   if (!isRecord(body)) {
     return { errors: { _form: 'Request body must be a JSON object.' } }
   }
-  if (!hasOnlyKeys(body, ['maxAttempts', 'fallbackAcrossTags', 'attemptTimeoutSeconds'])) {
+  if (!hasOnlyKeys(body, ['fallbackAcrossTags', 'attemptTimeoutSeconds'])) {
     return { errors: { _form: 'Request body contains an unsupported field.' } }
   }
   if (Object.keys(body).length === 0) {
@@ -600,17 +600,6 @@ export function validateAgentRoutingBody(body) {
   }
   const errors = {}
   const values = {}
-  if (body.maxAttempts !== undefined) {
-    if (
-      !Number.isInteger(body.maxAttempts) ||
-      body.maxAttempts < 1 ||
-      body.maxAttempts > MAX_ATTEMPTS_LIMIT
-    ) {
-      errors.maxAttempts = `Choose between 1 and ${MAX_ATTEMPTS_LIMIT} attempts.`
-    } else {
-      values.maxAttempts = body.maxAttempts
-    }
-  }
   if (body.fallbackAcrossTags !== undefined) {
     if (typeof body.fallbackAcrossTags !== 'boolean') {
       errors.fallbackAcrossTags = 'Fallback across capability tags must be true or false.'
@@ -634,11 +623,7 @@ export function validateAgentRoutingBody(body) {
 }
 
 export function validateAgentRoutingBudget(routing) {
-  if (!isAttemptBudgetExceeded(routing)) return null
-  const maxMinutes = Math.floor(MAX_TOTAL_ATTEMPT_SECONDS / 60)
-  return {
-    attemptTimeoutSeconds: `Maximum attempts times attempt timeout must be at most ${maxMinutes} minutes so the run finishes before the workflow agent step times out.`,
-  }
+  return null
 }
 
 export function isLegacyDemoRecord(value) {
