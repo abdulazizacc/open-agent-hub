@@ -131,7 +131,12 @@ jobs:
             --data-binary @"$STATE_DIR/context-request.json" \
             --output "$STATE_DIR/context.json" \
             "${HUB_URL}/api/execution/runner/context"; then
-            fail "Fetching the task execution context failed."
+            ERROR_CODE=$(node -e "try { const v=JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8')); const c=v?.error?.code; if (/^[a-z][a-z0-9_]{1,79}$/.test(c||'')) process.stdout.write(c) } catch {}" "$STATE_DIR/context.json")
+            if [ -n "$ERROR_CODE" ]; then
+              printf '%s' "$ERROR_CODE" > "$STATE_DIR/context-error-code"
+              fail "Fetching the task execution context failed ($ERROR_CODE)."
+            fi
+            fail "Fetching the task execution context failed (http_error)."
           fi
           chmod 600 "$STATE_DIR/context.json" 2>/dev/null || true
           node <<'NODE'
@@ -1213,7 +1218,7 @@ jobs:
 
       - name: Run checks
         id: checks
-        if: always()
+        if: success()
         timeout-minutes: 30
         env:
           STATE_DIR: ${{ runner.temp }}/open-agent-hub
