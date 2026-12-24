@@ -1336,7 +1336,10 @@ jobs:
 
       - name: Commit and push changes
         id: commit
-        if: success()
+        # Persist the workspace after both successful and failed runs. The PR
+        # step below remains success-only, so an incomplete run is recoverable
+        # from its branch without presenting it as completed work.
+        if: always()
         timeout-minutes: 10
         env:
           HUB_URL: ${{ vars.OPEN_AGENT_HUB_URL }}
