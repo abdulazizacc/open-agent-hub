@@ -152,6 +152,7 @@ export default function ConversationDetailPage() {
   const [submitting, setSubmitting] = useState(false)
   const [title, setTitle] = useState('')
   const [renameError, setRenameError] = useState<string | null>(null)
+  const [projectChats, setProjectChats] = useState<Conversation[]>([])
   const attemptedStarts = useRef(new Set<string>())
 
   async function load() {
@@ -160,6 +161,7 @@ export default function ConversationDetailPage() {
       const result = await api.getConversation(conversationId)
       setConversation(result)
       setTitle((current) => current || result.conversation.title)
+      setProjectChats(await api.listConversations(result.conversation.projectId))
     } catch (error) {
       setConversation(null)
       setFormError(error instanceof Error ? error.message : 'Could not load the conversation.')
@@ -194,15 +196,15 @@ export default function ConversationDetailPage() {
     event.preventDefault()
     setFormError(null)
     if (!conversationId || !content.trim()) return
+    const submitter = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null
+    const shouldRun = submitter?.dataset.action === 'run'
     setSubmitting(true)
     try {
-      const result = await api.submitConversationMessage(conversationId, content.trim())
+      const result = await api.submitConversationMessage(conversationId, content.trim(), shouldRun)
       setContent('')
-      attemptedStarts.current.add(result.task.id)
-      try {
-        await api.startConversationTask(result.task.id)
-      } catch (error) {
-        setFormError(error instanceof Error ? error.message : 'Request queued, but the run could not start.')
+      if (shouldRun && result.task) {
+        attemptedStarts.current.add(result.task.id)
+        try { await api.startConversationTask(result.task.id) } catch (error) { setFormError(error instanceof Error ? error.message : 'Request queued, but the run could not start.') }
       }
       await load()
     } catch (error) {
@@ -262,7 +264,12 @@ export default function ConversationDetailPage() {
   }
 
   return (
-    <div className="page">
+    <div className="page chat-page">
+      <aside className="card conversation-sidebar" aria-label="Project conversations">
+        <div className="section-header"><h2>Project chats</h2><Link className="button primary" to={`/projects/${conversation.conversation.projectId}`}>New chat</Link></div>
+        <div className="conversation-sidebar-list">{projectChats.map((chat) => <Link key={chat.id} className={chat.id === conversation.conversation.id ? 'conversation-sidebar-item active' : 'conversation-sidebar-item'} to={`/conversations/${chat.id}`}>{chat.title || 'Untitled conversation'}</Link>)}</div>
+      </aside>
+      <main className="conversation-main">
       <header className="page-header">
         <div>
           <p className="eyebrow">Conversation</p>
@@ -342,12 +349,12 @@ export default function ConversationDetailPage() {
             </Notice>
           ) : null}
           <div className="form-actions">
-            <button type="submit" className="button primary" disabled={submitting || !content.trim() || conversation.conversation.archived || conversation.messages.some((message) => message.task && ['queued', 'running', 'needs_approval'].includes(message.task.status))}>
-              {submitting ? 'Sending…' : 'Send message'}
-            </button>
+            <button type="submit" data-action="send" className="button secondary" disabled={submitting || !content.trim() || conversation.conversation.archived}>{submitting ? 'Sending…' : 'Send'}</button>
+            <button type="submit" data-action="run" className="button primary" disabled={submitting || !content.trim() || conversation.conversation.archived || conversation.messages.some((message) => message.task && ['queued', 'running', 'needs_approval'].includes(message.task.status))}>Run task</button>
           </div>
         </form>
       </section>
+      </main>
     </div>
   )
 }

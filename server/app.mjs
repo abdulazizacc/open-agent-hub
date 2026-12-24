@@ -1815,7 +1815,7 @@ export function createHubApp(options = {}) {
       if (method === 'POST') {
         assertJsonContentType(req)
         const body = await readJsonBody(req, 64 * 1024)
-        if (!isRecord(body) || !hasOnlyKeys(body, ['content'])) {
+        if (!isRecord(body) || !hasOnlyKeys(body, ['content', 'runTask'])) {
           throw new HttpError(422, 'validation_failed', 'The message content is required.', {
             content: 'Enter a message.',
           })
@@ -1828,6 +1828,21 @@ export function createHubApp(options = {}) {
           throw new HttpError(422, 'validation_failed', 'The message content is invalid.', {
             content: 'The message must be between 1 and 4000 characters.',
           })
+        }
+        const runTask = body.runTask !== false
+        if (!runTask) {
+          const conversation = getConversation(db, conversationId)
+          if (!conversation) throw new HttpError(404, 'conversation_not_found', 'Conversation not found.')
+          if (conversation.archived) throw new HttpError(409, 'conversation_archived', 'Unarchive this conversation before adding messages.')
+          const timestamp = new Date(now()).toISOString()
+          const position = db.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS next_position FROM conversation_messages WHERE conversation_id = ?').get(conversationId).next_position
+          const userMessage = { id: createId('msg'), conversationId, position, role: 'user', content: body.content, taskId: null, executionRunId: null, createdAt: timestamp }
+          insertConversationMessage(db, userMessage)
+          const agentMessage = { id: createId('msg'), conversationId, position: position + 1, role: 'agent', content: 'I’ve saved this in the conversation. Choose “Run task” when you want me to make code changes.', taskId: null, executionRunId: null, createdAt: new Date(now()).toISOString() }
+          insertConversationMessage(db, agentMessage)
+          updateConversationRows(db, conversationId, {})
+          sendJson(res, 201, { conversation: getConversation(db, conversationId), message: userMessage, agentMessage })
+          return
         }
         const previousPr = db.prepare(
           'SELECT t.branch_name, t.pull_request_number, t.pull_request_url, p.repository_url FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.conversation_id = ? AND t.pull_request_url IS NOT NULL ORDER BY t.created_at DESC, t.rowid DESC LIMIT 1',

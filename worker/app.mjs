@@ -1704,7 +1704,7 @@ async function handleApi(request, url, method, config) {
     if (method === 'POST') {
       assertJsonContentType(request)
       const body = await readJsonBody(request, 64 * 1024)
-      if (!isRecord(body) || !hasOnlyKeys(body, ['content'])) {
+      if (!isRecord(body) || !hasOnlyKeys(body, ['content', 'runTask'])) {
         throw new HttpError(422, 'validation_failed', 'The message content is required.', {
           content: 'Enter a message.',
         })
@@ -1713,6 +1713,18 @@ async function handleApi(request, url, method, config) {
         throw new HttpError(422, 'validation_failed', 'The message content is invalid.', {
           content: 'The message must be between 1 and 4000 characters.',
         })
+      }
+      if (body.runTask === false) {
+        const conversation = await getConversation(db, conversationId)
+        if (!conversation) throw conversationNotFound()
+        if (conversation.archived) throw new HttpError(409, 'conversation_archived', 'Unarchive this conversation before adding messages.')
+        const timestamp = new Date(now()).toISOString()
+        const row = await db.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS next_position FROM conversation_messages WHERE conversation_id = ?').bind(conversationId).first()
+        const message = { id: createId('msg'), conversationId, position: row.next_position, role: 'user', content: body.content, taskId: null, executionRunId: null, createdAt: timestamp }
+        await insertConversationMessage(db, message)
+        const agentMessage = { id: createId('msg'), conversationId, position: row.next_position + 1, role: 'agent', content: 'I’ve saved this in the conversation. Choose “Run task” when you want me to make code changes.', taskId: null, executionRunId: null, createdAt: new Date(now()).toISOString() }
+        await insertConversationMessage(db, agentMessage)
+        return jsonResponse(201, { conversation: await getConversation(db, conversationId), message, agentMessage })
       }
       const conversation = await getConversation(db, conversationId)
       if (!conversation) throw conversationNotFound()

@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react'
+import { Link } from 'react-router-dom'
 import { ApiError } from '../api/client'
 import { GitHubProjectsPanel } from '../components/GitHubProjectsPanel'
 import { ModelKeyPanel } from '../components/ModelKeyPanel'
@@ -251,7 +252,7 @@ export default function ProjectsPage() {
                 <article className="card project-card" key={project.id}>
                   <div className="project-card-header">
                     <div>
-                      <h3>{project.name}</h3>
+                      <h3><Link className="text-link" to={`/projects/${project.id}`}>{project.name}</Link></h3>
                       <a
                         className="text-link"
                         href={project.repositoryUrl}

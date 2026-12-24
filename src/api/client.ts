@@ -284,14 +284,15 @@ export const api = {
   async submitConversationMessage(
     id: string,
     content: string,
-  ): Promise<{ conversation: Conversation; message: ConversationMessage; task: Task }> {
+    runTask = true,
+  ): Promise<{ conversation: Conversation; message: ConversationMessage; agentMessage?: ConversationMessage; task?: Task }> {
     const response = await request<{
       conversation: Conversation
       message: ConversationMessage
-      task: Task
+      task?: Task
     }>(`/api/conversations/${encodeURIComponent(id)}/messages`, {
       method: 'POST',
-      body: { content },
+      body: { content, runTask },
     })
     return response
   },

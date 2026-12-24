@@ -243,6 +243,27 @@ test('submitting a message creates a task and a user message; duplicate submissi
   }
 })
 
+test('sending a chat message without Run task stores a conversational reply without creating a task', async () => {
+  const server = await startTestServer()
+  try {
+    const client = createClient(server.baseUrl)
+    await client.login(TEST_PASSWORD)
+    const project = await createProject(client)
+    const conversation = await createConversation(client, project.id)
+    const response = await client.request(`/api/conversations/${conversation.id}/messages`, {
+      method: 'POST', body: { content: 'Can you explain the repository structure?', runTask: false },
+    })
+    assert.equal(response.status, 201, JSON.stringify(response.body))
+    assert.equal(response.body.task, undefined)
+    const detail = await client.request(`/api/conversations/${conversation.id}`)
+    assert.equal(detail.body.messages.length, 2)
+    assert.equal(detail.body.messages[0].role, 'user')
+    assert.equal(detail.body.messages[1].role, 'agent')
+  } finally {
+    await server.close()
+  }
+})
+
 test('concurrent message submissions are serialized; only one active request per conversation', async () => {
   const server = await startTestServer()
   try {

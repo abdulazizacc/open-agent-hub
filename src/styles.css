@@ -2391,9 +2391,22 @@ h3 {
 /* Task conversation */
 
 .chat-page {
-  max-width: 900px;
+  max-width: 1180px;
   min-height: calc(100svh - 5rem);
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  gap: 1rem;
+  align-items: start;
 }
+
+.conversation-sidebar { position: sticky; top: 1rem; padding: 1rem; }
+.conversation-sidebar .section-header { align-items: center; }
+.conversation-sidebar .section-header h2 { font-size: 1rem; }
+.conversation-sidebar .section-header .button { padding: .45rem .6rem; font-size: .75rem; }
+.conversation-sidebar-list { display: grid; gap: .35rem; margin-top: .75rem; }
+.conversation-sidebar-item { display: block; padding: .65rem .7rem; border-radius: .55rem; color: var(--text-muted); text-decoration: none; }
+.conversation-sidebar-item:hover, .conversation-sidebar-item.active { background: var(--surface-muted); color: var(--text); }
+.conversation-main { min-width: 0; }
 
 .task-page {
   min-height: calc(100svh - 7rem);
@@ -2831,7 +2844,10 @@ h3 {
 
   .chat-page {
     min-height: calc(100svh - 5rem);
+    display: block;
   }
+
+  .conversation-sidebar { position: static; margin-bottom: 1rem; }
 
   .sidebar-collapsed .sidebar-label,
   .sidebar-collapsed .sidebar-scroll,
