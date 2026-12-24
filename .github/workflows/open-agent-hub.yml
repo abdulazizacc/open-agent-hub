@@ -123,20 +123,22 @@ jobs:
             '{taskId: $taskId, runId: $runId, targetRepository: $targetRepository}' \
             > "$STATE_DIR/context-request.json"
           chmod 600 "$STATE_DIR/context-request.json"
-          if ! curl --fail --silent --show-error --max-time 30 --max-filesize 262144 \
+          HTTP_STATUS=$(curl --silent --show-error --max-time 30 --max-filesize 262144 \
             --header "Content-Type: application/json" \
             --header "x-execution-runner-secret: $RUNNER_SECRET" \
             --header "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" \
             --header "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
             --data-binary @"$STATE_DIR/context-request.json" \
             --output "$STATE_DIR/context.json" \
-            "${HUB_URL}/api/execution/runner/context"; then
+            --write-out '%{http_code}' \
+            "${HUB_URL}/api/execution/runner/context") || HTTP_STATUS='000'
+          if [ "$HTTP_STATUS" != '200' ]; then
             ERROR_CODE=$(node -e "try { const v=JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8')); const c=v?.error?.code; if (/^[a-z][a-z0-9_]{1,79}$/.test(c||'')) process.stdout.write(c) } catch {}" "$STATE_DIR/context.json")
             if [ -n "$ERROR_CODE" ]; then
               printf '%s' "$ERROR_CODE" > "$STATE_DIR/context-error-code"
-              fail "Fetching the task execution context failed ($ERROR_CODE)."
+              fail "Fetching the task execution context failed (HTTP $HTTP_STATUS, $ERROR_CODE)."
             fi
-            fail "Fetching the task execution context failed (http_error)."
+            fail "Fetching the task execution context failed (HTTP $HTTP_STATUS, http_error)."
           fi
           chmod 600 "$STATE_DIR/context.json" 2>/dev/null || true
           node <<'NODE'
