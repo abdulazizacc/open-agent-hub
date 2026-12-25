@@ -27,10 +27,6 @@ on:
         description: Open Agent Hub execution run identifier
         required: true
         type: string
-      target_repository:
-        description: Target repository (exact owner/repo)
-        required: true
-        type: string
 
 permissions: {}
 
@@ -40,7 +36,7 @@ jobs:
     timeout-minutes: 180
     permissions: {}
     concurrency:
-      group: open-agent-hub-${{ inputs.target_repository }}-${{ inputs.run_id }}
+      group: open-agent-hub-${{ inputs.run_id }}
       cancel-in-progress: false
     steps:
       - name: Fetch execution context
@@ -53,7 +49,6 @@ jobs:
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           TASK_ID: ${{ inputs.task_id }}
           RUN_ID: ${{ inputs.run_id }}
-          TARGET_REPO: ${{ inputs.target_repository }}
           STATE_DIR: ${{ runner.temp }}/open-agent-hub
         run: |
           set -euo pipefail
@@ -63,7 +58,7 @@ jobs:
           fail() {
             printf '%s' "$1" > "$STATE_DIR/context-error"
             chmod 600 "$STATE_DIR/context-error" 2>/dev/null || true
-            echo "::error title=Open Agent Hub context::$1" >&2
+            echo '::error title=Open Agent Hub context::Context step failed. Details are in the hub.' >&2
             exit 1
           }
           trap 'rm -f "$STATE_DIR/context-request.json" "$STATE_DIR/context.json"' EXIT
@@ -92,7 +87,7 @@ jobs:
               fs.writeFileSync(file, message, { mode: 0o600 })
               fs.chmodSync(file, 0o600)
             } catch {}
-            console.error(`::error title=Open Agent Hub context::${message}`)
+            console.error('::error title=Open Agent Hub context::Context step failed. Details are in the hub.')
             process.exit(1)
           }
           const isValidRepository = (value) => {
@@ -110,16 +105,13 @@ jobs:
           }
           const taskId = process.env.TASK_ID || ''
           const runId = process.env.RUN_ID || ''
-          const targetRepo = process.env.TARGET_REPO || ''
           if (!ID_PATTERN.test(taskId)) fail('The task id is invalid.')
           if (!ID_PATTERN.test(runId)) fail('The run id is invalid.')
-          if (!isValidRepository(targetRepo)) fail('The target repository must be an exact owner/repo name.')
           NODE
           jq -n \
             --arg taskId "$TASK_ID" \
             --arg runId "$RUN_ID" \
-            --arg targetRepository "$TARGET_REPO" \
-            '{taskId: $taskId, runId: $runId, targetRepository: $targetRepository}' \
+            '{taskId: $taskId, runId: $runId}' \
             > "$STATE_DIR/context-request.json"
           chmod 600 "$STATE_DIR/context-request.json"
           HTTP_STATUS=$(curl --silent --show-error --max-time 30 --max-filesize 262144 \
@@ -160,7 +152,7 @@ jobs:
               fs.writeFileSync(file, message, { mode: 0o600 })
               fs.chmodSync(file, 0o600)
             } catch {}
-            console.error(`::error title=Open Agent Hub context::${message}`)
+            console.error('::error title=Open Agent Hub context::Context step failed. Details are in the hub.')
           }
           const isRecord = (value) =>
             typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -309,6 +301,7 @@ jobs:
             writeState('branch-name.txt', context.branchName)
             writeState('default-branch.txt', context.defaultBranch)
             writeState('target-repository.txt', context.targetRepository)
+            fs.appendFileSync(process.env.GITHUB_ENV, `TARGET_REPO=${context.targetRepository}\n`)
             console.log('Execution context validated.')
           } catch (error) {
             const message =
@@ -337,7 +330,6 @@ jobs:
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           TASK_ID: ${{ inputs.task_id }}
           RUN_ID: ${{ inputs.run_id }}
-          TARGET_REPO: ${{ inputs.target_repository }}
           STATE_DIR: ${{ runner.temp }}/open-agent-hub
         run: |
           set -euo pipefail
@@ -345,7 +337,7 @@ jobs:
           fail() {
             printf '%s' "$1" > "$STATE_DIR/checkout-error"
             chmod 600 "$STATE_DIR/checkout-error" 2>/dev/null || true
-            echo "::error title=Open Agent Hub checkout::$1" >&2
+            echo '::error title=Open Agent Hub checkout::Checkout failed. Details are in the hub.' >&2
             exit 1
           }
           cleanup() {
@@ -384,7 +376,7 @@ jobs:
               fs.writeFileSync(file, message, { mode: 0o600 })
               fs.chmodSync(file, 0o600)
             } catch {}
-            console.error(`::error title=Open Agent Hub checkout::${message}`)
+            console.error('::error title=Open Agent Hub checkout::Checkout failed. Details are in the hub.')
             process.exit(1)
           }
           const isValidRepository = (value) => {
@@ -454,7 +446,7 @@ jobs:
               fs.writeFileSync(file, message, { mode: 0o600 })
               fs.chmodSync(file, 0o600)
             } catch {}
-            console.error(`::error title=Open Agent Hub checkout::${message}`)
+            console.error('::error title=Open Agent Hub checkout::Checkout failed. Details are in the hub.')
             process.exit(1)
           }
           let raw
@@ -581,7 +573,6 @@ jobs:
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           TASK_ID: ${{ inputs.task_id }}
           RUN_ID: ${{ inputs.run_id }}
-          TARGET_REPO: ${{ inputs.target_repository }}
           OPEN_AGENT_HUB_OPENCODE_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY }}
           OPEN_AGENT_HUB_OPENCODE_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY_2 }}
           OPEN_AGENT_HUB_OPENCODE_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY_3 }}
@@ -647,7 +638,6 @@ jobs:
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           TASK_ID: ${{ inputs.task_id }}
           RUN_ID: ${{ inputs.run_id }}
-          TARGET_REPO: ${{ inputs.target_repository }}
           OPEN_AGENT_HUB_OPENCODE_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY }}
           OPEN_AGENT_HUB_OPENCODE_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY_2 }}
           OPEN_AGENT_HUB_OPENCODE_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY_3 }}
@@ -673,7 +663,7 @@ jobs:
 
           const stateDir = process.env.STATE_DIR
           const consoleError = (message) =>
-            console.error(`::error title=Open Agent Hub agent run failed::${message}`)
+            console.error('::error title=Open Agent Hub agent run failed::Agent attempt failed. Details are in the hub.')
           if (!stateDir) {
             consoleError('The agent state directory is missing.')
             process.exit(1)
@@ -818,12 +808,12 @@ jobs:
             const file = path.join(stateDir, 'agent-error')
             fs.writeFileSync(file, message, { mode: 0o600 })
             fs.chmodSync(file, 0o600)
-            console.error(`::error title=Open Agent Hub agent run failed::${message}`)
+            console.error('::error title=Open Agent Hub agent run failed::Agent attempt failed. Details are in the hub.')
             process.exitCode = 1
           }
           const resetWorkspace = () => {
-            execFileSync('git', ['reset', '--hard', baseSha], { stdio: 'inherit', env: baseEnv })
-            execFileSync('git', ['clean', '-fd'], { stdio: 'inherit', env: baseEnv })
+            execFileSync('git', ['reset', '--hard', baseSha], { stdio: 'pipe', env: baseEnv })
+            execFileSync('git', ['clean', '-fd'], { stdio: 'pipe', env: baseEnv })
           }
           const redactText = (text, secret) => {
             let clean = String(text)
@@ -969,39 +959,6 @@ jobs:
               const childEnv = { ...baseEnv }
               for (const name of secret.names) childEnv[name] = apiKey
               console.log(`::notice title=Open Agent Hub model attempt ${index + 1}::Trying ${attempt.modelId}${attempt.reason ? ` (${attempt.reason})` : ''}.`)
-              const forwarder = (() => {
-                let buffer = ''
-                let remaining = 256 * 1024
-                const emit = (line) => {
-                  if (remaining <= 0) return
-                  const clean = redactText(line, apiKey).replace(
-                    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g,
-                    '',
-                  )
-                  const bounded = clean.slice(0, remaining)
-                  remaining -= bounded.length
-                  process.stdout.write(`[opencode] ${bounded}\n`)
-                  if (remaining <= 0) {
-                    process.stdout.write('[opencode] Output truncated after 256 KiB.\n')
-                  }
-                }
-                return {
-                  push(chunk) {
-                    buffer += chunk
-                    const parts = buffer.split(/\r?\n/)
-                    buffer = parts.pop() ?? ''
-                    for (const part of parts) emit(part)
-                    if (buffer.length > 8192) {
-                      emit(buffer.slice(0, 8192))
-                      buffer = buffer.slice(8192)
-                    }
-                  },
-                  flush() {
-                    if (buffer) emit(buffer)
-                    buffer = ''
-                  },
-                }
-              })()
               const child = spawn(
                 'opencode',
                 ['run', '--standalone', '--auto', '--model', attempt.modelId, '--', prompt],
@@ -1052,7 +1009,6 @@ jobs:
                 // repository secret. Keep only a bounded tail for classification
                 // and forward a redacted, bounded copy for progress visibility.
                 output = (output + text).slice(-65536)
-                forwarder.push(text)
                 noteActivity()
               }
               child.stdout.on('data', append)
@@ -1063,7 +1019,6 @@ jobs:
                 if (finished) return
                 finished = true
                 clearTimers()
-                forwarder.flush()
                 const finalOutput = typeof result.output === 'string' ? result.output : output
                 resolve({
                   ...result,
@@ -1234,9 +1189,7 @@ jobs:
                 )
                 return
               }
-              console.log(
-                `::warning title=Open Agent Hub model fallback::${attempt.modelId} failed (${reason}${detail ? `: ${detail}` : ''}); trying the next configured model.`,
-              )
+              console.log('::warning title=Open Agent Hub model fallback::Agent attempt failed; trying the next model. Details are in the hub.')
               const next = await requestNextAttempt(
                 { ...entry, slot: attempt.slot },
                 attempts.length,
@@ -1296,7 +1249,7 @@ jobs:
           (
             unset STATE_DIR HUB_URL RUNNER_SECRET CALLBACK_SECRET CF_ACCESS_CLIENT_ID CF_ACCESS_CLIENT_SECRET TARGET_TOKEN GITHUB_TOKEN GH_TOKEN
             bash -c "$CHECKS_COMMAND"
-          )
+          ) > "$STATE_DIR/checks-output.txt" 2>&1
           code=$?
           set -e
           if [ "$code" -eq 0 ]; then
@@ -1346,7 +1299,7 @@ jobs:
           const fail = (message) => {
             const safeMessage = redact(message).slice(0, 2000)
             writeFileSync(join(state, 'review-error'), safeMessage)
-            console.error(safeMessage)
+            console.error('Model review failed. Details are in the hub.')
             process.exit(1)
           }
           
@@ -1420,7 +1373,6 @@ jobs:
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           TASK_ID: ${{ inputs.task_id }}
           RUN_ID: ${{ inputs.run_id }}
-          TARGET_REPO: ${{ inputs.target_repository }}
           STATE_DIR: ${{ runner.temp }}/open-agent-hub
         run: |
           set -euo pipefail
@@ -1428,7 +1380,7 @@ jobs:
           fail() {
             printf '%s' "$1" > "$STATE_DIR/commit-error"
             chmod 600 "$STATE_DIR/commit-error" 2>/dev/null || true
-            echo "::error title=Open Agent Hub commit::$1" >&2
+            echo '::error title=Open Agent Hub commit::Commit failed. Details are in the hub.' >&2
             exit 1
           }
           cleanup() {
@@ -1468,7 +1420,7 @@ jobs:
               fs.writeFileSync(file, message, { mode: 0o600 })
               fs.chmodSync(file, 0o600)
             } catch {}
-            console.error(`::error title=Open Agent Hub commit::${message}`)
+            console.error('::error title=Open Agent Hub commit::Commit failed. Details are in the hub.')
             process.exit(1)
           }
           const isValidRepository = (value) => {
@@ -1523,18 +1475,25 @@ jobs:
           }
           if (removed) console.log(`Removed ${removed} untracked generated files before committing.`)
           NODE
+          BASE_SHA=$(cat "$STATE_DIR/base-sha") || fail "The recorded base commit is missing."
+          export BASE_SHA
+          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || fail "The recorded base commit is invalid."
+          git merge-base --is-ancestor "$BASE_SHA" HEAD || fail "The task branch does not descend from the recorded base commit."
           if git diff --quiet && git diff --cached --quiet && [ -z "$(git ls-files --others --exclude-standard)" ]; then
-            echo "No changes to commit."
-            printf '%s' "false" > "$STATE_DIR/branch-pushed"
-            printf '%s' "No changes were produced." > "$STATE_DIR/commit-message"
-            chmod 600 "$STATE_DIR/branch-pushed" "$STATE_DIR/commit-message" 2>/dev/null || true
-            echo "pushed=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            if [ "$(git rev-parse HEAD)" = "$BASE_SHA" ]; then
+              echo "No changes to commit."
+              printf '%s' "false" > "$STATE_DIR/branch-pushed"
+              printf '%s' "No changes were produced." > "$STATE_DIR/commit-message"
+              chmod 600 "$STATE_DIR/branch-pushed" "$STATE_DIR/commit-message" 2>/dev/null || true
+              echo "pushed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
           node <<'NODE'
           const fs = require('node:fs')
           const { execFileSync } = require('node:child_process')
           const changed = execFileSync('git', ['status', '--porcelain', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean)
+          const committed = execFileSync('git', ['diff', '--name-status', '-z', process.env.BASE_SHA, 'HEAD'], { encoding: 'utf8' }).split('\0').filter(Boolean)
           const forbidden = /^(?:data|backups|dist|build|coverage|playwright-report|test-results|\.wrangler)(\/|$)|(^|\/)(?:\.env(?:\..*)?|\.dev\.vars(?:\..*)?|\.dart_tool|\.flutter-plugins(?:-dependencies)?|\.gradle|Pods|DerivedData|\.symlinks)(\/|$)|(^|\/)(?:android|ios)\/(?:[^/]+\/)*build(\/|$)|\.(?:apk|aab|ipa)$/i
           const essential = /(^|\/)(?:AndroidManifest\.xml|MainActivity\.(?:kt|java)|settings\.gradle(?:\.kts)?|build\.gradle(?:\.kts)?|pubspec\.yaml|package\.json|AGENTS\.md)$/i
           for (let index = 0; index < changed.length; index++) {
@@ -1549,14 +1508,28 @@ jobs:
               if (status.includes('R') && previousName && essential.test(previousName)) throw new Error(`Essential project file renamed: ${previousName}`)
             }
           }
+          for (let index = 0; index < committed.length; index++) {
+            const status = committed[index]
+            const name = committed[++index]
+            if (forbidden.test(name)) throw new Error(`Generated or private file in committed changes: ${name}`)
+            if (status.startsWith('D') && essential.test(name)) throw new Error(`Essential project file deleted: ${name}`)
+            if (status.startsWith('R') || status.startsWith('C')) {
+              const previousName = committed[++index]
+              if (previousName && forbidden.test(previousName)) throw new Error(`Generated or private file in committed changes: ${previousName}`)
+              if (status.startsWith('R') && previousName && essential.test(previousName)) throw new Error(`Essential project file renamed: ${previousName}`)
+            }
+          }
           let metadata
           try { metadata = JSON.parse(fs.readFileSync('.open-agent-hub-result.json', 'utf8')) } catch { metadata = null }
           const valid = value => typeof value === 'string' && value.length > 0 && value.length <= 120 && !/[\r\n\x00-\x1f]/.test(value)
           if (!metadata || !valid(metadata.commitSubject) || !/^(feat|fix|docs|chore|refactor|test|build|ci|perf): .+/.test(metadata.commitSubject) || !valid(metadata.prTitle) || typeof metadata.prBody !== 'string' || metadata.prBody.length > 10000 || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(metadata.prBody)) {
+            const existingSubject = execFileSync('git', ['log', '-1', '--format=%s'], { encoding: 'utf8' }).trim()
+            const ahead = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() !== process.env.BASE_SHA
+            const title = ahead && valid(existingSubject) ? existingSubject.replace(/^(feat|fix|docs|chore|refactor|test|build|ci|perf):\s*/, '') : 'Preserve incomplete conversation work'
             metadata = {
-              commitSubject: 'chore: preserve incomplete conversation work',
-              prTitle: 'Preserve incomplete conversation work',
-              prBody: '## Summary\n\nPreserved the workspace after an incomplete run.\n\n## Verification\n\nThe run did not complete successfully; continue from this branch.',
+              commitSubject: ahead && valid(existingSubject) ? existingSubject : 'chore: preserve incomplete conversation work',
+              prTitle: title,
+              prBody: `## Summary\n\n${title}\n\n## Verification\n\nSee the execution run checks.`,
             }
           }
           for (const [name, value] of Object.entries({ 'commit-subject.txt': metadata.commitSubject, 'pr-title.txt': metadata.prTitle, 'pr-body.txt': metadata.prBody })) fs.writeFileSync(`${process.env.STATE_DIR}/${name}`, value, { mode: 0o600 })
@@ -1564,14 +1537,18 @@ jobs:
           NODE
           git add -A
           if git diff --cached --quiet; then
-            printf '%s' "false" > "$STATE_DIR/branch-pushed"
-            printf '%s' "No source changes were produced." > "$STATE_DIR/commit-message"
-            echo "pushed=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            if [ "$(git rev-parse HEAD)" = "$BASE_SHA" ]; then
+              printf '%s' "false" > "$STATE_DIR/branch-pushed"
+              printf '%s' "No source changes were produced." > "$STATE_DIR/commit-message"
+              echo "pushed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            COMMIT_MESSAGE=$(git log -1 --format=%s)
+          else
+          git diff --cached --check > "$STATE_DIR/diff-check.txt" 2>&1 || echo '::warning::The preserved changes contain whitespace errors.'
+            COMMIT_MESSAGE=$(cat "$STATE_DIR/commit-subject.txt")
+          git commit -m "$COMMIT_MESSAGE" > "$STATE_DIR/git-commit-output.txt" 2>&1 || fail 'Committing changes failed.'
           fi
-          git diff --cached --check || echo '::warning::The preserved changes contain whitespace errors.'
-          COMMIT_MESSAGE=$(cat "$STATE_DIR/commit-subject.txt")
-          git commit -m "$COMMIT_MESSAGE"
           printf '%s' "$COMMIT_MESSAGE" > "$STATE_DIR/commit-message"
           jq -n \
             --arg taskId "$TASK_ID" \
@@ -1601,7 +1578,7 @@ jobs:
               fs.writeFileSync(file, message, { mode: 0o600 })
               fs.chmodSync(file, 0o600)
             } catch {}
-            console.error(`::error title=Open Agent Hub commit::${message}`)
+            console.error('::error title=Open Agent Hub commit::Commit failed. Details are in the hub.')
             process.exit(1)
           }
           let raw
@@ -1693,7 +1670,6 @@ jobs:
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           TASK_ID: ${{ inputs.task_id }}
           RUN_ID: ${{ inputs.run_id }}
-          TARGET_REPO: ${{ inputs.target_repository }}
           STATE_DIR: ${{ runner.temp }}/open-agent-hub
         run: |
           set -euo pipefail
@@ -1701,7 +1677,7 @@ jobs:
           fail() {
             printf '%s' "$1" > "$STATE_DIR/pr-error"
             chmod 600 "$STATE_DIR/pr-error" 2>/dev/null || true
-            echo "::error title=Open Agent Hub pull request::$1" >&2
+            echo '::error title=Open Agent Hub pull request::Pull request step failed. Details are in the hub.' >&2
             exit 1
           }
           cleanup() {
@@ -1740,7 +1716,7 @@ jobs:
               fs.writeFileSync(file, message, { mode: 0o600 })
               fs.chmodSync(file, 0o600)
             } catch {}
-            console.error(`::error title=Open Agent Hub pull request::${message}`)
+            console.error('::error title=Open Agent Hub pull request::Pull request step failed. Details are in the hub.')
             process.exit(1)
           }
           const isValidRepository = (value) => {
@@ -1810,7 +1786,7 @@ jobs:
               fs.writeFileSync(file, message, { mode: 0o600 })
               fs.chmodSync(file, 0o600)
             } catch {}
-            console.error(`::error title=Open Agent Hub pull request::${message}`)
+            console.error('::error title=Open Agent Hub pull request::Pull request step failed. Details are in the hub.')
             process.exit(1)
           }
           let raw
@@ -1863,21 +1839,21 @@ jobs:
             --base "$DEFAULT_BRANCH" \
             --head "$TASK_BRANCH" \
             --title "$PR_TITLE" \
-            --body "$PR_BODY" >/dev/null; then
+            --body "$PR_BODY" >"$STATE_DIR/pr-command-output.txt" 2>&1; then
             EXISTING_PR=$(GH_TOKEN="$TARGET_TOKEN" gh pr list \
               --repo "$TARGET_REPO" \
               --head "$TASK_BRANCH" \
               --state open \
               --limit 1 \
               --json number \
-              --jq '.[0].number // empty') || fail "Finding the existing open pull request failed."
+              --jq '.[0].number // empty' 2>"$STATE_DIR/pr-command-output.txt") || fail "Finding the existing open pull request failed."
             case "$EXISTING_PR" in
               ''|*[!0-9]*) fail "Could not create or find an open pull request for the task branch." ;;
             esac
             if ! GH_TOKEN="$TARGET_TOKEN" gh pr edit "$EXISTING_PR" \
               --repo "$TARGET_REPO" \
               --title "$PR_TITLE" \
-              --body "$PR_BODY" >/dev/null; then
+              --body "$PR_BODY" >"$STATE_DIR/pr-command-output.txt" 2>&1; then
               fail "Updating the existing pull request failed."
             fi
           fi
@@ -1885,7 +1861,7 @@ jobs:
             --repo "$TARGET_REPO" \
             --json url,number,title \
             --jq '{url: .url, number: .number, title: .title}' \
-            > "$STATE_DIR/pull-request.json"; then
+            > "$STATE_DIR/pull-request.json" 2>"$STATE_DIR/pr-command-output.txt"; then
             fail "Reading the pull request failed."
           fi
           chmod 600 "$STATE_DIR/pull-request.json"
@@ -1905,7 +1881,6 @@ jobs:
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           RUN_ID: ${{ inputs.run_id }}
           TASK_ID: ${{ inputs.task_id }}
-          TARGET_REPO: ${{ inputs.target_repository }}
           JOB_STATUS: ${{ job.status }}
           CONTEXT_OUTCOME: ${{ steps.context.outcome }}
           CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
@@ -2281,12 +2256,12 @@ jobs:
           const bodyFile = path.join(stateDir, 'callback-body.json')
           fs.writeFileSync(bodyFile, JSON.stringify(body), { mode: 0o600 })
           fs.chmodSync(bodyFile, 0o600)
-          console.log(JSON.stringify(body))
+          console.log('Execution result prepared for private callback.')
           NODE
-          curl --fail-with-body --silent --show-error --max-time 30 \
+          curl --fail --silent --show-error --max-time 30 \
             --header "Content-Type: application/json" \
             --header "x-execution-callback-secret: $CALLBACK_SECRET" \
             --header "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" \
             --header "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
             --data-binary @"$BODY_FILE" \
-            "${HUB_URL}/api/execution/callback"
+            "${HUB_URL}/api/execution/callback" > /dev/null

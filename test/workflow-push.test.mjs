@@ -1,0 +1,37 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+
+const workflow = readFileSync(new URL('../.github/workflows/open-agent-hub.yml', import.meta.url), 'utf8')
+const commitStep = workflow.slice(workflow.indexOf('      - name: Commit and push changes'), workflow.indexOf('      - name: Create pull request'))
+
+test('clean task branch with an existing commit continues to push and PR', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hub-push-'))
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim()
+  try {
+    git('init', '-q')
+    git('config', 'user.name', 'Test')
+    git('config', 'user.email', 'test@example.invalid')
+    writeFileSync(join(dir, 'README.md'), 'base\n')
+    git('add', '.')
+    git('commit', '-qm', 'base')
+    const base = git('rev-parse', 'HEAD')
+    writeFileSync(join(dir, 'game.ts'), 'export const win = true\n')
+    git('add', '.')
+    git('commit', '-qm', 'feat: scaffold tube sort')
+    assert.equal(git('status', '--porcelain'), '')
+    assert.notEqual(git('rev-parse', 'HEAD'), base)
+
+    assert.match(commitStep, /if \[ "\$\(git rev-parse HEAD\)" = "\$BASE_SHA" \]; then/)
+    assert.match(commitStep, /git merge-base --is-ancestor "\$BASE_SHA" HEAD/)
+    assert.match(commitStep, /\['diff', '--name-status', '-z', process\.env\.BASE_SHA, 'HEAD'\]/)
+    assert.match(commitStep, /git -c http\.extraHeader="AUTHORIZATION: basic \$\{AUTH_B64\}" \\\s*push "\$REPO_URL" "HEAD:refs\/heads\/\$\{TASK_BRANCH\}"/)
+    assert.match(workflow, /if: success\(\) && steps\.commit\.outputs\.pushed == 'true'/)
+    assert.match(commitStep, /echo "pushed=true" >> "\$GITHUB_OUTPUT"/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -521,7 +521,6 @@ export async function startTaskRun(store, github, taskId, config = {}) {
   const inputs = {
     task_id: task.id,
     run_id: run.id,
-    target_repository: `${target.owner}/${target.repo}`,
   }
   let dispatch
   try {
@@ -630,7 +629,7 @@ export function validateRunnerRequestPayload(payload) {
       400,
     )
   }
-  for (const key of RUNNER_REQUEST_KEYS) {
+  for (const key of ['taskId', 'runId']) {
     if (!Object.prototype.hasOwnProperty.call(payload, key)) {
       throw new ExecutionRunnerError(
         'invalid_runner_request',
@@ -649,8 +648,8 @@ export function validateRunnerRequestPayload(payload) {
       400,
     )
   }
-  const target = parseRepositoryCoordinates(payload.targetRepository)
-  if (!target) {
+  const target = payload.targetRepository === undefined ? null : parseRepositoryCoordinates(payload.targetRepository)
+  if (payload.targetRepository !== undefined && !target) {
     throw new ExecutionRunnerError(
       'invalid_runner_request',
       'Execution runner targetRepository is invalid.',
@@ -660,7 +659,7 @@ export function validateRunnerRequestPayload(payload) {
   return {
     taskId: payload.taskId,
     runId: payload.runId,
-    targetRepository: target.fullName,
+    targetRepository: target?.fullName ?? null,
   }
 }
 
@@ -694,7 +693,7 @@ async function loadRunnerTargetContext(store, input) {
     )
   }
   const allowedTarget = `${repository.owner}/${repository.repo}`
-  if (request.targetRepository !== allowedTarget) {
+  if (request.targetRepository !== null && request.targetRepository !== allowedTarget) {
     throw new ExecutionRunnerError(
       'target_repository_not_allowed',
       'The target repository is not allowed for this run.',

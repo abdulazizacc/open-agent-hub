@@ -133,7 +133,6 @@ test('startTaskRun creates a run, dispatches the workflow, and moves the task to
   assert.deepEqual(github.calls.dispatchWorkflow[0].inputs, {
     task_id: task.id,
     run_id: github.calls.dispatchWorkflow[0].inputs.run_id,
-    target_repository: 'o/r',
   })
   assert.ok(github.calls.dispatchWorkflow[0].inputs.run_id.startsWith('run_'))
 
@@ -567,7 +566,6 @@ test('startTaskRun omits a blank checks command from dispatch inputs', async () 
   assert.deepEqual(github.calls.dispatchWorkflow[0].inputs, {
     task_id: task.id,
     run_id: github.calls.dispatchWorkflow[0].inputs.run_id,
-    target_repository: 'o/r',
   })
 })
 
@@ -1555,4 +1553,11 @@ test('callbacks record health only for attempts not already reported by next-att
   })
   assert.equal(healthC.failures, 1)
   assert.equal(healthC.lastReason, 'rate_limit')
+})
+test('public runner avoids direct private output in Actions logs', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/open-agent-hub.yml', import.meta.url), 'utf8')
+  assert.doesNotMatch(workflow, /inputs\.target_repository/)
+  assert.doesNotMatch(workflow, /\[opencode\].*bounded/)
+  assert.doesNotMatch(workflow, /console\.log\(JSON\.stringify\(body\)\)/)
+  assert.match(workflow, /checks-output\.txt" 2>&1/)
 })
