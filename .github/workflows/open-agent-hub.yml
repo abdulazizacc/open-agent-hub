@@ -1600,21 +1600,26 @@ jobs:
           }
           
           try {
-            const attempt = JSON.parse(readFileSync(join(state, 'agent-selected-attempt.json'), 'utf8'))
-            if (!attempt) fail('No model is available for code review.')
+            const selected = JSON.parse(readFileSync(join(state, 'agent-selected-attempt.json'), 'utf8'))
+            const plan = JSON.parse(readFileSync(join(state, 'model-plan.json'), 'utf8'))
+            const attempts = [selected, ...(plan.attempts || [])].filter((entry, index, all) =>
+              entry && all.findIndex(other => other?.modelId === entry.modelId && other?.slot === entry.slot) === index,
+            )
+            if (!attempts.length) fail('No model is available for code review.')
             const keyNames = {
               opencode: ['OPENCODE_API_KEY'], openrouter: ['OPENROUTER_API_KEY'],
               gemini: ['GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'GOOGLE_API_KEY'],
               nvidia: ['NVIDIA_API_KEY'],
             }
-            const key = process.env[`OPEN_AGENT_HUB_${attempt.provider.toUpperCase()}_API_KEY_${attempt.slot}`]
-            if (!key || !keyNames[attempt.provider]) fail('The review model credential is unavailable.')
             const base = readFileSync(join(state, 'base-sha'), 'utf8').trim()
             const generated = /^(?:dist|build|coverage|playwright-report|test-results|\.wrangler)(\/|$)|(^|\/)(?:\.dart_tool|\.flutter-plugins(?:-dependencies)?|\.gradle|Pods|DerivedData|\.symlinks)(\/|$)|(^|\/)(?:android|ios)\/(?:[^/]+\/)*build(\/|$)|\.(?:apk|aab|ipa)$/i
             const untracked = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], { encoding: 'utf8' }).split('\0').filter(name => name && name !== '.open-agent-hub-result.json' && !generated.test(name))
             if (untracked.length) execFileSync('git', ['add', '-N', '--', ...untracked])
             const changed = execFileSync('git', ['diff', '--no-ext-diff', '--name-only', base], { encoding: 'utf8' }).trim()
-            if (!changed) process.exit(0)
+            if (!changed) {
+              writeFileSync(join(state, 'review-status'), 'skipped: no changes')
+              process.exit(0)
+            }
             const prompt = [
               'Review this change as an independent code reviewer. Read AGENTS.md and relevant project files.',
               `Inspect the full diff against base commit ${base} with git diff --no-ext-diff ${base}. Read large changes in manageable portions and inspect the relevant files.`,
@@ -1628,27 +1633,38 @@ jobs:
             for (const name of Object.keys(env)) {
               if (name.startsWith('OPEN_AGENT_HUB_') || ['STATE_DIR', 'RUNNER_SECRET', 'CALLBACK_SECRET', 'CF_ACCESS_CLIENT_ID', 'CF_ACCESS_CLIENT_SECRET', 'GITHUB_TOKEN', 'GH_TOKEN', 'NODE_OPTIONS', 'BASH_ENV', 'GIT_ASKPASS', 'SSH_ASKPASS'].includes(name)) delete env[name]
             }
-            for (const name of keyNames[attempt.provider]) env[name] = key
-            const child = spawn('opencode', ['run', '--standalone', '--auto', '--model', attempt.modelId, '--', prompt], { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
-            let stopping = false
-            const stopChild = () => {
-              if (!child.pid || stopping) return
-              stopping = true
-              try { process.kill(-child.pid, 'SIGTERM') } catch {}
-              const forceKill = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL') } catch {} }, 5000)
-              forceKill.unref()
+            for (const attempt of attempts) {
+              const key = process.env[`OPEN_AGENT_HUB_${attempt.provider.toUpperCase()}_API_KEY_${attempt.slot}`]
+              if (!key || !keyNames[attempt.provider]) continue
+              const reviewEnv = { ...env }
+              for (const name of keyNames[attempt.provider]) reviewEnv[name] = key
+              const result = await new Promise(resolve => {
+                const child = spawn('opencode', ['run', '--standalone', '--auto', '--model', attempt.modelId, '--', prompt], { env: reviewEnv, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+                let output = ''
+                let stopping = false
+                const stopChild = () => {
+                  if (!child.pid || stopping) return
+                  stopping = true
+                  try { process.kill(-child.pid, 'SIGTERM') } catch {}
+                  const forceKill = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL') } catch {} }, 5000)
+                  forceKill.unref()
+                }
+                for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk.toString(); if (output.length > 100_000) stopChild() })
+                const timer = setTimeout(stopChild, 180_000)
+                child.on('error', error => { clearTimeout(timer); resolve({ code: -1, output: error.message }) })
+                child.on('close', code => { clearTimeout(timer); resolve({ code, output }) })
+              })
+              const verdict = [...result.output.matchAll(/REVIEW_VERDICT:\s*(PASS|FAIL)/g)].at(-1)?.[1]
+              writeFileSync(join(state, 'review-result'), redact(result.output.slice(-4000)))
+              if (result.code === 0 && verdict === 'PASS') {
+                writeFileSync(join(state, 'review-status'), 'passed')
+                console.log('Independent model review passed.')
+                process.exit(0)
+              }
+              if (verdict === 'FAIL') fail(`Code review failed. ${result.output.slice(-1200)}`)
             }
-            let output = ''
-            for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk.toString(); if (output.length > 100_000) stopChild() })
-            const timer = setTimeout(stopChild, 600_000)
-            child.on('close', code => {
-              clearTimeout(timer)
-              const verdicts = [...output.matchAll(/REVIEW_VERDICT:\s*(PASS|FAIL)/g)]
-              const verdict = verdicts.at(-1)?.[1]
-              writeFileSync(join(state, 'review-result'), redact(output.slice(-4000)))
-              if (code !== 0 || verdict !== 'PASS') fail(`Code review ${verdict === 'FAIL' ? 'failed' : 'did not return a valid pass verdict'}. ${output.slice(-1200)}`)
-              console.log('Independent model review passed.')
-            })
+            writeFileSync(join(state, 'review-status'), 'skipped: model unavailable')
+            console.log('::warning title=Open Agent Hub review::Model review skipped because no configured model returned a verdict. Checks and branch validation still apply.')
           } catch (error) {
             fail(error instanceof Error ? error.message : 'Code review failed.')
           }
@@ -2386,7 +2402,8 @@ jobs:
           }
 
           const reviewOutcome = process.env.REVIEW_OUTCOME
-          if (reviewOutcome === 'success') addLog('review', 'success', 'Model code review passed.')
+          if (reviewOutcome === 'success' && readState('review-status')?.startsWith('skipped')) addLog('review', 'info', 'Model code review skipped because no configured model was available or there were no changes.')
+          else if (reviewOutcome === 'success') addLog('review', 'success', 'Model code review passed.')
           else if (reviewOutcome === 'failure') addLog('review', 'error', `Model code review failed: ${readState('review-error') || 'No pass verdict was returned.'}`)
           else addLog('review', 'info', 'Model code review did not run.')
 

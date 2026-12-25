@@ -20,6 +20,10 @@ test('model review reads large diffs from the checkout', () => {
   const reviewStep = workflow.slice(workflow.indexOf('      - name: Review changes with model'), workflow.indexOf('      - name: Commit and push changes'))
   assert.match(reviewStep, /Inspect the full diff against base commit/)
   assert.match(reviewStep, /--name-only/)
+  assert.match(reviewStep, /for \(const attempt of attempts\)/)
+  assert.match(reviewStep, /plan\.attempts/)
+  assert.match(reviewStep, /review-status'\), 'skipped: model unavailable'/)
+  assert.match(reviewStep, /if \(verdict === 'FAIL'\) fail/)
   assert.doesNotMatch(reviewStep, /diff\.length > 120_000/)
 })
 
