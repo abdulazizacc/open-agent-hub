@@ -7,6 +7,7 @@ import {
   ExecutionRunnerError,
   getRunnerContext,
   getRunnerTargetToken,
+  recordRunnerCatalogPreflight,
   startTaskRun,
   syncTaskRun,
 } from '../server/execution-runner.mjs'
@@ -1169,6 +1170,25 @@ test('startTaskRun keeps an existing legacy model config usable until pool model
     maxAttempts: 1,
     timeoutSeconds: 1800,
   })
+})
+
+test('catalog preflight accepts workflow payload with results', async () => {
+  const task = createTask()
+  const store = createModelPoolStore({
+    task,
+    credentials: [{ id: 'mcr_or', provider: 'openrouter', slot: 1, validationStatus: 'unknown' }],
+    models: routingModels(),
+  })
+  const github = createFakeGithub({ workflow: { id: '42', path: 'open-agent-hub.yml' } })
+  const started = await startTaskRun(store, github, task.id)
+  const result = await recordRunnerCatalogPreflight(store, {
+    taskId: task.id,
+    runId: started.run.id,
+    targetRepository: 'o/r',
+    results: [{ provider: 'openrouter', slot: 1, status: 'timeout', complete: false, modelIds: [] }],
+  })
+  assert.equal(result.skipped.length, 0)
+  assert.ok(result.eligibleCount > 0)
 })
 
 function routingModels() {

@@ -966,7 +966,14 @@ export async function getRunnerContext(store, input, _config = {}) {
 }
 
 export async function recordRunnerCatalogPreflight(store, input) {
-  const request = validateRunnerRequestPayload(input)
+  if (!isRecord(input) || !hasOnlyAllowedKeys(input, [...RUNNER_REQUEST_KEYS, 'results'])) {
+    throw new ExecutionRunnerError('invalid_runner_request', 'Catalog preflight request contains an unsupported field.', 400)
+  }
+  const request = validateRunnerRequestPayload({
+    taskId: input.taskId,
+    runId: input.runId,
+    targetRepository: input.targetRepository,
+  })
   const results = validateCatalogPreflightPayload(input)
   const context = await loadRunnerTargetContext(store, request)
   const stored = await store.getExecutionRunPlan?.(context.run.id)
