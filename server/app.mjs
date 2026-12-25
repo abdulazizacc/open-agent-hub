@@ -117,10 +117,19 @@ import {
   saveCredentialSecretToProjects,
   syncModelPoolCatalogAfterCredentialSave,
 } from './model-pool.mjs'
+import {
+  GroqServiceError,
+  improveRequest,
+  MAX_IMPROVE_BODY_BYTES,
+  MAX_TRANSCRIBE_BODY_BYTES,
+  resolveGroqConfig,
+  transcribeAudio,
+} from './groq.mjs'
 
 const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const DEFAULT_LOGIN_RATE_LIMIT = { windowMs: 15 * 60 * 1000, max: 8 }
 const DEFAULT_TASK_RATE_LIMIT = { windowMs: 60 * 1000, max: 30 }
+const DEFAULT_GROQ_RATE_LIMIT = { windowMs: 60 * 1000, max: 20 }
 const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024
 const GITHUB_STATE_TTL_MS = 10 * 60 * 1000
 const MAX_GITHUB_REPO_SELECTION = 50
@@ -157,12 +166,13 @@ const CONTENT_SECURITY_POLICY = [
 ].join('; ')
 
 class HttpError extends Error {
-  constructor(status, code, message, fields) {
+  constructor(status, code, message, fields, headers = {}) {
     super(message)
     this.name = 'HttpError'
     this.status = status
     this.code = code
     this.fields = fields
+    this.headers = headers
   }
 }
 
@@ -247,6 +257,22 @@ export function createHubApp(options = {}) {
         })
       : null)
 
+  const groqOptions = {}
+  if (options.groqApiKey !== undefined) groqOptions.apiKey = options.groqApiKey
+  if (options.groqBaseUrl !== undefined) groqOptions.baseUrl = options.groqBaseUrl
+  if (options.groqTextModel !== undefined) groqOptions.textModel = options.groqTextModel
+  if (options.groqTranscribeModel !== undefined) {
+    groqOptions.transcribeModel = options.groqTranscribeModel
+  }
+  if (options.groqFetch !== undefined) groqOptions.fetchImpl = options.groqFetch
+  if (options.groqImproveTimeoutMs !== undefined) {
+    groqOptions.improveTimeoutMs = options.groqImproveTimeoutMs
+  }
+  if (options.groqTranscribeTimeoutMs !== undefined) {
+    groqOptions.transcribeTimeoutMs = options.groqTranscribeTimeoutMs
+  }
+  const groq = resolveGroqConfig(groqOptions, process.env)
+
   const loginLimiter = createRateLimiter({
     ...DEFAULT_LOGIN_RATE_LIMIT,
     ...(options.loginRateLimit ?? {}),
@@ -255,6 +281,11 @@ export function createHubApp(options = {}) {
   const taskLimiter = createRateLimiter({
     ...DEFAULT_TASK_RATE_LIMIT,
     ...(options.taskRateLimit ?? {}),
+    now,
+  })
+  const groqLimiter = createRateLimiter({
+    ...DEFAULT_GROQ_RATE_LIMIT,
+    ...(options.groqRateLimit ?? {}),
     now,
   })
 
@@ -456,6 +487,19 @@ export function createHubApp(options = {}) {
   function runnerErrorToHttpError(error) {
     if (error instanceof ExecutionRunnerError) {
       return new HttpError(error.status, error.code, error.message)
+    }
+    throw error
+  }
+
+  function groqErrorToHttpError(error) {
+    if (error instanceof GroqServiceError) {
+      return new HttpError(
+        error.status,
+        error.code,
+        error.message,
+        error.fields,
+        error.headers,
+      )
     }
     throw error
   }
@@ -1941,6 +1985,27 @@ export function createHubApp(options = {}) {
       return
     }
 
+    if (pathname === '/api/groq/improve' || pathname === '/api/groq/transcribe') {
+      if (method !== 'POST') {
+        methodNotAllowed(res, ['POST'])
+        return
+      }
+      enforceRateLimit(groqLimiter, `groq:${clientIp(req)}`, res)
+      assertJsonContentType(req)
+      try {
+        if (pathname === '/api/groq/improve') {
+          const body = await readJsonBody(req, MAX_IMPROVE_BODY_BYTES)
+          sendJson(res, 200, await improveRequest(groq, body))
+        } else {
+          const body = await readJsonBody(req, MAX_TRANSCRIBE_BODY_BYTES)
+          sendJson(res, 200, await transcribeAudio(groq, body))
+        }
+      } catch (error) {
+        throw groqErrorToHttpError(error)
+      }
+      return
+    }
+
     if (pathname === '/api/migration/import') {
       if (method !== 'POST') {
         methodNotAllowed(res, ['POST'])
@@ -2090,13 +2155,18 @@ export function createHubApp(options = {}) {
       handleStatic(req, res, pathname, method)
     } catch (error) {
       if (error instanceof HttpError) {
-        sendJson(res, error.status, {
-          error: {
-            code: error.code,
-            message: error.message,
-            ...(error.fields ? { fields: error.fields } : {}),
+        sendJson(
+          res,
+          error.status,
+          {
+            error: {
+              code: error.code,
+              message: error.message,
+              ...(error.fields ? { fields: error.fields } : {}),
+            },
           },
-        })
+          error.headers,
+        )
         return
       }
       try {

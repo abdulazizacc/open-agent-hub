@@ -10,7 +10,7 @@
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
-    "test": "node --test test/api.test.mjs test/github.test.mjs test/execution-callback.test.mjs test/execution.test.mjs test/execution-routes.test.mjs test/model-key-routes.test.mjs test/model-router.test.mjs test/model-pool-routes.test.mjs test/conversations.test.mjs test/conversation-migration.test.mjs",
+    "test": "node --test test/api.test.mjs test/groq.test.mjs test/composer-assist.test.mjs test/github.test.mjs test/execution-callback.test.mjs test/execution.test.mjs test/execution-routes.test.mjs test/model-key-routes.test.mjs test/model-router.test.mjs test/model-pool-routes.test.mjs test/conversations.test.mjs test/conversation-migration.test.mjs",
     "test:worker": "npm run build && node --test test/worker-api.test.mjs",
     "hash-password": "node server/hash-password.mjs",
     "backup": "node server/backup.mjs",

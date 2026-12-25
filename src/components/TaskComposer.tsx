@@ -3,7 +3,9 @@ import { useNavigate } from 'react-router-dom'
 import { ApiError } from '../api/client'
 import { hasErrors, validateTaskInput, type TaskErrors } from '../lib/validation'
 import { useGitHubActionsConfigured } from '../providers/githubActions'
+import { useComposerAssist } from '../hooks/useComposerAssist'
 import { useTaskStore } from '../store/TaskStore'
+import { ComposerAssist } from './ComposerAssist'
 import { Notice } from './StateViews'
 import { SendIcon } from './Icons'
 
@@ -44,6 +46,7 @@ export function TaskComposer({
   const [errors, setErrors] = useState<TaskErrors>({})
   const [formError, setFormError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const assist = useComposerAssist({ value: prompt, setValue: setPrompt })
 
   useEffect(() => {
     const element = textareaRef.current
@@ -55,6 +58,7 @@ export function TaskComposer({
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setFormError(null)
+    if (assist.busy) return
 
     const nextErrors = validateTaskInput({ projectId, prompt }, projects)
     setErrors(nextErrors)
@@ -64,6 +68,7 @@ export function TaskComposer({
     try {
       const task = await createTask({ projectId, prompt })
       setPrompt('')
+      assist.reset()
       navigate(`/tasks/${task.id}`)
     } catch (error) {
       if (error instanceof ApiError) {
@@ -85,7 +90,7 @@ export function TaskComposer({
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
     event.preventDefault()
-    if (!submitting) formRef.current?.requestSubmit()
+    if (!submitting && !assist.busy) formRef.current?.requestSubmit()
   }
 
   const describedBy = [
@@ -126,6 +131,8 @@ export function TaskComposer({
           required
         />
       </div>
+
+      <ComposerAssist state={assist} />
 
       {!hideProviderHint && !providerConfigured ? (
         <p className="composer-provider-hint">
@@ -168,7 +175,7 @@ export function TaskComposer({
           <button
             type="submit"
             className="button primary composer-submit"
-            disabled={submitting || projects.length === 0}
+            disabled={submitting || projects.length === 0 || assist.busy}
           >
             <span>{submitting ? 'Sending…' : variant === 'docked' ? 'Start task' : 'Queue task'}</span>
             <SendIcon width={17} height={17} />

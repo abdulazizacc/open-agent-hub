@@ -98,6 +98,24 @@ export function SendIcon(props: IconProps) {
   )
 }
 
+export function SparklesIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M12 3l1.6 4.4L18 9l-4.4 1.6L12 15l-1.6-4.4L6 9l4.4-1.6z" />
+      <path d="M18 15l.8 2.2L21 18l-2.2.8L18 21l-.8-2.2L15 18l2.2-.8z" />
+    </IconBase>
+  )
+}
+
+export function MicIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <rect x="9" y="3" width="6" height="11" rx="3" />
+      <path d="M5.5 11a6.5 6.5 0 0013 0M12 17.5V21M8.5 21h7" />
+    </IconBase>
+  )
+}
+
 export function ChevronDownIcon(props: IconProps) {
   return (
     <IconBase {...props}>

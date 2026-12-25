@@ -243,6 +243,21 @@ export const api = {
       method: 'DELETE',
     })
   },
+  async improveRequest(text: string): Promise<{ suggestion: string }> {
+    return request<{ suggestion: string }>('/api/groq/improve', {
+      method: 'POST',
+      body: { text },
+    })
+  },
+  async transcribeAudio(input: {
+    audio: string
+    mimeType: string
+  }): Promise<{ transcript: string }> {
+    return request<{ transcript: string }>('/api/groq/transcribe', {
+      method: 'POST',
+      body: input,
+    })
+  },
   async listConversations(projectId?: string): Promise<Conversation[]> {
     const path = projectId ? `/api/conversations?projectId=${encodeURIComponent(projectId)}` : '/api/conversations'
     const response = await request<{ conversations: Conversation[] }>(path)

@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { ApiError } from '../api/client'
+import { ComposerAssist } from '../components/ComposerAssist'
 import { StatusBadge } from '../components/StatusBadge'
 import { Notice } from '../components/StateViews'
+import { useComposerAssist } from '../hooks/useComposerAssist'
+import { MAX_COMPOSER_CHARS } from '../lib/composerAssist'
 import { formatDateTime } from '../lib/format'
 import { api } from '../api/client'
 import type {
@@ -154,6 +157,7 @@ export default function ConversationDetailPage() {
   const [renameError, setRenameError] = useState<string | null>(null)
   const [projectChats, setProjectChats] = useState<Conversation[]>([])
   const attemptedStarts = useRef(new Set<string>())
+  const assist = useComposerAssist({ value: content, setValue: setContent })
 
   async function load() {
     if (!conversationId) return
@@ -195,13 +199,14 @@ export default function ConversationDetailPage() {
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setFormError(null)
-    if (!conversationId || !content.trim()) return
+    if (!conversationId || !content.trim() || assist.busy) return
     const submitter = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null
     const shouldRun = submitter?.dataset.action === 'run'
     setSubmitting(true)
     try {
       const result = await api.submitConversationMessage(conversationId, content.trim(), shouldRun)
       setContent('')
+      assist.reset()
       if (shouldRun && result.task) {
         attemptedStarts.current.add(result.task.id)
         try { await api.startConversationTask(result.task.id) } catch (error) { setFormError(error instanceof Error ? error.message : 'Request queued, but the run could not start.') }
@@ -340,17 +345,19 @@ export default function ConversationDetailPage() {
               id="conversation-composer"
               value={content}
               onChange={(event) => setContent(event.target.value)}
+              maxLength={MAX_COMPOSER_CHARS}
               placeholder="Add another request for this conversation. One active request at a time."
             />
           </div>
+          <ComposerAssist state={assist} />
           {formError ? (
             <Notice tone="danger" title="Message not submitted">
               <p>{formError}</p>
             </Notice>
           ) : null}
           <div className="form-actions">
-            <button type="submit" data-action="send" className="button secondary" disabled={submitting || !content.trim() || conversation.conversation.archived}>{submitting ? 'Sending…' : 'Send'}</button>
-            <button type="submit" data-action="run" className="button primary" disabled={submitting || !content.trim() || conversation.conversation.archived || conversation.messages.some((message) => message.task && ['queued', 'running', 'needs_approval'].includes(message.task.status))}>Run task</button>
+            <button type="submit" data-action="send" className="button secondary" disabled={submitting || assist.busy || !content.trim() || conversation.conversation.archived}>{submitting ? 'Sending…' : 'Send'}</button>
+            <button type="submit" data-action="run" className="button primary" disabled={submitting || assist.busy || !content.trim() || conversation.conversation.archived || conversation.messages.some((message) => message.task && ['queued', 'running', 'needs_approval'].includes(message.task.status))}>Run task</button>
           </div>
         </form>
       </section>

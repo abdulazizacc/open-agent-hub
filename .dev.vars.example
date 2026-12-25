@@ -21,6 +21,16 @@ HUB_PASSWORD_HASH=pbkdf2-sha256$100000$replace-with-generated-salt-and-hash
 # HUB_GITHUB_API_BASE_URL=https://api.github.com
 # HUB_GITHUB_WEB_BASE_URL=https://github.com
 
+# Optional Groq composer assistance for "Improve request" and microphone
+# dictation. Keep the API key as a secret (.dev.vars locally or
+# `wrangler secret put HUB_GROQ_API_KEY` remotely); never put it in VITE_*.
+# HUB_GROQ_API_KEY=gsk_replace-with-groq-api-key
+# Optional model overrides (defaults: llama-3.1-8b-instant and whisper-large-v3-turbo):
+# HUB_GROQ_TEXT_MODEL=llama-3.1-8b-instant
+# HUB_GROQ_TRANSCRIBE_MODEL=whisper-large-v3-turbo
+# Test override only; leave unset in production:
+# HUB_GROQ_API_BASE_URL=https://api.groq.com/openai/v1
+
 # Optional GitHub Actions execution provider. Set a long random secret here
 # locally (or `wrangler secret put HUB_EXECUTION_CALLBACK_SECRET` remotely) and
 # configure the same value as OPEN_AGENT_HUB_CALLBACK_SECRET in the hub

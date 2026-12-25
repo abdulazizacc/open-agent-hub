@@ -64,6 +64,7 @@ npx wrangler d1 create open-agent-hub
 # Paste the returned database_id into wrangler.jsonc
 npm run db:migrate:remote
 npx wrangler secret put HUB_PASSWORD_HASH      # paste single pbkdf2-sha256$... line
+npx wrangler secret put HUB_GROQ_API_KEY       # optional: composer Improve request + dictation
 npm run worker:deploy
 ```
 
@@ -80,6 +81,34 @@ Set the public Worker vars in `wrangler.jsonc` (and optional `HUB_SESSION_TTL_HO
 
 Local Worker preview: copy `.dev.vars.example` to `.dev.vars`, add `HUB_PASSWORD_HASH`, then run
 `npm run build`, `npm run db:migrate:local`, `npm run worker:dev`.
+
+## Composer assistance (optional Groq integration)
+
+The task composer and the conversation follow-up composer include two optional helpers backed by
+Groq. Both run only after you click their buttons and never create, start, or submit a task by
+themselves. The Groq key for these helpers is `HUB_GROQ_API_KEY`, separate from the Groq
+model-pool keys saved for coding tasks. Store it as a Worker secret (`npx wrangler secret put
+HUB_GROQ_API_KEY`), or in `.env` for the local Node server / `.dev.vars` for local Worker preview.
+It is read server-side only and is never exposed in `VITE_*`, browser responses, or logs.
+
+- **Improve request** asks Groq to fix grammar, clarity, and directness only when needed while
+  preserving the draft's exact meaning and adding no new requirements or details. Input and
+  output are capped at 4,000 characters and tokens are capped with `max_completion_tokens`. The
+  result is shown in an editable **Suggested wording** box; your original draft stays in the
+  composer until you choose **Use suggestion**, and **Discard** leaves it untouched.
+- **Microphone dictation** records up to 60 seconds in the browser using `MediaRecorder`, converts
+  the clip to base64, and sends it to a dedicated size-limited route (2 MB audio / 3 MB request
+  cap). The server forwards it once to Groq transcription (`whisper-large-v3-turbo` by default) and
+  returns only the transcript. The text is appended to the draft with spacing and stays editable.
+  Recordings are not stored or logged, and the blob is discarded after transcription. The UI
+  handles unsupported browsers, denied or missing microphones, unsupported audio formats, short or
+  oversized clips, and Groq/network failures; the draft is never modified on failure.
+
+Both routes require the owner session plus `X-CSRF-Token` and `Origin` checks, enforce 20 requests
+per minute per client, use request timeouts, and map Groq `429` responses with `Retry-After` and
+configuration/key errors into clear messages. Optional model overrides: `HUB_GROQ_TEXT_MODEL`
+(default `llama-3.1-8b-instant`) and `HUB_GROQ_TRANSCRIBE_MODEL` (default `whisper-large-v3-turbo`).
+`HUB_GROQ_API_BASE_URL` exists for automated tests only and should stay unset in production.
 
 Check the deployment with `GET /api/health` (`200 {"status":"ok"}`), sign-in/logout, CSRF/Origin
 rejections, and the SPA deep links. Back up D1 outside Git:
@@ -205,8 +234,9 @@ the existing Secrets permission for provider keys.
 
 - HTTPS is required in production; put Cloudflare Access (or another access proxy) in front of the
   Worker if the deployment should not be reachable by URL alone.
-- Passwords, password hashes, session tokens, cookies, provider API keys, and callback
-  secrets never appear in owner-facing responses, logs, workflow inputs, or stored database rows.
+- Passwords, password hashes, session tokens, cookies, provider API keys, `HUB_GROQ_API_KEY`, and
+  callback secrets never appear in owner-facing responses, logs, workflow inputs, or stored
+  database rows. Composer recordings are forwarded once to Groq and are never stored or logged.
   The runner token endpoint returns a short-lived scoped GitHub token only to the authenticated
   central workflow. The hub stores
   only credential metadata and masked key hints in D1; raw provider keys are written write-only to
@@ -234,6 +264,9 @@ the existing Secrets permission for provider keys.
 | `HUB_EXECUTION_CALLBACK_SECRET` | **Secret.** Authenticates GitHub Actions callbacks. |
 | `HUB_EXECUTION_RUNNER_SECRET` | **Secret.** Authenticates central runner context and token requests. |
 | `HUB_RUNNER_REPOSITORY`, `HUB_RUNNER_REF` | Central workflow repository and branch. |
+| `HUB_GROQ_API_KEY` | **Secret, optional.** Server-side Groq key for composer "Improve request" and microphone dictation; separate from model-pool keys. |
+| `HUB_GROQ_TEXT_MODEL`, `HUB_GROQ_TRANSCRIBE_MODEL` | Optional Groq model overrides (defaults `llama-3.1-8b-instant`, `whisper-large-v3-turbo`). |
+| `HUB_GROQ_API_BASE_URL` | Test-only override for the Groq API base URL; leave unset in production. |
 | `VITE_APP_NAME` | Public browser UI title. Never put secrets in `VITE_*`. |
 
 Model API keys are not Worker/Node env vars: they are saved from the hub UI and stored only as the
@@ -266,6 +299,8 @@ hub and asks for dynamic next attempts without needing manual edits or legacy
 | `POST/PATCH/DELETE /api/github/model-pool/models[/:id]` | Add, update, enable/disable, or delete model entries. |
 | `PUT /api/github/model-pool/routing` | Save bounded retry, timeout, and cross-tag fallback settings. |
 | `POST /api/github/model-pool/test` | Test a provider key/model connection with configuration vs temporary failure classification. |
+| `POST /api/groq/improve` | Authenticated wording polish (`{ text }`); returns an editable `{ suggestion }` without changing drafts or creating tasks. |
+| `POST /api/groq/transcribe` | Authenticated short-clip dictation (`{ audio, mimeType }`, base64, 2 MB decoded cap); returns `{ transcript }` without storing audio. |
 | `POST /api/migration/import` | Confirmed import of legacy browser `localStorage` data. |
 
 ## Verification

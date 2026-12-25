@@ -37,6 +37,13 @@ import {
   startMockModelCatalogServer,
   startWorkerServer,
 } from './worker-helpers.mjs'
+import {
+  MOCK_GROQ_KEY,
+  SAMPLE_AUDIO,
+  SAMPLE_AUDIO_BASE64,
+  sendMockGroqJson,
+  startMockGroqServer,
+} from './groq-helpers.mjs'
 
 const WORKER_PASSWORD_FIXTURE = 'fixture password that must not appear in a hash'
 
@@ -86,6 +93,147 @@ test('Worker creates conversation requests atomically and rejects concurrent sub
     assert.equal(detail.body.messages[0].task.status, 'queued')
   } finally {
     await server.close()
+  }
+})
+
+test('Worker proxies Groq composer assistance with auth, validation, and safe error mapping', async () => {
+  let mode = 'success'
+  const mockServer = await startMockGroqServer((request, res) => {
+    if (mode === 'rate-limit') {
+      sendMockGroqJson(
+        res,
+        429,
+        { error: { message: 'rate limited' } },
+        { 'Retry-After': '8' },
+      )
+      return
+    }
+    if (mode === 'unauthorized') {
+      sendMockGroqJson(res, 401, {
+        error: { message: `invalid api key ${MOCK_GROQ_KEY}` },
+      })
+      return
+    }
+    if (request.url === '/chat/completions') {
+      sendMockGroqJson(res, 200, {
+        choices: [{ message: { content: 'Please rename the title.' } }],
+      })
+      return
+    }
+    if (request.url === '/audio/transcriptions') {
+      sendMockGroqJson(res, 200, { text: 'Rename the title.' })
+      return
+    }
+    sendMockGroqJson(res, 404, { error: { message: 'Not found' } })
+  })
+  let server
+  try {
+    server = await startWorkerServer({
+      vars: {
+        HUB_GROQ_API_KEY: MOCK_GROQ_KEY,
+        HUB_GROQ_API_BASE_URL: mockServer.baseUrl,
+      },
+    })
+    const anonymous = createClient(server.baseUrl)
+    const unauthenticated = await anonymous.request('/api/groq/improve', {
+      method: 'POST',
+      body: { text: 'Rename the title.' },
+    })
+    assert.equal(unauthenticated.status, 401)
+    assert.equal(unauthenticated.body.error.code, 'authentication_required')
+
+    const client = await signedInClient(server)
+    const missingCsrf = await client.request('/api/groq/improve', {
+      method: 'POST',
+      body: { text: 'Rename the title.' },
+      csrf: false,
+    })
+    assert.equal(missingCsrf.status, 403)
+    assert.equal(missingCsrf.body.error.code, 'csrf_failed')
+
+    const wrongOrigin = await client.request('/api/groq/improve', {
+      method: 'POST',
+      body: { text: 'Rename the title.' },
+      origin: 'https://attacker.example',
+    })
+    assert.equal(wrongOrigin.status, 403)
+    assert.equal(wrongOrigin.body.error.code, 'origin_rejected')
+
+    const tooLong = await client.request('/api/groq/improve', {
+      method: 'POST',
+      body: { text: 'x'.repeat(4001) },
+    })
+    assert.equal(tooLong.status, 422)
+    assert.equal(tooLong.body.error.code, 'validation_failed')
+
+    const improve = await client.request('/api/groq/improve', {
+      method: 'POST',
+      body: { text: 'rename title' },
+    })
+    assert.equal(improve.status, 200, JSON.stringify(improve.body))
+    assert.deepEqual(improve.body, { suggestion: 'Please rename the title.' })
+    assert.equal(improve.text.includes(MOCK_GROQ_KEY), false)
+
+    const badFormat = await client.request('/api/groq/transcribe', {
+      method: 'POST',
+      body: { audio: SAMPLE_AUDIO_BASE64, mimeType: 'video/mp4' },
+    })
+    assert.equal(badFormat.status, 422)
+    assert.equal(badFormat.body.error.code, 'validation_failed')
+
+    const transcribe = await client.request('/api/groq/transcribe', {
+      method: 'POST',
+      body: { audio: SAMPLE_AUDIO_BASE64, mimeType: 'audio/webm;codecs=opus' },
+    })
+    assert.equal(transcribe.status, 200, JSON.stringify(transcribe.body))
+    assert.deepEqual(transcribe.body, { transcript: 'Rename the title.' })
+    assert.equal(transcribe.text.includes(MOCK_GROQ_KEY), false)
+
+    assert.equal(mockServer.requests.length, 2)
+    const improveRequest = mockServer.requests[0]
+    assert.equal(improveRequest.url, '/chat/completions')
+    assert.equal(improveRequest.headers.authorization, `Bearer ${MOCK_GROQ_KEY}`)
+    const improvePayload = JSON.parse(improveRequest.text)
+    assert.equal(improvePayload.model, 'llama-3.1-8b-instant')
+    assert.equal(improvePayload.messages[1].content, 'rename title')
+    assert.ok(improvePayload.max_completion_tokens > 0)
+
+    const transcribeRequest = mockServer.requests[1]
+    assert.equal(transcribeRequest.url, '/audio/transcriptions')
+    assert.equal(transcribeRequest.headers.authorization, `Bearer ${MOCK_GROQ_KEY}`)
+    assert.match(transcribeRequest.headers['content-type'], /^multipart\/form-data; boundary=/)
+    assert.equal(transcribeRequest.text.includes('filename="dictation.webm"'), true)
+    assert.equal(transcribeRequest.text.includes('whisper-large-v3-turbo'), true)
+    assert.equal(transcribeRequest.body.includes(SAMPLE_AUDIO), true)
+
+    const tasks = await client.request('/api/tasks')
+    assert.deepEqual(tasks.body, { tasks: [] })
+
+    mode = 'rate-limit'
+    const upstreamLimited = await client.request('/api/groq/improve', {
+      method: 'POST',
+      body: { text: 'rename title' },
+    })
+    assert.equal(upstreamLimited.status, 429)
+    assert.equal(upstreamLimited.body.error.code, 'groq_rate_limited')
+    assert.equal(upstreamLimited.headers.get('retry-after'), '8')
+    assert.equal(upstreamLimited.text.includes(MOCK_GROQ_KEY), false)
+
+    mode = 'unauthorized'
+    const upstreamAuth = await client.request('/api/groq/transcribe', {
+      method: 'POST',
+      body: { audio: SAMPLE_AUDIO_BASE64, mimeType: 'audio/webm' },
+    })
+    assert.equal(upstreamAuth.status, 502)
+    assert.equal(upstreamAuth.body.error.code, 'groq_auth_failed')
+    assert.equal(upstreamAuth.text.includes(MOCK_GROQ_KEY), false)
+
+    const combinedLogs = server.logs.join('')
+    assert.equal(combinedLogs.includes(MOCK_GROQ_KEY), false)
+    assert.equal(combinedLogs.includes(SAMPLE_AUDIO_BASE64), false)
+  } finally {
+    if (server) await server.close()
+    await mockServer.close()
   }
 })
 
@@ -1255,6 +1403,7 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
   } finally {
     if (server) await server.close()
     await mockServer.close()
+    await modelCatalogServer.close()
   }
 })
 

@@ -2379,6 +2379,108 @@ h3 {
   margin: 0;
 }
 
+.composer-assist {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.composer-assist-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.composer-assist-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 36px;
+  padding: 0.35rem 0.65rem;
+  border-radius: 10px;
+  font-size: 0.82rem;
+}
+
+.composer-assist-button.is-recording {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.composer-assist-status {
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.composer-assist-suggestion {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.7rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--surface-muted);
+}
+
+.composer-assist-suggestion textarea {
+  width: 100%;
+  min-height: 76px;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.composer-assist-suggestion-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.composer-assist-suggestion-actions .hint {
+  flex: 1 1 220px;
+  margin: 0;
+  font-size: 0.78rem;
+}
+
+.composer-assist-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--danger-border);
+  border-radius: 10px;
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 0.85rem;
+}
+
+.composer-assist-error p {
+  margin: 0;
+}
+
+.composer-assist-error .hint {
+  margin-top: 0.15rem;
+  color: inherit;
+  font-size: 0.76rem;
+  opacity: 0.85;
+}
+
+.composer-assist-dismiss {
+  min-height: 30px;
+  padding: 0.2rem 0.5rem;
+  font-size: 0.78rem;
+}
+
 .composer-dock {
   position: sticky;
   bottom: 0;

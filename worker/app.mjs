@@ -117,10 +117,19 @@ import {
   saveCredentialSecretToProjects,
   syncModelPoolCatalogAfterCredentialSave,
 } from '../server/model-pool.mjs'
+import {
+  GroqServiceError,
+  improveRequest,
+  MAX_IMPROVE_BODY_BYTES,
+  MAX_TRANSCRIBE_BODY_BYTES,
+  resolveGroqConfig,
+  transcribeAudio,
+} from '../server/groq.mjs'
 
 const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const DEFAULT_LOGIN_RATE_LIMIT = { windowMs: 15 * 60 * 1000, max: 8 }
 const DEFAULT_TASK_RATE_LIMIT = { windowMs: 60 * 1000, max: 30 }
+const DEFAULT_GROQ_RATE_LIMIT = { windowMs: 60 * 1000, max: 20 }
 const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024
 const GITHUB_STATE_TTL_MS = 10 * 60 * 1000
 const MAX_GITHUB_REPO_SELECTION = 50
@@ -278,6 +287,7 @@ function resolveConfig(env, options) {
     maxBodyBytes: options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES,
     loginRateLimit: { ...DEFAULT_LOGIN_RATE_LIMIT, ...(options.loginRateLimit ?? {}) },
     taskRateLimit: { ...DEFAULT_TASK_RATE_LIMIT, ...(options.taskRateLimit ?? {}) },
+    groqRateLimit: { ...DEFAULT_GROQ_RATE_LIMIT, ...(options.groqRateLimit ?? {}) },
     logger: options.logger ?? console,
     githubProvider,
     modelFetch: options.modelFetch ?? (typeof fetch === 'function' ? fetch.bind(globalThis) : null),
@@ -301,6 +311,18 @@ function resolveConfig(env, options) {
       runnerRepository: options.runnerRepository ?? env.HUB_RUNNER_REPOSITORY,
       runnerRef: options.runnerRef ?? env.HUB_RUNNER_REF,
     }) : null),
+    groq: resolveGroqConfig(
+      {
+        apiKey: options.groqApiKey,
+        baseUrl: options.groqBaseUrl,
+        textModel: options.groqTextModel,
+        transcribeModel: options.groqTranscribeModel,
+        fetchImpl: options.groqFetch,
+        improveTimeoutMs: options.groqImproveTimeoutMs,
+        transcribeTimeoutMs: options.groqTranscribeTimeoutMs,
+      },
+      env,
+    ),
   }
 }
 
@@ -590,6 +612,19 @@ function throwGitHubError(error, config) {
 function runnerErrorToHttpError(error) {
   if (error instanceof ExecutionRunnerError) {
     return new HttpError(error.status, error.code, error.message)
+  }
+  throw error
+}
+
+function groqErrorToHttpError(error) {
+  if (error instanceof GroqServiceError) {
+    return new HttpError(
+      error.status,
+      error.code,
+      error.message,
+      error.fields,
+      error.headers,
+    )
   }
   throw error
 }
@@ -1813,6 +1848,22 @@ async function handleApi(request, url, method, config) {
     }
     throw methodNotAllowed(['GET', 'POST'])
   }
+  if (pathname === '/api/groq/improve' || pathname === '/api/groq/transcribe') {
+    if (method !== 'POST') throw methodNotAllowed(['POST'])
+    await enforceRateLimit(request, db, 'groq', config.groqRateLimit, now)
+    assertJsonContentType(request)
+    try {
+      if (pathname === '/api/groq/improve') {
+        const body = await readJsonBody(request, MAX_IMPROVE_BODY_BYTES)
+        return jsonResponse(200, await improveRequest(config.groq, body))
+      }
+      const body = await readJsonBody(request, MAX_TRANSCRIBE_BODY_BYTES)
+      return jsonResponse(200, await transcribeAudio(config.groq, body))
+    } catch (error) {
+      throw groqErrorToHttpError(error)
+    }
+  }
+
   if (pathname === '/api/migration/import') {
     if (method !== 'POST') throw methodNotAllowed(['POST'])
     assertJsonContentType(request)
