@@ -9,6 +9,13 @@ const workflow = readFileSync(new URL('../.github/workflows/open-agent-hub.yml',
 const commitStep = workflow.slice(workflow.indexOf('      - name: Commit and push changes'), workflow.indexOf('      - name: Create pull request'))
 const checkpointStep = workflow.slice(workflow.indexOf('      - name: Checkpoint task branch'), workflow.indexOf('      - name: Run checks'))
 
+test('runner context accepts the repository returned by the hub', () => {
+  const contextStep = workflow.slice(workflow.indexOf('      - name: Fetch execution context'), workflow.indexOf('      - name: Checkout target repository'))
+  assert.match(contextStep, /if \(!isValidRepository\(context\.targetRepository\)\)/)
+  assert.match(contextStep, /writeState\('target-repository\.txt', context\.targetRepository\)/)
+  assert.doesNotMatch(contextStep, /const targetRepo = process\.env\.TARGET_REPO/)
+})
+
 test('clean task branch with an existing commit continues to push and PR', () => {
   const dir = mkdtempSync(join(tmpdir(), 'hub-push-'))
   const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim()

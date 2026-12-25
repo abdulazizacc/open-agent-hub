@@ -211,15 +211,13 @@ jobs:
             if (!isRecord(context)) fail('The execution context response is invalid.')
             const taskId = process.env.TASK_ID || ''
             const runId = process.env.RUN_ID || ''
-            const targetRepo = process.env.TARGET_REPO || ''
             if (!ID_PATTERN.test(taskId)) fail('The task id is invalid.')
             if (!ID_PATTERN.test(runId)) fail('The run id is invalid.')
-            if (!isValidRepository(targetRepo)) fail('The target repository is invalid.')
             if (context.taskId !== taskId || context.runId !== runId) {
               fail('The execution context identifiers do not match this run.')
             }
-            if (context.targetRepository !== targetRepo || !isValidRepository(context.targetRepository)) {
-              fail('The execution context target repository does not match this run.')
+            if (!isValidRepository(context.targetRepository)) {
+              fail('The execution context target repository is invalid.')
             }
             if (typeof context.prompt !== 'string' || context.prompt.length > 4000) {
               fail('The task prompt is invalid.')
