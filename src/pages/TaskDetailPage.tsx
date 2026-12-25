@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
+import { ExpandableText } from '../components/ExpandableText'
 import { ChevronDownIcon, ExternalLinkIcon } from '../components/Icons'
 import { EmptyState, Notice } from '../components/StateViews'
 import { StatusBadge } from '../components/StatusBadge'
@@ -303,7 +304,7 @@ export default function TaskDetailPage() {
               <time dateTime={task.createdAt}>{formatDateTime(task.createdAt)}</time>
             </div>
             <div className="message-bubble user-bubble">
-              <p className="prompt-text">{task.prompt}</p>
+              <ExpandableText text={task.prompt} className="prompt-text" />
             </div>
           </div>
         </article>
@@ -321,7 +322,7 @@ export default function TaskDetailPage() {
             <div className="message-bubble agent-bubble">
               {task.status === 'failed' ? (
                 <Notice tone="danger" title="Run failed">
-                  <p>{task.errorMessage || 'The run stopped before producing a pull request.'}</p>
+                  <ExpandableText text={task.errorMessage || 'The run stopped before producing a pull request.'} previewLength={160} />
                 </Notice>
               ) : null}
 

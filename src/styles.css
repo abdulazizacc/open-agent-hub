@@ -1036,6 +1036,35 @@ h3 {
   overflow-wrap: anywhere;
 }
 
+.expandable-text {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.expandable-text-toggle {
+  display: inline-flex;
+  min-height: 36px;
+  align-items: center;
+  margin-top: 0.25rem;
+  padding: 0.25rem 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font-size: 0.85rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.expandable-text-toggle:hover {
+  text-decoration: underline;
+}
+
+.expandable-text-toggle:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
 .timeline {
   display: flex;
   flex-direction: column;

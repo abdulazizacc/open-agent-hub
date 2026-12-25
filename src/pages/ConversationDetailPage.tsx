@@ -9,6 +9,7 @@ import {
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { ApiError, api } from '../api/client'
 import { ComposerAssist } from '../components/ComposerAssist'
+import { ExpandableText } from '../components/ExpandableText'
 import { ChevronDownIcon, ExternalLinkIcon, SendIcon } from '../components/Icons'
 import { StatusBadge } from '../components/StatusBadge'
 import { EmptyState, Notice, PageLoading } from '../components/StateViews'
@@ -100,15 +101,13 @@ function ResultStats({ task }: { task: Task }) {
 function TaskDetailsPanel({
   task,
   run,
-  defaultOpen = false,
   showProgress = false,
 }: {
   task: Task
   run?: ExecutionRunSummary | null
-  defaultOpen?: boolean
   showProgress?: boolean
 }) {
-  const [open, setOpen] = useState(defaultOpen)
+  const [open, setOpen] = useState(false)
   const runUrl = task.runUrl ?? run?.runUrl ?? undefined
   const pullRequest = task.pullRequest ?? run?.pullRequest
 
@@ -326,13 +325,13 @@ function AgentTaskCard({
             <StatusBadge status={task.status} />
           </div>
 
-          {summary ? <p className="message-text task-agent-summary">{summary}</p> : null}
+          {summary ? <ExpandableText text={summary} className="message-text task-agent-summary" /> : null}
 
           {task.status === 'queued' ? (
             <div className="agent-state task-state-copy">
               {startError ? (
                 <Notice tone="danger" title="Could not start the request">
-                  <p>{startError}</p>
+                  <ExpandableText text={startError} previewLength={160} />
                 </Notice>
               ) : null}
               <p className="muted">
@@ -391,7 +390,7 @@ function AgentTaskCard({
           {task.status === 'failed' ? (
             <>
               <Notice tone="danger" title="Run error">
-                <p>{task.errorMessage || meta.description}</p>
+                <ExpandableText text={task.errorMessage || meta.description} previewLength={160} />
               </Notice>
               <ResultStats task={task} />
             </>
@@ -444,7 +443,6 @@ function AgentTaskCard({
           <TaskDetailsPanel
             task={task}
             run={run}
-            defaultOpen={task.status === 'failed'}
             showProgress={!active}
           />
 
@@ -472,7 +470,7 @@ function SimpleAgentMessage({ message }: { message: ConversationMessage }) {
           <time dateTime={message.createdAt}>{formatDateTime(message.createdAt)}</time>
         </div>
         <div className="message-bubble agent-bubble">
-          <p className="message-text">{message.content}</p>
+          <ExpandableText text={message.content} className="message-text" />
           {message.run?.runUrl || message.run?.pullRequest ? (
             <div className="task-card-links">
               {message.run.runUrl ? (
@@ -1208,7 +1206,7 @@ export default function ConversationDetailPage() {
                               </time>
                             </div>
                             <div className="message-bubble user-bubble">
-                              <p className="message-text">{message.content}</p>
+                              <ExpandableText text={message.content} className="message-text" />
                             </div>
                           </div>
                         </article>
