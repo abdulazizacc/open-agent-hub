@@ -174,7 +174,6 @@ jobs:
             gemini: /^(google|gemini)\//,
             nvidia: /^nvidia\//,
           }
-          const MAX_TOTAL_ATTEMPT_SECONDS = 8400
           const isValidRepository = (value) => {
             if (typeof value !== 'string' || !REPOSITORY_PATTERN.test(value)) return false
             const parts = value.split('/')
@@ -616,7 +615,7 @@ jobs:
               const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), 8000)
               const response = await fetch(urls[m.provider], { headers: { Accept: 'application/json', ...(apiKey ? (m.provider === 'gemini' ? { 'x-goog-api-key': apiKey } : { Authorization: `Bearer ${apiKey}` }) : {}) }, signal: controller.signal }); clearTimeout(timer)
               if (response.status === 429) result.status = 'rate_limited'
-              else if (response.ok) { const body = await response.json(); const entries = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : null; if (entries && !body?.nextPageToken && !body?.has_more) { result.status = 'ok'; result.complete = true; result.modelIds = entries.map((x) => `${m.provider === 'gemini' ? 'google' : m.provider}/${String(x.id || x.name || '').replace(/^models\//, '')}`).filter((id) => plannedIds.has(id)) } else result.status = 'incomplete' }
+              else if (response.ok) { const body = await response.json(); const entries = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : null; if (entries && !body?.nextPageToken && !body?.has_more) { result.status = 'ok'; result.complete = true; result.modelIds = entries.flatMap((x) => { const id = String(x.id || x.name || '').replace(/^models\//, ''); return m.provider === 'gemini' ? [`google/${id}`, `gemini/${id}`] : [`${m.provider}/${id}`] }).filter((id) => plannedIds.has(id)) } else result.status = 'incomplete' }
               else result.status = 'incomplete'
             } catch {}
             results.push(result)
@@ -722,12 +721,15 @@ jobs:
             !/^[0-9a-f]{40,64}$/i.test(baseSha)
           ) {
             try {
-              fs.writeFileSync(path.join(stateDir, 'agent-error'), 'The agent task state is invalid.', {
+              const message = plan && Array.isArray(plan.attempts) && plan.attempts.length === 0
+                ? 'Catalog preflight removed every configured model. Refresh the model catalog or enable another model.'
+                : 'The agent task state is invalid.'
+              fs.writeFileSync(path.join(stateDir, 'agent-error'), message, {
                 mode: 0o600,
               })
               fs.chmodSync(path.join(stateDir, 'agent-error'), 0o600)
             } catch {}
-            consoleError('The agent task state is invalid.')
+            consoleError('The agent task state is invalid or no catalog model remains.')
             process.exit(1)
           }
           const timeoutMs = plan.timeoutSeconds * 1000
@@ -1177,6 +1179,9 @@ jobs:
                 fs.writeFileSync(path.join(stateDir, 'agent-selected-model'), attempt.modelId, {
                   mode: 0o600,
                 })
+                fs.writeFileSync(path.join(stateDir, 'agent-selected-attempt.json'), JSON.stringify(attempt), {
+                  mode: 0o600,
+                })
                 fs.chmodSync(path.join(stateDir, 'agent-selected-model'), 0o600)
                 console.log(
                   `::notice title=Open Agent Hub model selected::${attempt.modelId} succeeded on attempt ${attempts.length} of ${maxAttempts}.`,
@@ -1323,21 +1328,30 @@ jobs:
           OPEN_AGENT_HUB_NVIDIA_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_NVIDIA_API_KEY_2 }}
           OPEN_AGENT_HUB_NVIDIA_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_NVIDIA_API_KEY_3 }}
         run: |
+          umask 077
+          trap 'rm -f /tmp/open-agent-hub-review.mjs' EXIT
           cat > /tmp/open-agent-hub-review.mjs <<'NODE'
           import { readFileSync, writeFileSync } from 'node:fs'
           import { execFileSync, spawn } from 'node:child_process'
           import { join } from 'node:path'
           
           const state = process.env.STATE_DIR
+          const providerKeys = Object.entries(process.env)
+            .filter(([name, value]) => name.startsWith('OPEN_AGENT_HUB_') && name.includes('_API_KEY_') && value)
+            .map(([, value]) => value)
+          const redact = (value) => providerKeys.reduce(
+            (text, key) => text.split(key).join('[REDACTED]'),
+            String(value),
+          )
           const fail = (message) => {
-            writeFileSync(join(state, 'review-error'), message.slice(0, 2000))
-            console.error(message)
+            const safeMessage = redact(message).slice(0, 2000)
+            writeFileSync(join(state, 'review-error'), safeMessage)
+            console.error(safeMessage)
             process.exit(1)
           }
           
           try {
-            const plan = JSON.parse(readFileSync(join(state, 'model-plan.json'), 'utf8'))
-            const attempt = plan.attempts[0]
+            const attempt = JSON.parse(readFileSync(join(state, 'agent-selected-attempt.json'), 'utf8'))
             if (!attempt) fail('No model is available for code review.')
             const keyNames = {
               opencode: ['OPENCODE_API_KEY'], openrouter: ['OPENROUTER_API_KEY'],
@@ -1347,7 +1361,8 @@ jobs:
             const key = process.env[`OPEN_AGENT_HUB_${attempt.provider.toUpperCase()}_API_KEY_${attempt.slot}`]
             if (!key || !keyNames[attempt.provider]) fail('The review model credential is unavailable.')
             const base = readFileSync(join(state, 'base-sha'), 'utf8').trim()
-            const untracked = execFileSync('git', ['ls-files', '--others', '--exclude-standard'], { encoding: 'utf8' }).trim().split('\n').filter(name => name && name !== '.open-agent-hub-result.json')
+            const generated = /^(?:dist|build|coverage|playwright-report|test-results|\.wrangler)(\/|$)|(^|\/)(?:\.dart_tool|\.flutter-plugins(?:-dependencies)?|\.gradle|Pods|DerivedData|\.symlinks)(\/|$)|(^|\/)(?:android|ios)\/(?:[^/]+\/)*build(\/|$)|\.(?:apk|aab|ipa)$/i
+            const untracked = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], { encoding: 'utf8' }).split('\0').filter(name => name && name !== '.open-agent-hub-result.json' && !generated.test(name))
             if (untracked.length) execFileSync('git', ['add', '-N', '--', ...untracked])
             const diff = execFileSync('git', ['diff', '--no-ext-diff', base], { encoding: 'utf8', maxBuffer: 2_000_000 })
             if (diff.length > 120_000) fail('The diff is too large for model review.')
@@ -1361,16 +1376,27 @@ jobs:
               `Diff against base commit:\n${diff}`,
             ].join('\n\n')
             const env = { ...process.env }
+            for (const name of Object.keys(env)) {
+              if (name.startsWith('OPEN_AGENT_HUB_') || ['STATE_DIR', 'RUNNER_SECRET', 'CALLBACK_SECRET', 'CF_ACCESS_CLIENT_ID', 'CF_ACCESS_CLIENT_SECRET', 'GITHUB_TOKEN', 'GH_TOKEN', 'NODE_OPTIONS', 'BASH_ENV', 'GIT_ASKPASS', 'SSH_ASKPASS'].includes(name)) delete env[name]
+            }
             for (const name of keyNames[attempt.provider]) env[name] = key
-            const child = spawn('opencode', ['run', '--standalone', '--auto', '--model', attempt.modelId, '--', prompt], { env, stdio: ['ignore', 'pipe', 'pipe'] })
+            const child = spawn('opencode', ['run', '--standalone', '--auto', '--model', attempt.modelId, '--', prompt], { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+            let stopping = false
+            const stopChild = () => {
+              if (!child.pid || stopping) return
+              stopping = true
+              try { process.kill(-child.pid, 'SIGTERM') } catch {}
+              const forceKill = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL') } catch {} }, 5000)
+              forceKill.unref()
+            }
             let output = ''
-            for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk.toString(); if (output.length > 100_000) child.kill() })
-            const timer = setTimeout(() => child.kill(), 600_000)
+            for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk.toString(); if (output.length > 100_000) stopChild() })
+            const timer = setTimeout(stopChild, 600_000)
             child.on('close', code => {
               clearTimeout(timer)
               const verdicts = [...output.matchAll(/REVIEW_VERDICT:\s*(PASS|FAIL)/g)]
               const verdict = verdicts.at(-1)?.[1]
-              writeFileSync(join(state, 'review-result'), output.slice(-4000))
+              writeFileSync(join(state, 'review-result'), redact(output.slice(-4000)))
               if (code !== 0 || verdict !== 'PASS') fail(`Code review ${verdict === 'FAIL' ? 'failed' : 'did not return a valid pass verdict'}. ${output.slice(-1200)}`)
               console.log('Independent model review passed.')
             })
@@ -1482,6 +1508,21 @@ jobs:
           if (!isValidRepository(targetRepo)) fail('The target repository is invalid.')
           if (!isValidBranch(taskBranch)) fail('The task branch name is invalid.')
           NODE
+          # Agent attempts and project checks can leave generated files behind.
+          # Remove only untracked output; tracked generated files still fail validation.
+          node <<'NODE'
+          const fs = require('node:fs')
+          const { execFileSync } = require('node:child_process')
+          const generated = /^(?:dist|build|coverage|playwright-report|test-results|\.wrangler)(\/|$)|(^|\/)(?:\.dart_tool|\.flutter-plugins(?:-dependencies)?|\.gradle|Pods|DerivedData|\.symlinks)(\/|$)|(^|\/)(?:android|ios)\/(?:[^/]+\/)*build(\/|$)|\.(?:apk|aab|ipa)$/i
+          const untracked = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], { encoding: 'utf8' })
+          let removed = 0
+          for (const name of untracked.split('\0').filter(Boolean)) {
+            if (!generated.test(name.replaceAll('\\', '/'))) continue
+            fs.rmSync(name, { force: true })
+            removed++
+          }
+          if (removed) console.log(`Removed ${removed} untracked generated files before committing.`)
+          NODE
           if git diff --quiet && git diff --cached --quiet && [ -z "$(git ls-files --others --exclude-standard)" ]; then
             echo "No changes to commit."
             printf '%s' "false" > "$STATE_DIR/branch-pushed"
@@ -1494,18 +1535,24 @@ jobs:
           const fs = require('node:fs')
           const { execFileSync } = require('node:child_process')
           const changed = execFileSync('git', ['status', '--porcelain', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean)
-          const forbidden = /(^|\/)(?:\.env(?:\..*)?|\.dev\.vars(?:\..*)?|\.wrangler|data|backups|dist|build|coverage|playwright-report|test-results|\.dart_tool|\.gradle|Pods|DerivedData|\.symlinks)(\/|$)|\.(?:apk|aab|ipa)$/i
+          const forbidden = /^(?:data|backups|dist|build|coverage|playwright-report|test-results|\.wrangler)(\/|$)|(^|\/)(?:\.env(?:\..*)?|\.dev\.vars(?:\..*)?|\.dart_tool|\.flutter-plugins(?:-dependencies)?|\.gradle|Pods|DerivedData|\.symlinks)(\/|$)|(^|\/)(?:android|ios)\/(?:[^/]+\/)*build(\/|$)|\.(?:apk|aab|ipa)$/i
           const essential = /(^|\/)(?:AndroidManifest\.xml|MainActivity\.(?:kt|java)|settings\.gradle(?:\.kts)?|build\.gradle(?:\.kts)?|pubspec\.yaml|package\.json|AGENTS\.md)$/i
-          for (const record of changed) {
+          for (let index = 0; index < changed.length; index++) {
+            const record = changed[index]
             const status = record.slice(0, 2)
             const name = record.slice(3)
             if (forbidden.test(name)) throw new Error(`Generated or private file in changes: ${name}`)
             if (status.includes('D') && essential.test(name)) throw new Error(`Essential project file deleted: ${name}`)
+            if (status.includes('R') || status.includes('C')) {
+              const previousName = changed[++index]
+              if (previousName && forbidden.test(previousName)) throw new Error(`Generated or private file in changes: ${previousName}`)
+              if (status.includes('R') && previousName && essential.test(previousName)) throw new Error(`Essential project file renamed: ${previousName}`)
+            }
           }
           let metadata
           try { metadata = JSON.parse(fs.readFileSync('.open-agent-hub-result.json', 'utf8')) } catch { metadata = null }
           const valid = value => typeof value === 'string' && value.length > 0 && value.length <= 120 && !/[\r\n\x00-\x1f]/.test(value)
-          if (!metadata || !valid(metadata.commitSubject) || !/^(feat|fix|docs|chore|refactor|test|build|ci|perf): .+/.test(metadata.commitSubject) || typeof metadata.prTitle !== 'string' || typeof metadata.prBody !== 'string') {
+          if (!metadata || !valid(metadata.commitSubject) || !/^(feat|fix|docs|chore|refactor|test|build|ci|perf): .+/.test(metadata.commitSubject) || !valid(metadata.prTitle) || typeof metadata.prBody !== 'string' || metadata.prBody.length > 10000 || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(metadata.prBody)) {
             metadata = {
               commitSubject: 'chore: preserve incomplete conversation work',
               prTitle: 'Preserve incomplete conversation work',
@@ -1513,10 +1560,16 @@ jobs:
             }
           }
           for (const [name, value] of Object.entries({ 'commit-subject.txt': metadata.commitSubject, 'pr-title.txt': metadata.prTitle, 'pr-body.txt': metadata.prBody })) fs.writeFileSync(`${process.env.STATE_DIR}/${name}`, value, { mode: 0o600 })
-          fs.rmSync('.open-agent-hub-result.json')
+          fs.rmSync('.open-agent-hub-result.json', { force: true })
           NODE
           git add -A
-          git diff --cached --check
+          if git diff --cached --quiet; then
+            printf '%s' "false" > "$STATE_DIR/branch-pushed"
+            printf '%s' "No source changes were produced." > "$STATE_DIR/commit-message"
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --cached --check || echo '::warning::The preserved changes contain whitespace errors.'
           COMMIT_MESSAGE=$(cat "$STATE_DIR/commit-subject.txt")
           git commit -m "$COMMIT_MESSAGE"
           printf '%s' "$COMMIT_MESSAGE" > "$STATE_DIR/commit-message"
@@ -1625,8 +1678,8 @@ jobs:
           rm -f "$PUSH_LOG"
           unset TARGET_TOKEN AUTH_B64
           printf '%s' "true" > "$STATE_DIR/branch-pushed"
-          printf '%s' "Pushed branch ${TASK_BRANCH}." > "$STATE_DIR/commit-message"
-          chmod 600 "$STATE_DIR/branch-pushed" "$STATE_DIR/commit-message" 2>/dev/null || true
+          printf '%s' "Pushed branch ${TASK_BRANCH}." > "$STATE_DIR/push-message"
+          chmod 600 "$STATE_DIR/branch-pushed" "$STATE_DIR/push-message" 2>/dev/null || true
           echo "pushed=true" >> "$GITHUB_OUTPUT"
 
       - name: Create pull request
@@ -2060,6 +2113,11 @@ jobs:
             })
           }
 
+          const reviewOutcome = process.env.REVIEW_OUTCOME
+          if (reviewOutcome === 'success') addLog('review', 'success', 'Model code review passed.')
+          else if (reviewOutcome === 'failure') addLog('review', 'error', `Model code review failed: ${readState('review-error') || 'No pass verdict was returned.'}`)
+          else addLog('review', 'info', 'Model code review did not run.')
+
           const commitOutcome = process.env.COMMIT_OUTCOME
           if (commitOutcome === 'success') addLog('commit', 'success', 'Commit and push step succeeded.')
           else if (commitOutcome === 'failure') {
@@ -2074,6 +2132,8 @@ jobs:
 
           const commitMessage = readState('commit-message')
           if (commitMessage) addLog('commit_detail', 'info', commitMessage)
+          const pushMessage = readState('push-message')
+          if (pushMessage) addLog('push_detail', 'info', pushMessage)
 
           const prOutcome = process.env.PR_OUTCOME
           if (prOutcome === 'success') addLog('pr', 'success', 'Pull request created.')
@@ -2153,7 +2213,12 @@ jobs:
               for (const filePath of untracked.split(/\r?\n/)) {
                 if (filePath && !byPath.has(filePath)) byPath.set(filePath, 'added')
               }
-              for (const [filePath, change] of byPath) changedFiles.push({ path: filePath, change })
+              const generatedOrPrivate = /^(?:data|backups|dist|build|coverage|playwright-report|test-results|\.wrangler)(\/|$)|(^|\/)(?:\.env(?:\..*)?|\.dev\.vars(?:\..*)?|\.dart_tool|\.flutter-plugins(?:-dependencies)?|\.gradle|Pods|DerivedData|\.symlinks)(\/|$)|(^|\/)(?:android|ios)\/(?:[^/]+\/)*build(\/|$)|\.(?:apk|aab|ipa)$/i
+              for (const [filePath, change] of byPath) {
+                if (!generatedOrPrivate.test(filePath) && changedFiles.length < 250) {
+                  changedFiles.push({ path: filePath, change })
+                }
+              }
             }
           } catch {}
 
@@ -2208,6 +2273,10 @@ jobs:
             ...(pullRequest ? { pullRequest } : {}),
             ...(modelRouting ? { modelRouting } : {}),
             ...(error ? { error } : {}),
+          }
+          // A status callback must fit the Hub's request limit even after a noisy build.
+          while (Buffer.byteLength(JSON.stringify(body)) > 256 * 1024 && body.changedFiles.length) {
+            body.changedFiles.pop()
           }
           const bodyFile = path.join(stateDir, 'callback-body.json')
           fs.writeFileSync(bodyFile, JSON.stringify(body), { mode: 0o600 })
