@@ -243,11 +243,18 @@ function mapGroqHttpError(response) {
       { headers: retryAfter ? { 'Retry-After': String(retryAfter) } : undefined },
     )
   }
-  if (status === 401 || status === 403) {
+  if (status === 401) {
     return new GroqServiceError(
       502,
       'groq_auth_failed',
-      'Groq rejected the server API key. Check HUB_GROQ_API_KEY.',
+      'Groq did not accept the server API key (upstream 401). Check HUB_GROQ_API_KEY.',
+    )
+  }
+  if (status === 403) {
+    return new GroqServiceError(
+      502,
+      'groq_access_denied',
+      'Groq denied access (upstream 403). Check the key account and model permissions.',
     )
   }
   if (status === 413) {

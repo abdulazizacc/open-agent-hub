@@ -114,6 +114,12 @@ test('Worker proxies Groq composer assistance with auth, validation, and safe er
       })
       return
     }
+    if (mode === 'forbidden') {
+      sendMockGroqJson(res, 403, {
+        error: { message: `access denied ${MOCK_GROQ_KEY}` },
+      })
+      return
+    }
     if (request.url === '/chat/completions') {
       sendMockGroqJson(res, 200, {
         choices: [{ message: { content: 'Please rename the title.' } }],
@@ -227,6 +233,15 @@ test('Worker proxies Groq composer assistance with auth, validation, and safe er
     assert.equal(upstreamAuth.status, 502)
     assert.equal(upstreamAuth.body.error.code, 'groq_auth_failed')
     assert.equal(upstreamAuth.text.includes(MOCK_GROQ_KEY), false)
+
+    mode = 'forbidden'
+    const upstreamForbidden = await client.request('/api/groq/improve', {
+      method: 'POST',
+      body: { text: 'rename title' },
+    })
+    assert.equal(upstreamForbidden.status, 502)
+    assert.equal(upstreamForbidden.body.error.code, 'groq_access_denied')
+    assert.equal(upstreamForbidden.text.includes(MOCK_GROQ_KEY), false)
 
     const combinedLogs = server.logs.join('')
     assert.equal(combinedLogs.includes(MOCK_GROQ_KEY), false)

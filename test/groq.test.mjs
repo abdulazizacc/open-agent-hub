@@ -229,6 +229,10 @@ test('Groq improve maps upstream errors, timeouts, and rate limits without leaki
         sendMockGroqJson(res, 401, {
           error: { message: `invalid api key ${MOCK_GROQ_KEY}` },
         })
+      } else if (mode === 'forbidden') {
+        sendMockGroqJson(res, 403, {
+          error: { message: `access denied ${MOCK_GROQ_KEY}` },
+        })
       } else if (mode === 'rejected') {
         sendMockGroqJson(res, 400, { error: { message: 'bad request' } })
       } else if (mode === 'too-large') {
@@ -269,6 +273,13 @@ test('Groq improve maps upstream errors, timeouts, and rate limits without leaki
     assert.equal(response.status, 502)
     assert.equal(response.body.error.code, 'groq_auth_failed')
     assert.match(response.body.error.message, /HUB_GROQ_API_KEY/)
+    assert.match(response.body.error.message, /401/)
+
+    mode = 'forbidden'
+    response = await call()
+    assert.equal(response.status, 502)
+    assert.equal(response.body.error.code, 'groq_access_denied')
+    assert.match(response.body.error.message, /403/)
 
     mode = 'rejected'
     response = await call()
