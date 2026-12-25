@@ -107,7 +107,7 @@ It is read server-side only and is never exposed in `VITE_*`, browser responses,
 Both routes require the owner session plus `X-CSRF-Token` and `Origin` checks, enforce 20 requests
 per minute per client, use request timeouts, and map Groq `429` responses with `Retry-After` and
 configuration/key errors into clear messages. Optional model overrides: `HUB_GROQ_TEXT_MODEL`
-(default `llama-3.1-8b-instant`) and `HUB_GROQ_TRANSCRIBE_MODEL` (default `whisper-large-v3-turbo`).
+(default `openai/gpt-oss-20b`) and `HUB_GROQ_TRANSCRIBE_MODEL` (default `whisper-large-v3-turbo`).
 `HUB_GROQ_API_BASE_URL` exists for automated tests only and should stay unset in production.
 
 Check the deployment with `GET /api/health` (`200 {"status":"ok"}`), sign-in/logout, CSRF/Origin
@@ -265,7 +265,7 @@ the existing Secrets permission for provider keys.
 | `HUB_EXECUTION_RUNNER_SECRET` | **Secret.** Authenticates central runner context and token requests. |
 | `HUB_RUNNER_REPOSITORY`, `HUB_RUNNER_REF` | Central workflow repository and branch. |
 | `HUB_GROQ_API_KEY` | **Secret, optional.** Server-side Groq key for composer "Improve request" and microphone dictation; separate from model-pool keys. |
-| `HUB_GROQ_TEXT_MODEL`, `HUB_GROQ_TRANSCRIBE_MODEL` | Optional Groq model overrides (defaults `llama-3.1-8b-instant`, `whisper-large-v3-turbo`). |
+| `HUB_GROQ_TEXT_MODEL`, `HUB_GROQ_TRANSCRIBE_MODEL` | Optional Groq model overrides (defaults `openai/gpt-oss-20b`, `whisper-large-v3-turbo`). |
 | `HUB_GROQ_API_BASE_URL` | Test-only override for the Groq API base URL; leave unset in production. |
 | `VITE_APP_NAME` | Public browser UI title. Never put secrets in `VITE_*`. |
 

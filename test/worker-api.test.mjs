@@ -194,7 +194,7 @@ test('Worker proxies Groq composer assistance with auth, validation, and safe er
     assert.equal(improveRequest.url, '/chat/completions')
     assert.equal(improveRequest.headers.authorization, `Bearer ${MOCK_GROQ_KEY}`)
     const improvePayload = JSON.parse(improveRequest.text)
-    assert.equal(improvePayload.model, 'llama-3.1-8b-instant')
+    assert.equal(improvePayload.model, 'openai/gpt-oss-20b')
     assert.equal(improvePayload.messages[1].content, 'rename title')
     assert.ok(improvePayload.max_completion_tokens > 0)
 

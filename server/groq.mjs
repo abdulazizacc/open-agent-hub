@@ -5,7 +5,7 @@
 // Audio is forwarded once to Groq and is never stored or logged.
 
 export const GROQ_DEFAULT_BASE_URL = 'https://api.groq.com/openai/v1'
-export const GROQ_DEFAULT_TEXT_MODEL = 'llama-3.1-8b-instant'
+export const GROQ_DEFAULT_TEXT_MODEL = 'openai/gpt-oss-20b'
 export const GROQ_DEFAULT_TRANSCRIBE_MODEL = 'whisper-large-v3-turbo'
 export const MAX_IMPROVE_INPUT_CHARS = 4000
 export const MAX_IMPROVE_OUTPUT_CHARS = 4000
