@@ -11,12 +11,14 @@ import {
   consumeRateLimit,
   deleteAllGitHubOAuthStates,
   deleteAgentModel,
+  deleteConversation,
   deleteExpiredGitHubOAuthStates,
   deleteExpiredSessions,
   deleteGitHubConnection,
   deleteProject,
   deleteSession,
   deleteTask,
+  conversationHasActiveTask,
   getAgentConfig,
   getAgentModel,
   getAgentModelByProviderModel,
@@ -1727,7 +1729,20 @@ async function handleApi(request, url, method, config) {
       const updated = await getConversation(db, current.id)
       return jsonResponse(200, { conversation: updated })
     }
-    throw methodNotAllowed(['GET', 'PATCH'])
+    if (method === 'DELETE') {
+      const current = await getConversation(db, conversationId)
+      if (!current) throw conversationNotFound()
+      if (await conversationHasActiveTask(db, current.id)) {
+        throw new HttpError(
+          409,
+          'conversation_run_in_progress',
+          'This conversation has an active request. Cancel it before removing the conversation.',
+        )
+      }
+      await deleteConversation(db, current.id)
+      return jsonResponse(200, { ok: true })
+    }
+    throw methodNotAllowed(['GET', 'PATCH', 'DELETE'])
   }
 
   const conversationMessagesMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/messages$/)

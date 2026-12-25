@@ -151,7 +151,10 @@ The `conversations` and `conversation_messages` tables store threads and ordered
 Tasks and runs retain their own logs, checks, changed files, and PR links. Existing tasks are
 backfilled into one-message conversations. Authenticated conversation routes are
 `GET/POST /api/conversations`, `GET/PATCH /api/conversations/:id`,
-`POST /api/conversations/:id/archive`, and `GET/POST /api/conversations/:id/messages`.
+`POST /api/conversations/:id/archive`, `DELETE /api/conversations/:id`, and
+`GET/POST /api/conversations/:id/messages`. Removing a conversation deletes its messages and
+detaches its tasks and runs while keeping them in the project; conversations with an active
+request must be cancelled first.
 Mutations require the same CSRF token and Origin checks as other hub routes.
 
 1. Generate a long random secret and store it on the hub as `HUB_EXECUTION_CALLBACK_SECRET`

@@ -258,6 +258,11 @@ export function applyConversationSchema(db) {
       'ALTER TABLE execution_runs ADD COLUMN conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL',
     )
   }
+  if (!columnExists(db, 'tasks', 'conversation_removed')) {
+    db.exec(
+      'ALTER TABLE tasks ADD COLUMN conversation_removed INTEGER NOT NULL DEFAULT 0',
+    )
+  }
   db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_conversation_id ON tasks(conversation_id)');
   db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_conversation_task ON tasks(conversation_id) WHERE conversation_id IS NOT NULL AND status IN ('queued', 'running', 'needs_approval')");
   db.exec('CREATE INDEX IF NOT EXISTS idx_execution_runs_conversation_id ON execution_runs(conversation_id)');
@@ -333,6 +338,27 @@ export function updateConversationRows(db, id, patch) {
   params.push(new Date().toISOString())
   params.push(id)
   db.prepare(`UPDATE conversations SET ${sets.join(', ')} WHERE id = ?`).run(...params)
+}
+
+export function conversationHasActiveTask(db, conversationId) {
+  return Boolean(
+    db
+      .prepare(
+        "SELECT 1 AS found FROM tasks WHERE conversation_id = ? AND status IN ('queued', 'running', 'needs_approval') LIMIT 1",
+      )
+      .get(conversationId),
+  )
+}
+
+export function deleteConversationRows(db, id) {
+  withTransaction(db, () => {
+    db.prepare(
+      'UPDATE tasks SET conversation_id = NULL, conversation_removed = 1 WHERE conversation_id = ?',
+    ).run(id)
+    db.prepare('UPDATE execution_runs SET conversation_id = NULL WHERE conversation_id = ?').run(id)
+    db.prepare('DELETE FROM conversation_messages WHERE conversation_id = ?').run(id)
+    db.prepare('DELETE FROM conversations WHERE id = ?').run(id)
+  })
 }
 
 export function listConversationMessages(db, conversationId) {
@@ -440,7 +466,9 @@ export function openDatabase(dbPath) {
 
 export function migrateConversations(db) {
   const tasks = db
-    .prepare('SELECT * FROM tasks ORDER BY created_at ASC, rowid ASC')
+    .prepare(
+      'SELECT * FROM tasks WHERE conversation_id IS NULL AND conversation_removed = 0 ORDER BY created_at ASC, rowid ASC',
+    )
     .all()
   for (const task of tasks) {
     if (task.conversation_id) continue

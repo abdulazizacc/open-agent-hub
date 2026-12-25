@@ -296,6 +296,11 @@ export const api = {
     )
     return response
   },
+  async deleteConversation(id: string): Promise<void> {
+    await request<{ ok: boolean }>(`/api/conversations/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    })
+  },
   async submitConversationMessage(
     id: string,
     content: string,

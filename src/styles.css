@@ -2495,10 +2495,9 @@ h3 {
 .chat-page {
   max-width: 1180px;
   min-height: calc(100svh - 5rem);
-  display: grid;
-  grid-template-columns: 240px minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   gap: 1rem;
-  align-items: start;
 }
 
 .conversation-sidebar { position: sticky; top: 1rem; padding: 1rem; }
@@ -3041,10 +3040,24 @@ h3 {
   }
 
   .composer-dock {
+    position: static;
     margin-left: -0.25rem;
     margin-right: -0.25rem;
     padding-left: 0.25rem;
     padding-right: 0.25rem;
+    background: none;
+  }
+
+  .composer-docked {
+    padding: 0.85rem;
+  }
+
+  .composer-docked .composer-project {
+    flex-basis: 100%;
+  }
+
+  .composer-docked .composer-guidance .hint {
+    font-size: 0.75rem;
   }
 
   .home-hero h1 {
@@ -3202,7 +3215,9 @@ h3 {
 }
 
 .conversation-header-actions {
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 0.35rem;
 }
 
@@ -3273,6 +3288,36 @@ h3 {
 .conversation-rename-form .field input {
   min-height: 42px;
   background: var(--surface);
+}
+
+.conversation-remove-hint {
+  margin: 0;
+  font-size: 0.78rem;
+}
+
+.conversation-remove-panel {
+  padding: 0.85rem;
+  border-radius: 10px;
+}
+
+.conversation-remove-title {
+  font-size: 0.95rem;
+  font-weight: 750;
+}
+
+.conversation-remove-panel .field-error {
+  margin: 0;
+}
+
+.conversation-remove-actions {
+  align-items: center;
+}
+
+.conversation-remove-actions .button.small {
+  min-height: 40px;
+  padding: 0.35rem 0.7rem;
+  border-radius: 9px;
+  font-size: 0.82rem;
 }
 
 .conversation-timeline-section {
@@ -3754,6 +3799,11 @@ h3 {
     font-size: 0.86rem;
   }
 
+  .conversation-remove-actions .button.small {
+    min-height: 44px;
+    font-size: 0.84rem;
+  }
+
   .conversation-active-bar {
     padding: 0.45rem 0.55rem;
     font-size: 0.76rem;
@@ -3792,5 +3842,14 @@ h3 {
 
   .conversation-header-top .back-link {
     flex: 1 1 100%;
+  }
+
+  .conversation-remove-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .conversation-remove-actions .button.small {
+    width: 100%;
   }
 }

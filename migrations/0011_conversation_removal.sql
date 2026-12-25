@@ -1,0 +1,1 @@
+ALTER TABLE tasks ADD COLUMN conversation_removed INTEGER NOT NULL DEFAULT 0;

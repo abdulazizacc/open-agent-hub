@@ -96,6 +96,59 @@ test('Worker creates conversation requests atomically and rejects concurrent sub
   }
 })
 
+test('Worker removes conversations after active requests are cancelled and keeps tasks detached', async () => {
+  const server = await startWorkerServer()
+  try {
+    const client = await signedInClient(server)
+    const project = await createProject(client)
+    const created = await client.request('/api/conversations', {
+      method: 'POST',
+      body: { projectId: project.id, title: 'Remove worker chat' },
+    })
+    assert.equal(created.status, 201, JSON.stringify(created.body))
+    const conversationId = created.body.conversation.id
+    const message = await client.request(`/api/conversations/${conversationId}/messages`, {
+      method: 'POST',
+      body: { content: 'Change the header' },
+    })
+    assert.equal(message.status, 201, JSON.stringify(message.body))
+    const taskId = message.body.task.id
+
+    const blocked = await client.request(`/api/conversations/${conversationId}`, {
+      method: 'DELETE',
+    })
+    assert.equal(blocked.status, 409)
+    assert.equal(blocked.body.error.code, 'conversation_run_in_progress')
+
+    const cancel = await client.request(`/api/tasks/${taskId}`, {
+      method: 'PATCH',
+      body: { status: 'cancelled' },
+    })
+    assert.equal(cancel.status, 200, JSON.stringify(cancel.body))
+
+    const removed = await client.request(`/api/conversations/${conversationId}`, {
+      method: 'DELETE',
+    })
+    assert.equal(removed.status, 200, JSON.stringify(removed.body))
+    assert.equal(removed.body.ok, true)
+
+    const missing = await client.request(`/api/conversations/${conversationId}`)
+    assert.equal(missing.status, 404)
+    assert.equal(missing.body.error.code, 'conversation_not_found')
+
+    const list = await client.request('/api/conversations')
+    assert.equal(list.status, 200)
+    assert.deepEqual(list.body.conversations, [])
+
+    const task = await client.request(`/api/tasks/${taskId}`)
+    assert.equal(task.status, 200)
+    assert.equal(task.body.task.prompt, 'Change the header')
+    assert.equal(task.body.task.conversationId, null)
+  } finally {
+    await server.close()
+  }
+})
+
 test('Worker proxies Groq composer assistance with auth, validation, and safe error mapping', async () => {
   let mode = 'success'
   const mockServer = await startMockGroqServer((request, res) => {

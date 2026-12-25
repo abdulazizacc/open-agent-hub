@@ -1301,6 +1301,29 @@ export async function updateConversation(db, id, patch) {
     .run()
 }
 
+export async function conversationHasActiveTask(db, conversationId) {
+  const row = await db
+    .prepare(
+      "SELECT 1 AS found FROM tasks WHERE conversation_id = ? AND status IN ('queued', 'running', 'needs_approval') LIMIT 1",
+    )
+    .bind(conversationId)
+    .first()
+  return Boolean(row)
+}
+
+export async function deleteConversation(db, id) {
+  await db.batch([
+    db
+      .prepare(
+        'UPDATE tasks SET conversation_id = NULL, conversation_removed = 1 WHERE conversation_id = ?',
+      )
+      .bind(id),
+    db.prepare('UPDATE execution_runs SET conversation_id = NULL WHERE conversation_id = ?').bind(id),
+    db.prepare('DELETE FROM conversation_messages WHERE conversation_id = ?').bind(id),
+    db.prepare('DELETE FROM conversations WHERE id = ?').bind(id),
+  ])
+}
+
 export async function listConversationMessages(db, conversationId) {
   const { results } = await db
     .prepare(

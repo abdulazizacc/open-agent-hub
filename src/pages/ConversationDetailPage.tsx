@@ -6,7 +6,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import { ApiError, api } from '../api/client'
 import { ComposerAssist } from '../components/ComposerAssist'
 import { ChevronDownIcon, ExternalLinkIcon, SendIcon } from '../components/Icons'
@@ -507,6 +507,7 @@ function SimpleAgentMessage({ message }: { message: ConversationMessage }) {
 
 export default function ConversationDetailPage() {
   const { conversationId } = useParams<{ conversationId: string }>()
+  const navigate = useNavigate()
   const [conversation, setConversation] = useState<{
     conversation: Conversation
     messages: ConversationMessage[]
@@ -528,12 +529,17 @@ export default function ConversationDetailPage() {
   const [renameOpen, setRenameOpen] = useState(false)
   const [renameError, setRenameError] = useState<string | null>(null)
   const [renaming, setRenaming] = useState(false)
+  const [removeOpen, setRemoveOpen] = useState(false)
+  const [removeError, setRemoveError] = useState<string | null>(null)
+  const [removing, setRemoving] = useState(false)
   const attemptedStarts = useRef(new Set<string>())
   const loadedConversationId = useRef<string | null>(null)
   const loadSequence = useRef(0)
   const formRef = useRef<HTMLFormElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const renameInputRef = useRef<HTMLInputElement>(null)
+  const removeButtonRef = useRef<HTMLButtonElement>(null)
+  const removeCancelRef = useRef<HTMLButtonElement>(null)
   const sendButtonRef = useRef<HTMLButtonElement>(null)
   const runButtonRef = useRef<HTMLButtonElement>(null)
   const renameButtonRef = useRef<HTMLButtonElement>(null)
@@ -613,6 +619,9 @@ export default function ConversationDetailPage() {
     setTitle('')
     setRenameOpen(false)
     setRenameError(null)
+    setRemoveOpen(false)
+    setRemoveError(null)
+    setRemoving(false)
     assist.reset()
     previousMessageCount.current = 0
     loadSequence.current += 1
@@ -638,6 +647,11 @@ export default function ConversationDetailPage() {
       input.select()
     }
   }, [renameOpen])
+
+  useEffect(() => {
+    if (!removeOpen) return
+    removeCancelRef.current?.focus()
+  }, [removeOpen])
 
   useEffect(() => {
     if (!current) return
@@ -768,6 +782,8 @@ export default function ConversationDetailPage() {
 
   function openRename() {
     setRenameError(null)
+    setRemoveOpen(false)
+    setRemoveError(null)
     setTitle(current?.conversation.title ?? title)
     setRenameOpen(true)
   }
@@ -777,6 +793,22 @@ export default function ConversationDetailPage() {
     setRenameOpen(false)
     setTitle(current?.conversation.title ?? '')
     window.requestAnimationFrame(() => renameButtonRef.current?.focus())
+  }
+
+  function openRemove() {
+    setActionError(null)
+    setRemoveError(null)
+    setRenameOpen(false)
+    setRenameError(null)
+    setTitle(current?.conversation.title ?? '')
+    setRemoveOpen(true)
+  }
+
+  function closeRemove() {
+    if (removing) return
+    setRemoveError(null)
+    setRemoveOpen(false)
+    window.requestAnimationFrame(() => removeButtonRef.current?.focus())
   }
   const trimmedContent = content.trim()
   const sendDisabled =
@@ -829,6 +861,8 @@ export default function ConversationDetailPage() {
   async function handleArchive() {
     if (!conversationId || !current || archiving) return
     setActionError(null)
+    setRemoveOpen(false)
+    setRemoveError(null)
     setArchiving(true)
     try {
       const result = await api.archiveConversation(current.conversation.id)
@@ -846,6 +880,28 @@ export default function ConversationDetailPage() {
       )
     } finally {
       setArchiving(false)
+    }
+  }
+
+  async function handleRemove() {
+    if (!conversationId || !current || removing) return
+    if (activeTask) {
+      setRemoveError('Cancel the active request before removing this conversation.')
+      return
+    }
+    setActionError(null)
+    setRemoveError(null)
+    setRemoving(true)
+    try {
+      await api.deleteConversation(current.conversation.id)
+      setRemoveOpen(false)
+      navigate('/conversations', { replace: true })
+    } catch (error) {
+      setRemoveError(
+        error instanceof ApiError ? error.message : 'Could not remove the conversation.',
+      )
+    } finally {
+      setRemoving(false)
     }
   }
   if (!current) {
@@ -953,8 +1009,32 @@ export default function ConversationDetailPage() {
                       ? 'Unarchive'
                       : 'Archive'}
                 </button>
+                <button
+                  ref={removeButtonRef}
+                  type="button"
+                  className="button ghost small danger-text"
+                  onClick={() => (removeOpen ? closeRemove() : openRemove())}
+                  disabled={removing || (Boolean(activeTask) && !removeOpen)}
+                  aria-expanded={removeOpen}
+                  aria-controls="conversation-remove-panel"
+                  aria-describedby={
+                    activeTask && !removeOpen ? 'conversation-remove-reason' : undefined
+                  }
+                  title={
+                    activeTask && !removeOpen
+                      ? 'Cancel the active request before removing this conversation.'
+                      : undefined
+                  }
+                >
+                  {removing ? 'Removing…' : removeOpen ? 'Close remove' : 'Remove'}
+                </button>
               </div>
             </div>
+            {activeTask && !removeOpen ? (
+              <p id="conversation-remove-reason" className="hint conversation-remove-hint">
+                Cancel the active request before removing this conversation.
+              </p>
+            ) : null}
             <div className="conversation-title-row">
               <div className="conversation-title-copy">
                 <p className="eyebrow">Conversation</p>
@@ -1031,6 +1111,56 @@ export default function ConversationDetailPage() {
                   </button>
                 </div>
               </form>
+            ) : null}
+            {removeOpen ? (
+              <div
+                id="conversation-remove-panel"
+                className="inline-confirm conversation-remove-panel"
+                role="alertdialog"
+                aria-labelledby="conversation-remove-title"
+                aria-describedby="conversation-remove-description"
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') closeRemove()
+                }}
+              >
+                <p id="conversation-remove-title" className="conversation-remove-title">
+                  Remove this conversation?
+                </p>
+                <p id="conversation-remove-description">
+                  This permanently deletes “{current.conversation.title || 'Untitled conversation'}”
+                  and its messages. Tasks and run history from this conversation stay in the
+                  project.
+                </p>
+                {activeTask ? (
+                  <p className="field-error">
+                    Cancel the active request before removing this conversation.
+                  </p>
+                ) : null}
+                {removeError ? (
+                  <p className="field-error" role="alert">
+                    {removeError}
+                  </p>
+                ) : null}
+                <div className="button-row conversation-remove-actions">
+                  <button
+                    ref={removeCancelRef}
+                    type="button"
+                    className="button secondary small"
+                    onClick={closeRemove}
+                    disabled={removing}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="button danger small"
+                    onClick={() => void handleRemove()}
+                    disabled={removing || Boolean(activeTask)}
+                  >
+                    {removing ? 'Removing…' : 'Remove conversation'}
+                  </button>
+                </div>
+              </div>
             ) : null}
           </header>
 

@@ -121,6 +121,13 @@ test('conversation endpoints require authentication and CSRF-protected mutations
     })
     assert.equal(originResponse.status, 403)
     assert.equal(originResponse.body.error.code, 'origin_rejected')
+
+    const deleteWithoutCsrf = await client.request('/api/conversations/conv_missing', {
+      method: 'DELETE',
+      csrf: false,
+    })
+    assert.equal(deleteWithoutCsrf.status, 403)
+    assert.equal(deleteWithoutCsrf.body.error.code, 'csrf_failed')
   } finally {
     await server.close()
   }
@@ -199,6 +206,77 @@ test('conversations can be created, listed, filtered by project, read, renamed, 
     const missing = await client.request('/api/conversations/conv_missing')
     assert.equal(missing.status, 404)
     assert.equal(missing.body.error.code, 'conversation_not_found')
+  } finally {
+    await server.close()
+  }
+})
+
+test('conversations can be removed; active requests block removal and tasks stay detached', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'oah-conversations-'))
+  const dbPath = join(tempDir, 'test.sqlite')
+  let server = await startTestServer({ dbPath })
+  try {
+    let client = createClient(server.baseUrl)
+    await client.login(TEST_PASSWORD)
+    const project = await createProject(client)
+    const conversation = await createConversation(client, project.id, 'Remove me')
+    const messageResponse = await submitMessage(client, conversation.id, 'Add a toggle.')
+    assert.equal(messageResponse.status, 201, JSON.stringify(messageResponse.body))
+    const taskId = messageResponse.body.task.id
+
+    const blocked = await client.request(`/api/conversations/${conversation.id}`, {
+      method: 'DELETE',
+    })
+    assert.equal(blocked.status, 409)
+    assert.equal(blocked.body.error.code, 'conversation_run_in_progress')
+
+    const cancel = await client.request(`/api/tasks/${taskId}`, {
+      method: 'PATCH',
+      body: { status: 'cancelled' },
+    })
+    assert.equal(cancel.status, 200, JSON.stringify(cancel.body))
+
+    const removed = await client.request(`/api/conversations/${conversation.id}`, {
+      method: 'DELETE',
+    })
+    assert.equal(removed.status, 200, JSON.stringify(removed.body))
+    assert.equal(removed.body.ok, true)
+
+    const missing = await client.request(`/api/conversations/${conversation.id}`)
+    assert.equal(missing.status, 404)
+    assert.equal(missing.body.error.code, 'conversation_not_found')
+
+    const missingMessages = await client.request(
+      `/api/conversations/${conversation.id}/messages`,
+    )
+    assert.equal(missingMessages.status, 404)
+
+    const list = await client.request('/api/conversations')
+    assert.equal(list.status, 200)
+    assert.deepEqual(list.body.conversations, [])
+
+    const preservedTask = await client.request(`/api/tasks/${taskId}`)
+    assert.equal(preservedTask.status, 200)
+    assert.equal(preservedTask.body.task.prompt, 'Add a toggle.')
+    assert.equal(preservedTask.body.task.conversationId, null)
+
+    const missingDelete = await client.request('/api/conversations/conv_missing', {
+      method: 'DELETE',
+    })
+    assert.equal(missingDelete.status, 404)
+    assert.equal(missingDelete.body.error.code, 'conversation_not_found')
+
+    // Restart: a detached task must not be backfilled into a new conversation.
+    await server.close()
+    server = await startTestServer({ dbPath })
+    client = createClient(server.baseUrl)
+    await client.login(TEST_PASSWORD)
+    const listAfterRestart = await client.request('/api/conversations')
+    assert.equal(listAfterRestart.status, 200, JSON.stringify(listAfterRestart.body))
+    assert.deepEqual(listAfterRestart.body.conversations, [])
+    const taskAfterRestart = await client.request(`/api/tasks/${taskId}`)
+    assert.equal(taskAfterRestart.status, 200)
+    assert.equal(taskAfterRestart.body.task.conversationId, null)
   } finally {
     await server.close()
   }

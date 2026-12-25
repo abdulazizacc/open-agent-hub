@@ -11,12 +11,14 @@ import {
   appendTaskLog,
   cancelTaskRows,
   deleteAllGitHubOAuthStates,
+  deleteConversationRows,
   deleteExpiredGitHubOAuthStates,
   deleteExpiredSessions,
   deleteGitHubConnection,
   deleteProjectRows,
   deleteSession,
   deleteTaskRows,
+  conversationHasActiveTask,
   getAgentConfig,
   getGitHubConnection,
   getProject,
@@ -1845,7 +1847,23 @@ export function createHubApp(options = {}) {
         sendJson(res, 200, { conversation: updated })
         return
       }
-      methodNotAllowed(res, ['GET', 'PATCH'])
+      if (method === 'DELETE') {
+        const current = getConversation(db, conversationId)
+        if (!current) {
+          throw new HttpError(404, 'conversation_not_found', 'Conversation not found.')
+        }
+        if (conversationHasActiveTask(db, current.id)) {
+          throw new HttpError(
+            409,
+            'conversation_run_in_progress',
+            'This conversation has an active request. Cancel it before removing the conversation.',
+          )
+        }
+        deleteConversationRows(db, current.id)
+        sendJson(res, 200, { ok: true })
+        return
+      }
+      methodNotAllowed(res, ['GET', 'PATCH', 'DELETE'])
       return
     }
 
