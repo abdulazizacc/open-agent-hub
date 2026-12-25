@@ -23,8 +23,26 @@ test('model review reads large diffs from the checkout', () => {
   assert.match(reviewStep, /for \(const attempt of attempts\)/)
   assert.match(reviewStep, /plan\.attempts/)
   assert.match(reviewStep, /review-status'\), 'skipped: model unavailable'/)
-  assert.match(reviewStep, /if \(verdict === 'FAIL'\) fail/)
+  assert.match(reviewStep, /if \(firstReview\.verdict === 'FAIL'\)/)
+  assert.match(reviewStep, /Review feedback:/)
+  assert.match(reviewStep, /Checks failed after agent repair/)
+  assert.match(reviewStep, /if \(finalReview\.verdict !== 'PASS'\)/)
   assert.doesNotMatch(reviewStep, /diff\.length > 120_000/)
+})
+
+test('model review runner script parses', () => {
+  const step = workflow.slice(workflow.indexOf('      - name: Review changes with model'), workflow.indexOf('      - name: Commit and push changes'))
+  const start = step.indexOf("cat > /tmp/open-agent-hub-review.mjs <<'NODE'\n")
+  assert.ok(start >= 0)
+  const body = step.slice(start).split('\n').slice(1).join('\n').split('\n          NODE')[0]
+  const dir = mkdtempSync(join(tmpdir(), 'hub-review-'))
+  try {
+    const file = join(dir, 'review.mjs')
+    writeFileSync(file, body.split('\n').map(line => line.replace(/^          /, '')).join('\n'))
+    execFileSync(process.execPath, ['--check', file], { encoding: 'utf8' })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('clean task branch with an existing commit continues to push and PR', () => {

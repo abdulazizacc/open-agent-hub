@@ -222,6 +222,9 @@ Mutations require the same CSRF token and Origin checks as other hub routes.
    Actions log with provider keys redacted and is bounded to avoid log flooding; a redacted failure
    excerpt is reported in the attempt detail and run error. Selected model and attempt outcomes are
    reported back to the hub as `modelRouting` in the callback.
+   After project checks pass, an independent model reviews the change. If it finds an issue, the
+   runner gives the feedback to the agent for one repair attempt, reruns the configured checks, and
+   reviews the revised change again. A failed repair or second review stops the run.
 6. Open a queued task (it starts automatically) or call `POST /api/tasks/:id/runs`. Dispatch sends
    only minimal inputs; callbacks are authenticated with the shared secret and replay-protected
    nonces. If a callback is missed, the hub reconciles status from the real GitHub Actions run.
