@@ -16,7 +16,6 @@ name: Open Agent Hub task runner
 #             OPEN_AGENT_HUB_OPENROUTER_API_KEY, OPEN_AGENT_HUB_OPENROUTER_API_KEY_2, OPEN_AGENT_HUB_OPENROUTER_API_KEY_3
 #             OPEN_AGENT_HUB_GEMINI_API_KEY, OPEN_AGENT_HUB_GEMINI_API_KEY_2, OPEN_AGENT_HUB_GEMINI_API_KEY_3
 #             OPEN_AGENT_HUB_NVIDIA_API_KEY, OPEN_AGENT_HUB_NVIDIA_API_KEY_2, OPEN_AGENT_HUB_NVIDIA_API_KEY_3
-#             OPEN_AGENT_HUB_GROQ_API_KEY, OPEN_AGENT_HUB_GROQ_API_KEY_2, OPEN_AGENT_HUB_GROQ_API_KEY_3
 on:
   workflow_dispatch:
     inputs:
@@ -174,7 +173,6 @@ jobs:
             openrouter: /^openrouter\//,
             gemini: /^(google|gemini)\//,
             nvidia: /^nvidia\//,
-            groq: /^groq\//,
           }
           const MAX_TOTAL_ATTEMPT_SECONDS = 8400
           const isValidRepository = (value) => {
@@ -275,11 +273,10 @@ jobs:
                 provider !== 'opencode' &&
                 provider !== 'openrouter' &&
                 provider !== 'gemini' &&
-                provider !== 'nvidia' &&
-                provider !== 'groq'
+                provider !== 'nvidia'
               ) {
                 fail(
-                  `Model plan attempt ${index + 1} has an unsupported provider. Supported providers: opencode, openrouter, google/gemini, nvidia, groq.`,
+                  `Model plan attempt ${index + 1} has an unsupported provider. Supported providers: opencode, openrouter, google/gemini, nvidia.`,
                 )
               }
               if (!Number.isInteger(attempt.slot) || attempt.slot < 1 || attempt.slot > 3) {
@@ -586,6 +583,18 @@ jobs:
           TASK_ID: ${{ inputs.task_id }}
           RUN_ID: ${{ inputs.run_id }}
           TARGET_REPO: ${{ inputs.target_repository }}
+          OPEN_AGENT_HUB_OPENCODE_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY }}
+          OPEN_AGENT_HUB_OPENCODE_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY_2 }}
+          OPEN_AGENT_HUB_OPENCODE_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_OPENCODE_API_KEY_3 }}
+          OPEN_AGENT_HUB_OPENROUTER_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_OPENROUTER_API_KEY }}
+          OPEN_AGENT_HUB_OPENROUTER_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_OPENROUTER_API_KEY_2 }}
+          OPEN_AGENT_HUB_OPENROUTER_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_OPENROUTER_API_KEY_3 }}
+          OPEN_AGENT_HUB_GEMINI_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_GEMINI_API_KEY }}
+          OPEN_AGENT_HUB_GEMINI_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_GEMINI_API_KEY_2 }}
+          OPEN_AGENT_HUB_GEMINI_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_GEMINI_API_KEY_3 }}
+          OPEN_AGENT_HUB_NVIDIA_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_NVIDIA_API_KEY }}
+          OPEN_AGENT_HUB_NVIDIA_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_NVIDIA_API_KEY_2 }}
+          OPEN_AGENT_HUB_NVIDIA_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_NVIDIA_API_KEY_3 }}
         run: |
           set -euo pipefail
           node <<'NODE'
@@ -594,26 +603,31 @@ jobs:
           ;(async () => {
           const state = process.env.STATE_DIR
           const plan = JSON.parse(fs.readFileSync(path.join(state, 'model-plan.json'), 'utf8'))
-          const keys = { opencode: 'OPEN_AGENT_HUB_OPENCODE_API_KEY', openrouter: 'OPEN_AGENT_HUB_OPENROUTER_API_KEY', gemini: 'OPEN_AGENT_HUB_GEMINI_API_KEY', nvidia: 'OPEN_AGENT_HUB_NVIDIA_API_KEY', groq: 'OPEN_AGENT_HUB_GROQ_API_KEY' }
-          const urls = { opencode: 'https://opencode.ai/inference/v1/models', openrouter: 'https://openrouter.ai/api/v1/models', gemini: 'https://generativelanguage.googleapis.com/v1beta/models', nvidia: 'https://integrate.api.nvidia.com/v1/models', groq: 'https://api.groq.com/openai/v1/models' }
+          const keys = { opencode: 'OPEN_AGENT_HUB_OPENCODE_API_KEY', openrouter: 'OPEN_AGENT_HUB_OPENROUTER_API_KEY', gemini: 'OPEN_AGENT_HUB_GEMINI_API_KEY', nvidia: 'OPEN_AGENT_HUB_NVIDIA_API_KEY' }
+          const urls = { opencode: 'https://opencode.ai/inference/v1/models', openrouter: 'https://openrouter.ai/api/v1/models', gemini: 'https://generativelanguage.googleapis.com/v1beta/models', nvidia: 'https://integrate.api.nvidia.com/v1/models' }
           const groups = new Map()
           for (const m of plan.attempts || []) groups.set(`${m.provider}|${m.slot}`, m)
           const results = []
           for (const [key, m] of groups) {
-            const apiKey = process.env[`${keys[m.provider]}${m.slot === 1 ? '' : `_${m.slot}`}`] || ''
+            const apiKey = process.env[`${keys[m.provider]}_${m.slot}`] || ''
+            const plannedIds = new Set((plan.attempts || []).filter((entry) => entry.provider === m.provider && entry.slot === m.slot).map((entry) => entry.modelId))
             const result = { provider: m.provider, slot: m.slot, status: 'timeout', complete: false, modelIds: [] }
             try {
               const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), 8000)
-              const response = await fetch(urls[m.provider], { headers: { Accept: 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}`, ...(m.provider === 'gemini' ? { 'x-goog-api-key': apiKey } : {}) } : {}) }, signal: controller.signal }); clearTimeout(timer)
+              const response = await fetch(urls[m.provider], { headers: { Accept: 'application/json', ...(apiKey ? (m.provider === 'gemini' ? { 'x-goog-api-key': apiKey } : { Authorization: `Bearer ${apiKey}` }) : {}) }, signal: controller.signal }); clearTimeout(timer)
               if (response.status === 429) result.status = 'rate_limited'
-              else if (response.ok) { const body = await response.json(); const entries = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : null; if (entries) { result.status = 'ok'; result.complete = true; result.modelIds = entries.map((x) => `${m.provider}/${String(x.id || x.name || '').replace(/^models\//, '')}`).filter((x) => x.length > m.provider.length + 1).slice(0, 5000) } else result.status = 'incomplete' }
+              else if (response.ok) { const body = await response.json(); const entries = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : null; if (entries && !body?.nextPageToken && !body?.has_more) { result.status = 'ok'; result.complete = true; result.modelIds = entries.map((x) => `${m.provider === 'gemini' ? 'google' : m.provider}/${String(x.id || x.name || '').replace(/^models\//, '')}`).filter((id) => plannedIds.has(id)) } else result.status = 'incomplete' }
               else result.status = 'incomplete'
             } catch {}
             results.push(result)
           }
           const payload = JSON.stringify({ taskId: process.env.TASK_ID, runId: process.env.RUN_ID, targetRepository: process.env.TARGET_REPO, results })
           const response = await fetch(`${process.env.HUB_URL.replace(/\/$/, '')}/api/execution/runner/catalog-preflight`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-execution-runner-secret': process.env.RUNNER_SECRET, ...(process.env.CF_ACCESS_CLIENT_ID ? { 'CF-Access-Client-Id': process.env.CF_ACCESS_CLIENT_ID, 'CF-Access-Client-Secret': process.env.CF_ACCESS_CLIENT_SECRET } : {}) }, body: payload })
-          if (!response.ok) throw new Error('Catalog preflight could not be recorded.')
+          if (!response.ok) {
+            let code = 'http_error'
+            try { const body = await response.json(); if (/^[a-z][a-z0-9_]{1,79}$/.test(body?.error?.code || '')) code = body.error.code } catch {}
+            throw new Error(`Catalog preflight could not be recorded (HTTP ${response.status}, ${code}).`)
+          }
           const recorded = await response.json()
           const skipped = new Set((recorded.skipped || []).map((entry) => `${entry.provider}|${entry.modelId}|${entry.slot}`))
           plan.attempts = (plan.attempts || []).filter((entry) => !skipped.has(`${entry.provider}|${entry.modelId}|${entry.slot}`))
@@ -647,9 +661,6 @@ jobs:
           OPEN_AGENT_HUB_NVIDIA_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_NVIDIA_API_KEY }}
           OPEN_AGENT_HUB_NVIDIA_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_NVIDIA_API_KEY_2 }}
           OPEN_AGENT_HUB_NVIDIA_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_NVIDIA_API_KEY_3 }}
-          OPEN_AGENT_HUB_GROQ_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_GROQ_API_KEY }}
-          OPEN_AGENT_HUB_GROQ_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_GROQ_API_KEY_2 }}
-          OPEN_AGENT_HUB_GROQ_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_GROQ_API_KEY_3 }}
         run: |
           set -euo pipefail
           umask 077
@@ -763,15 +774,6 @@ jobs:
               ],
               names: ['NVIDIA_API_KEY', 'NVIDIA_NIM_API_KEY'],
             },
-            groq: {
-              label: 'Groq',
-              keys: [
-                'OPEN_AGENT_HUB_GROQ_API_KEY_1',
-                'OPEN_AGENT_HUB_GROQ_API_KEY_2',
-                'OPEN_AGENT_HUB_GROQ_API_KEY_3',
-              ],
-              names: ['GROQ_API_KEY'],
-            },
           }
           const SCRUB_ENV = new Set([
             'TASK_PROMPT',
@@ -863,7 +865,6 @@ jobs:
             openrouter: /^openrouter\//,
             gemini: /^(google|gemini)\//,
             nvidia: /^nvidia\//,
-            groq: /^groq\//,
           }
           const parseNextAttempt = (value) => {
             if (!value || typeof value !== 'object' || Array.isArray(value)) return null
@@ -878,8 +879,7 @@ jobs:
               provider !== 'opencode' &&
               provider !== 'openrouter' &&
               provider !== 'gemini' &&
-              provider !== 'nvidia' &&
-              provider !== 'groq'
+              provider !== 'nvidia'
             ) {
               return null
             }
@@ -1322,9 +1322,6 @@ jobs:
           OPEN_AGENT_HUB_NVIDIA_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_NVIDIA_API_KEY }}
           OPEN_AGENT_HUB_NVIDIA_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_NVIDIA_API_KEY_2 }}
           OPEN_AGENT_HUB_NVIDIA_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_NVIDIA_API_KEY_3 }}
-          OPEN_AGENT_HUB_GROQ_API_KEY_1: ${{ secrets.OPEN_AGENT_HUB_GROQ_API_KEY }}
-          OPEN_AGENT_HUB_GROQ_API_KEY_2: ${{ secrets.OPEN_AGENT_HUB_GROQ_API_KEY_2 }}
-          OPEN_AGENT_HUB_GROQ_API_KEY_3: ${{ secrets.OPEN_AGENT_HUB_GROQ_API_KEY_3 }}
         run: |
           cat > /tmp/open-agent-hub-review.mjs <<'NODE'
           import { readFileSync, writeFileSync } from 'node:fs'
@@ -1345,7 +1342,7 @@ jobs:
             const keyNames = {
               opencode: ['OPENCODE_API_KEY'], openrouter: ['OPENROUTER_API_KEY'],
               gemini: ['GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'GOOGLE_API_KEY'],
-              nvidia: ['NVIDIA_API_KEY'], groq: ['GROQ_API_KEY'],
+              nvidia: ['NVIDIA_API_KEY'],
             }
             const key = process.env[`OPEN_AGENT_HUB_${attempt.provider.toUpperCase()}_API_KEY_${attempt.slot}`]
             if (!key || !keyNames[attempt.provider]) fail('The review model credential is unavailable.')

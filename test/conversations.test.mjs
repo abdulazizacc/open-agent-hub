@@ -365,7 +365,7 @@ test('concurrent message submissions are serialized; only one active request per
   }
 })
 
-test('follow-ups continue on the conversation branch while a PR is open; a failed run starts a new branch', async () => {
+test('follow-ups reuse an open PR or a pushed failed branch', async () => {
   const tempDir = mkdtempSync(join(tmpdir(), 'oah-conversations-'))
   const dbPath = join(tempDir, 'test.sqlite')
   const db = openDatabase(dbPath)
@@ -432,7 +432,7 @@ test('follow-ups continue on the conversation branch while a PR is open; a faile
     assert.equal(secondMessage.status, 201, JSON.stringify(secondMessage.body))
     assert.equal(secondMessage.body.task.branchName, firstMessage.body.task.branchName)
 
-    // A failed run does not count as an open PR, so the next request starts a new branch.
+    // A failed run with pushed changes must keep its branch for the next request.
     const failConversation = await createConversation(client, project.id, 'Fix the flaky test')
     const failMessage = await submitMessage(client, failConversation.id, 'Make the flaky test deterministic.')
     assert.equal(failMessage.status, 201, JSON.stringify(failMessage.body))
@@ -450,6 +450,12 @@ test('follow-ups continue on the conversation branch while a PR is open; a faile
         status: 'failed',
         nonce: 'nonce-conv-2',
         error: 'The workflow failed.',
+        logs: [{
+          id: 'log-pushed-branch',
+          at: '2026-01-01T00:01:00.000Z',
+          level: 'info',
+          message: `Pushed branch ${failMessage.body.task.branchName}.`,
+        }],
       },
       csrf: false,
       headers: { 'x-execution-callback-secret': CALLBACK_SECRET },
@@ -464,11 +470,17 @@ test('follow-ups continue on the conversation branch while a PR is open; a faile
 
     const failFollowUp = await submitMessage(client, failConversation.id, 'Retry the flaky test.')
     assert.equal(failFollowUp.status, 201, JSON.stringify(failFollowUp.body))
-    assert.notEqual(
+    assert.equal(
       failFollowUp.body.task.branchName,
       failMessage.body.task.branchName,
-      'A failed run has no open PR, so a new branch is required.',
+      'A pushed failed run must resume from its branch.',
     )
+
+    const noPushConversation = await createConversation(client, project.id, 'Retry without saved changes')
+    const noPushTask = await submitMessage(client, noPushConversation.id, 'Try a change that cannot be saved.')
+    db.prepare("UPDATE tasks SET status = 'failed' WHERE id = ?").run(noPushTask.body.task.id)
+    const noPushFollowUp = await submitMessage(client, noPushConversation.id, 'Try the change again.')
+    assert.notEqual(noPushFollowUp.body.task.branchName, noPushTask.body.task.branchName)
   } finally {
     await server.close()
   }

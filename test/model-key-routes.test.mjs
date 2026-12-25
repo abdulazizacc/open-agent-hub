@@ -307,7 +307,7 @@ test('provider key is sealed in the hub repository, stored write-only, and never
     const expectedProviders = listModelProviders()
     assert.deepEqual(
       expectedProviders.map((provider) => provider.id),
-      ['opencode', 'openrouter', 'gemini', 'nvidia', 'groq'],
+      ['opencode', 'openrouter', 'gemini', 'nvidia'],
     )
 
     const initial = await client.request('/api/github/model-key')
@@ -330,7 +330,7 @@ test('provider key is sealed in the hub repository, stored write-only, and never
       repositoryUrl: 'https://github.com/acme-org/internal-tools',
       providers: expectedProviders.map((provider) => ({ ...provider, configured: false })),
     })
-    assert.equal(mock.state.calls.actionsSecretGet.length, 10)
+    assert.equal(mock.state.calls.actionsSecretGet.length, 8)
     for (const call of mock.state.calls.actionsSecretGet) {
       assert.equal(call.auth, `Bearer ${MOCK_GITHUB_SECRETS.installationToken}`)
       assert.ok(
@@ -339,7 +339,6 @@ test('provider key is sealed in the hub repository, stored write-only, and never
           OPENROUTER_SECRET_NAME,
           GEMINI_SECRET_NAME,
           'OPEN_AGENT_HUB_NVIDIA_API_KEY',
-          'OPEN_AGENT_HUB_GROQ_API_KEY',
         ].includes(
           call.secretName,
         ),

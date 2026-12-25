@@ -286,12 +286,9 @@ export async function probeProviderModel({
       })
     }
 
-    if (provider.id === 'nvidia' || provider.id === 'groq') {
+    if (provider.id === 'nvidia') {
       const endpoint = resolveEndpoint(
-        provider.modelsEndpoint ||
-          (provider.id === 'nvidia'
-            ? 'https://integrate.api.nvidia.com/v1/models'
-            : 'https://api.groq.com/openai/v1/models'),
+        provider.modelsEndpoint || 'https://integrate.api.nvidia.com/v1/models',
         baseUrl,
       )
       const response = await fetchImpl(endpoint, {

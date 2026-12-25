@@ -1951,7 +1951,10 @@ export function createHubApp(options = {}) {
               'SELECT * FROM tasks WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
             )
             .get(conversationId)
-          const branchName = previous && reusableBranch === previous.branch_name
+          const pushedFailedBranch = previous?.status === 'failed' && db.prepare(
+            "SELECT 1 AS found FROM task_logs WHERE task_id = ? AND message = ? LIMIT 1",
+          ).get(previous.id, `Pushed branch ${previous.branch_name}.`)
+          const branchName = previous && (reusableBranch === previous.branch_name || pushedFailedBranch)
             ? previous.branch_name
             : makeBranchName(body.content, createId('run').slice(-6))
           const project = getProject(db, conversation.projectId)

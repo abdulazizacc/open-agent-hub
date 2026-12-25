@@ -1802,8 +1802,24 @@ async function handleApi(request, url, method, config) {
         .first()
       const project = await getProject(db, conversation.projectId)
       if (!project) throw projectNotFound()
-      let reusableBranch = previous?.branch_name ?? null
-      const branchName = previous && reusableBranch === previous.branch_name
+      const previousPr = await db.prepare(
+        'SELECT branch_name, pull_request_number, pull_request_url FROM tasks WHERE conversation_id = ? AND pull_request_url IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT 1',
+      ).bind(conversationId).first()
+      let reusableBranch = previousPr?.branch_name ?? null
+      if (previousPr) {
+        if (config.githubActions?.getPullRequestState) {
+          const repository = new URL(project.repositoryUrl).pathname.split('/').filter(Boolean)
+          const pullNumber = previousPr.pull_request_number ?? Number(previousPr.pull_request_url.match(/\/pull\/(\d+)$/)?.[1])
+          const state = await config.githubActions.getPullRequestState({
+            owner: repository[0], repo: repository[1], number: pullNumber,
+          })
+          if (state !== 'open') reusableBranch = null
+        }
+      }
+      const pushedFailedBranch = previous?.status === 'failed' && await db.prepare(
+        'SELECT 1 AS found FROM task_logs WHERE task_id = ? AND message = ? LIMIT 1',
+      ).bind(previous.id, `Pushed branch ${previous.branch_name}.`).first()
+      const branchName = previous && (reusableBranch === previous.branch_name || pushedFailedBranch)
         ? previous.branch_name
         : makeBranchName(body.content, createId('run').slice(-6))
       const timestamp = new Date(now()).toISOString()

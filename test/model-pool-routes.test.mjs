@@ -322,7 +322,7 @@ test('credentials save up to three slots per provider without storing or returni
   try {
     const initial = await client.request('/api/github/model-pool')
     assert.equal(initial.status, 200, JSON.stringify(initial.body))
-    assert.equal(initial.body.providers.length, 5)
+    assert.equal(initial.body.providers.length, 4)
     assert.equal(initial.body.providers[0].maxCredentials, 3)
     assert.deepEqual(initial.body.providers, listModelProviders())
     for (const provider of initial.body.providers) {
@@ -1075,7 +1075,7 @@ test('provider metadata exposes no hardcoded models and requires explicit model 
   const providers = listModelProviders()
   assert.deepEqual(
     providers.map((provider) => provider.id),
-    ['opencode', 'openrouter', 'gemini', 'nvidia', 'groq'],
+    ['opencode', 'openrouter', 'gemini', 'nvidia'],
   )
   for (const provider of providers) {
     assert.equal('freeModels' in provider, false)

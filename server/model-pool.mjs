@@ -205,7 +205,7 @@ export const CATALOG_MISSING_VALIDATION_MESSAGE =
  * Plan how a successful live catalog fetch changes a provider's model pool.
  * Only provider-reported free models (free markers or zero prompt/completion
  * pricing) are imported up to the cap. Providers whose catalogs do not publish
- * pricing or free markers (Gemini, NVIDIA, Groq) do not get guessed models
+ * pricing or free markers (Gemini, NVIDIA) do not get guessed models
  * imported. Existing entries absent from the live catalog are marked stale
  * without deleting user configuration, and previously stale entries that
  * reappear are restored.

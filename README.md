@@ -6,7 +6,7 @@ phone-first and works comfortably in desktop browsers.
 Open Agent Hub dispatches a GitHub Actions workflow that runs the OpenCode CLI agent, executes the
 project's checks, pushes an isolated branch, opens a pull request, and reports real status, logs,
 tests, changed files, and PR data back to the hub. The hub's model pool manages up to three
-write-only API keys per provider (OpenCode, OpenRouter, Google Gemini, NVIDIA NIM, and Groq), model entries with capability tags
+write-only API keys per provider (OpenCode, OpenRouter, Google Gemini, and NVIDIA NIM), model entries with capability tags
 and priority, and bounded retry/fallback routing; every model requires a saved provider API key,
 with no keyless path. OpenCode is only the CLI runner, not the model provider.
 
@@ -86,8 +86,7 @@ Local Worker preview: copy `.dev.vars.example` to `.dev.vars`, add `HUB_PASSWORD
 
 The task composer and the conversation follow-up composer include two optional helpers backed by
 Groq. Both run only after you click their buttons and never create, start, or submit a task by
-themselves. The Groq key for these helpers is `HUB_GROQ_API_KEY`, separate from the Groq
-model-pool keys saved for coding tasks. Store it as a Worker secret (`npx wrangler secret put
+themselves. The Groq key for these helpers is `HUB_GROQ_API_KEY`. Store it as a Worker secret (`npx wrangler secret put
 HUB_GROQ_API_KEY`), or in `.env` for the local Node server / `.dev.vars` for local Worker preview.
 It is read server-side only and is never exposed in `VITE_*`, browser responses, or logs.
 
@@ -144,7 +143,8 @@ Project conversations keep several coding requests in one thread. Each user mess
 separate task and execution run; the chat starts queued runs and refreshes their results. The
 runner receives the current request plus up to 12 recent messages within its 4,000-character
 prompt limit. A follow-up to an open pull request checks out the existing remote branch and
-updates that PR. Once the PR is closed or merged, the next request starts a new branch. Only one
+updates that PR. A failed run with pushed changes also resumes from its branch. A failed run
+without a pushed branch starts a new branch, as does a request after its PR is closed or merged. Only one
 request can be queued or running in a conversation at a time.
 
 The `conversations` and `conversation_messages` tables store threads and ordered messages.
@@ -173,10 +173,10 @@ Mutations require the same CSRF token and Origin checks as other hub routes.
      `CF_ACCESS_CLIENT_SECRET` in the hub repository Actions secrets. The workflow sends both
      headers to Access; the hub still verifies its own runner and callback secrets.
 5. In the hub's **API keys** page, manage the model pool:
-   - Save up to three provider keys per provider (OpenCode, OpenRouter, Google Gemini, NVIDIA NIM,
-     or Groq). Slot 1 writes `OPEN_AGENT_HUB_OPENCODE_API_KEY` /
+   - Save up to three provider keys per provider (OpenCode, OpenRouter, Google Gemini, or NVIDIA NIM).
+     Slot 1 writes `OPEN_AGENT_HUB_OPENCODE_API_KEY` /
      `OPEN_AGENT_HUB_OPENROUTER_API_KEY` / `OPEN_AGENT_HUB_GEMINI_API_KEY` /
-     `OPEN_AGENT_HUB_NVIDIA_API_KEY` / `OPEN_AGENT_HUB_GROQ_API_KEY`; slots 2 and 3 write the same
+     `OPEN_AGENT_HUB_NVIDIA_API_KEY`; slots 2 and 3 write the same
      names with `_2` / `_3` suffixes. Saving an existing slot rotates that slot's key. Raw keys are
      written to the hub repository's GitHub Actions secrets, never returned to the browser, and
      only metadata plus a masked key hint are stored in D1.
@@ -184,7 +184,7 @@ Mutations require the same CSRF token and Origin checks as other hub routes.
      imports up to 40 provider-reported free models (models whose id/name ends in `:free` or
      `-free`, or whose catalog pricing is zero for both prompt and completion). Paid models are
      never imported automatically, and catalogs that do not publish pricing or free markers
-     (Google Gemini, NVIDIA NIM, Groq) do not get guessed models imported. Existing model
+     (Google Gemini, NVIDIA NIM) do not get guessed models imported. Existing model
      settings, including disabled models, priority, and tags, are preserved. Models for that
      provider that are missing from the live catalog are marked unavailable and skipped by
      routing instead of being retried; they are restored automatically if they reappear in a

@@ -794,7 +794,7 @@ export function ModelKeyPanel() {
           ) : credentials.length === 0 ? (
             <Notice tone="warning" title="No provider keys saved">
               <p>
-                Save an OpenCode, OpenRouter, Google Gemini, NVIDIA NIM, or Groq API key below.
+                Save an OpenCode, OpenRouter, Google Gemini, or NVIDIA NIM API key below.
                 Keys are write-only and are never stored in the hub database.
               </p>
             </Notice>

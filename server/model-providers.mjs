@@ -58,17 +58,6 @@ const PROVIDER_DEFINITIONS = [
     modelsEndpoint: 'https://integrate.api.nvidia.com/v1/models',
     supportsPublicCatalog: false,
   },
-  {
-    id: 'groq',
-    label: 'Groq',
-    secretName: 'OPEN_AGENT_HUB_GROQ_API_KEY',
-    modelPrefixes: ['groq'],
-    envNames: ['GROQ_API_KEY'],
-    keyHint: 'gsk_...',
-    keyPrefixes: ['gsk_'],
-    modelsEndpoint: 'https://api.groq.com/openai/v1/models',
-    supportsPublicCatalog: false,
-  },
 ]
 
 export const MODEL_PROVIDERS = Object.freeze(
