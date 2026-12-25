@@ -16,6 +16,13 @@ test('runner context accepts the repository returned by the hub', () => {
   assert.doesNotMatch(contextStep, /const targetRepo = process\.env\.TARGET_REPO/)
 })
 
+test('model review reads large diffs from the checkout', () => {
+  const reviewStep = workflow.slice(workflow.indexOf('      - name: Review changes with model'), workflow.indexOf('      - name: Commit and push changes'))
+  assert.match(reviewStep, /Inspect the full diff against base commit/)
+  assert.match(reviewStep, /--name-only/)
+  assert.doesNotMatch(reviewStep, /diff\.length > 120_000/)
+})
+
 test('clean task branch with an existing commit continues to push and PR', () => {
   const dir = mkdtempSync(join(tmpdir(), 'hub-push-'))
   const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim()
