@@ -1219,6 +1219,304 @@ jobs:
           })
           NODE
 
+      - name: Checkpoint task branch
+        id: checkpoint
+        if: always()
+        timeout-minutes: 10
+        env:
+          HUB_URL: ${{ vars.OPEN_AGENT_HUB_URL }}
+          RUNNER_SECRET: ${{ secrets.OPEN_AGENT_HUB_RUNNER_SECRET }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          TASK_ID: ${{ inputs.task_id }}
+          RUN_ID: ${{ inputs.run_id }}
+          STATE_DIR: ${{ runner.temp }}/open-agent-hub
+        run: |
+          set -euo pipefail
+          umask 077
+          fail() {
+            printf '%s' "$1" > "$STATE_DIR/commit-error"
+            chmod 600 "$STATE_DIR/commit-error" 2>/dev/null || true
+            echo '::error title=Open Agent Hub commit::Commit failed. Details are in the hub.' >&2
+            exit 1
+          }
+          cleanup() {
+            rm -f "$STATE_DIR/token-request.json" "$STATE_DIR/token-response.json" "$STATE_DIR/token" 2>/dev/null || true
+            TARGET_TOKEN=''
+            AUTH_B64=''
+          }
+          trap cleanup EXIT
+          [ -d "$STATE_DIR" ] || fail "The execution state is missing."
+          [ -n "${HUB_URL:-}" ] || fail "The Open Agent Hub URL is not configured."
+          HUB_URL="${HUB_URL%/}"
+          node -e '
+          try {
+            const raw = process.argv[1]
+            const url = new URL(raw)
+            if (url.protocol !== "https:" || !url.hostname || /[\s\x00-\x1f\x7f]/.test(raw)) process.exit(1)
+          } catch {
+            process.exit(1)
+          }
+          ' "$HUB_URL" || fail "The Open Agent Hub URL must be a valid HTTPS URL."
+          [ -n "${RUNNER_SECRET:-}" ] || fail "The Open Agent Hub runner secret is not configured."
+          TARGET_REPO_FROM_STATE=$(cat "$STATE_DIR/target-repository.txt") || fail "The validated target repository is missing."
+          DEFAULT_BRANCH=$(cat "$STATE_DIR/default-branch.txt") || fail "The validated default branch is missing."
+          TASK_BRANCH=$(cat "$STATE_DIR/branch-name.txt") || fail "The validated task branch is missing."
+          TARGET_REPO="$TARGET_REPO_FROM_STATE"
+          export TARGET_REPO DEFAULT_BRANCH TASK_BRANCH
+          node <<'NODE'
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const stateDir = process.env.STATE_DIR
+          const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/
+          const REPO_PART_PATTERN = /^[A-Za-z0-9_.-]{1,100}$/
+          const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+          const fail = (message) => {
+            try {
+              const file = path.join(stateDir, 'commit-error')
+              fs.writeFileSync(file, message, { mode: 0o600 })
+              fs.chmodSync(file, 0o600)
+            } catch {}
+            console.error('::error title=Open Agent Hub commit::Commit failed. Details are in the hub.')
+            process.exit(1)
+          }
+          const isValidRepository = (value) => {
+            if (typeof value !== 'string' || !REPOSITORY_PATTERN.test(value)) return false
+            const parts = value.split('/')
+            if (parts.length !== 2) return false
+            return parts.every(
+              (part) =>
+                REPO_PART_PATTERN.test(part) &&
+                part !== '.' &&
+                part !== '..' &&
+                !part.includes('..') &&
+                !part.startsWith('-'),
+            )
+          }
+          const isValidBranch = (value) => {
+            if (typeof value !== 'string') return false
+            if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(value)) return false
+            if (value.includes('..') || value.includes('@{') || value.includes('//')) return false
+            if (value.endsWith('/') || value.endsWith('.') || value.endsWith('.lock')) return false
+            const segments = value.split('/')
+            return segments.every(
+              (segment) =>
+                segment.length > 0 &&
+                segment !== '.' &&
+                segment !== '..' &&
+                !segment.startsWith('.') &&
+                !segment.endsWith('.lock'),
+            )
+          }
+          const taskId = process.env.TASK_ID || ''
+          const runId = process.env.RUN_ID || ''
+          const targetRepo = process.env.TARGET_REPO || ''
+          const taskBranch = process.env.TASK_BRANCH || ''
+          if (!ID_PATTERN.test(taskId)) fail('The task id is invalid.')
+          if (!ID_PATTERN.test(runId)) fail('The run id is invalid.')
+          if (!isValidRepository(targetRepo)) fail('The target repository is invalid.')
+          if (!isValidBranch(taskBranch)) fail('The task branch name is invalid.')
+          NODE
+          # Agent attempts and project checks can leave generated files behind.
+          # Remove only untracked output; tracked generated files still fail validation.
+          node <<'NODE'
+          const fs = require('node:fs')
+          const { execFileSync } = require('node:child_process')
+          const generated = /^(?:dist|build|coverage|playwright-report|test-results|\.wrangler)(\/|$)|(^|\/)(?:\.dart_tool|\.flutter-plugins(?:-dependencies)?|\.gradle|Pods|DerivedData|\.symlinks)(\/|$)|(^|\/)(?:android|ios)\/(?:[^/]+\/)*build(\/|$)|\.(?:apk|aab|ipa)$/i
+          const untracked = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], { encoding: 'utf8' })
+          let removed = 0
+          for (const name of untracked.split('\0').filter(Boolean)) {
+            if (!generated.test(name.replaceAll('\\', '/'))) continue
+            fs.rmSync(name, { force: true })
+            removed++
+          }
+          if (removed) console.log(`Removed ${removed} untracked generated files before committing.`)
+          NODE
+          BASE_SHA=$(cat "$STATE_DIR/base-sha") || fail "The recorded base commit is missing."
+          export BASE_SHA
+          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || fail "The recorded base commit is invalid."
+          git merge-base --is-ancestor "$BASE_SHA" HEAD || fail "The task branch does not descend from the recorded base commit."
+          if git diff --quiet && git diff --cached --quiet && [ -z "$(git ls-files --others --exclude-standard)" ]; then
+            if [ "$(git rev-parse HEAD)" = "$BASE_SHA" ]; then
+              echo "No changes to commit."
+              printf '%s' "false" > "$STATE_DIR/branch-pushed"
+              printf '%s' "No changes were produced." > "$STATE_DIR/commit-message"
+              chmod 600 "$STATE_DIR/branch-pushed" "$STATE_DIR/commit-message" 2>/dev/null || true
+              echo "pushed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          node <<'NODE'
+          const fs = require('node:fs')
+          const { execFileSync } = require('node:child_process')
+          const changed = execFileSync('git', ['status', '--porcelain', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean)
+          const commits = execFileSync('git', ['rev-list', '--reverse', `${process.env.BASE_SHA}..HEAD`], { encoding: 'utf8' }).trim().split('\n').filter(Boolean)
+          const committed = commits.flatMap(commit => execFileSync('git', ['diff-tree', '--name-status', '-r', '-z', `${commit}^`, commit], { encoding: 'utf8' }).split('\0').filter(Boolean))
+          const forbidden = /^(?:data|backups|dist|build|coverage|playwright-report|test-results|\.wrangler)(\/|$)|(^|\/)(?:\.env(?:\..*)?|\.dev\.vars(?:\..*)?|\.dart_tool|\.flutter-plugins(?:-dependencies)?|\.gradle|Pods|DerivedData|\.symlinks)(\/|$)|(^|\/)(?:android|ios)\/(?:[^/]+\/)*build(\/|$)|\.(?:apk|aab|ipa)$/i
+          const essential = /(^|\/)(?:AndroidManifest\.xml|MainActivity\.(?:kt|java)|settings\.gradle(?:\.kts)?|build\.gradle(?:\.kts)?|pubspec\.yaml|package\.json|AGENTS\.md)$/i
+          for (let index = 0; index < changed.length; index++) {
+            const record = changed[index]
+            const status = record.slice(0, 2)
+            const name = record.slice(3)
+            if (forbidden.test(name)) throw new Error(`Generated or private file in changes: ${name}`)
+            if (status.includes('D') && essential.test(name)) throw new Error(`Essential project file deleted: ${name}`)
+            if (status.includes('R') || status.includes('C')) {
+              const previousName = changed[++index]
+              if (previousName && forbidden.test(previousName)) throw new Error(`Generated or private file in changes: ${previousName}`)
+              if (status.includes('R') && previousName && essential.test(previousName)) throw new Error(`Essential project file renamed: ${previousName}`)
+            }
+          }
+          for (let index = 0; index < committed.length; index++) {
+            const status = committed[index]
+            const name = committed[++index]
+            if (forbidden.test(name)) throw new Error(`Generated or private file in committed changes: ${name}`)
+            if (status.startsWith('D') && essential.test(name)) throw new Error(`Essential project file deleted: ${name}`)
+            if (status.startsWith('R') || status.startsWith('C')) {
+              const previousName = committed[++index]
+              if (previousName && forbidden.test(previousName)) throw new Error(`Generated or private file in committed changes: ${previousName}`)
+              if (status.startsWith('R') && previousName && essential.test(previousName)) throw new Error(`Essential project file renamed: ${previousName}`)
+            }
+          }
+          let metadata
+          try { metadata = JSON.parse(fs.readFileSync('.open-agent-hub-result.json', 'utf8')) } catch { metadata = null }
+          const valid = value => typeof value === 'string' && value.length > 0 && value.length <= 120 && !/[\r\n\x00-\x1f]/.test(value)
+          if (!metadata || !valid(metadata.commitSubject) || !/^(feat|fix|docs|chore|refactor|test|build|ci|perf): .+/.test(metadata.commitSubject) || !valid(metadata.prTitle) || typeof metadata.prBody !== 'string' || metadata.prBody.length > 10000 || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(metadata.prBody)) {
+            const existingSubject = execFileSync('git', ['log', '-1', '--format=%s'], { encoding: 'utf8' }).trim()
+            const ahead = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() !== process.env.BASE_SHA
+            const title = ahead && valid(existingSubject) ? existingSubject.replace(/^(feat|fix|docs|chore|refactor|test|build|ci|perf):\s*/, '') : 'Preserve incomplete conversation work'
+            metadata = {
+              commitSubject: ahead && valid(existingSubject) ? existingSubject : 'chore: preserve incomplete conversation work',
+              prTitle: title,
+              prBody: `## Summary\n\n${title}\n\n## Verification\n\nSee the execution run checks.`,
+            }
+          }
+          for (const [name, value] of Object.entries({ 'commit-subject.txt': metadata.commitSubject, 'pr-title.txt': metadata.prTitle, 'pr-body.txt': metadata.prBody })) fs.writeFileSync(`${process.env.STATE_DIR}/${name}`, value, { mode: 0o600 })
+          fs.rmSync('.open-agent-hub-result.json', { force: true })
+          NODE
+          git add -A
+          if git diff --cached --quiet; then
+            if [ "$(git rev-parse HEAD)" = "$BASE_SHA" ]; then
+              printf '%s' "false" > "$STATE_DIR/branch-pushed"
+              printf '%s' "No source changes were produced." > "$STATE_DIR/commit-message"
+              echo "pushed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            COMMIT_MESSAGE=$(git log -1 --format=%s)
+          else
+          git diff --cached --check > "$STATE_DIR/diff-check.txt" 2>&1 || echo '::warning::The preserved changes contain whitespace errors.'
+            COMMIT_MESSAGE=$(cat "$STATE_DIR/commit-subject.txt")
+          git commit -m "$COMMIT_MESSAGE" > "$STATE_DIR/git-commit-output.txt" 2>&1 || fail 'Committing changes failed.'
+          fi
+          printf '%s' "$COMMIT_MESSAGE" > "$STATE_DIR/commit-message"
+          jq -n \
+            --arg taskId "$TASK_ID" \
+            --arg runId "$RUN_ID" \
+            --arg targetRepository "$TARGET_REPO" \
+            '{taskId: $taskId, runId: $runId, targetRepository: $targetRepository}' \
+            > "$STATE_DIR/token-request.json"
+          chmod 600 "$STATE_DIR/token-request.json"
+          if ! curl --fail --silent --show-error --max-time 30 --max-filesize 65536 \
+            --header "Content-Type: application/json" \
+            --header "x-execution-runner-secret: $RUNNER_SECRET" \
+            --header "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" \
+            --header "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
+            --data-binary @"$STATE_DIR/token-request.json" \
+            --output "$STATE_DIR/token-response.json" \
+            "${HUB_URL}/api/execution/runner/token"; then
+            fail "Requesting a push token failed."
+          fi
+          chmod 600 "$STATE_DIR/token-response.json" 2>/dev/null || true
+          node <<'NODE'
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const stateDir = process.env.STATE_DIR
+          const fail = (message) => {
+            try {
+              const file = path.join(stateDir, 'commit-error')
+              fs.writeFileSync(file, message, { mode: 0o600 })
+              fs.chmodSync(file, 0o600)
+            } catch {}
+            console.error('::error title=Open Agent Hub commit::Commit failed. Details are in the hub.')
+            process.exit(1)
+          }
+          let raw
+          try {
+            raw = fs.readFileSync(path.join(stateDir, 'token-response.json'), 'utf8')
+          } catch {
+            fail('The push token response could not be read.')
+          }
+          if (raw.length > 65536) fail('The push token response is too large.')
+          let data
+          try {
+            data = JSON.parse(raw)
+          } catch {
+            fail('The push token response is not valid JSON.')
+          }
+          if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            fail('The push token response is invalid.')
+          }
+          if (
+            typeof data.token !== 'string' ||
+            data.token.length === 0 ||
+            data.token.length > 4096 ||
+            /[\s\x00-\x1f\x7f]/.test(data.token)
+          ) {
+            fail('The push token is invalid.')
+          }
+          if (data.repository !== process.env.TARGET_REPO) {
+            fail('The push token repository does not match the target repository.')
+          }
+          if (
+            !data.permissions ||
+            data.permissions.contents !== 'write' ||
+            data.permissions.pull_requests !== 'write'
+          ) {
+            fail('The push token does not have the required permissions.')
+          }
+          const tokenFile = path.join(stateDir, 'token')
+          fs.writeFileSync(tokenFile, data.token, { mode: 0o600 })
+          fs.chmodSync(tokenFile, 0o600)
+          NODE
+          rm -f "$STATE_DIR/token-request.json" "$STATE_DIR/token-response.json"
+          TARGET_TOKEN=$(cat "$STATE_DIR/token") || fail "The push token is missing."
+          rm -f "$STATE_DIR/token"
+          [ -n "$TARGET_TOKEN" ] || fail "The push token is missing."
+          echo "::add-mask::$TARGET_TOKEN"
+          AUTH_B64=$(printf 'x-access-token:%s' "$TARGET_TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH_B64"
+          export GIT_TERMINAL_PROMPT=0
+          git config --local --unset-all credential.helper 2>/dev/null || true
+          git config --global --unset-all credential.helper 2>/dev/null || true
+          REPO_URL="https://github.com/${TARGET_REPO}.git"
+          EMPTY_REPOSITORY=$(cat "$STATE_DIR/empty-repository" 2>/dev/null || true)
+          if [ "$EMPTY_REPOSITORY" = "true" ]; then
+            BASE_SHA=$(cat "$STATE_DIR/base-sha" 2>/dev/null || true)
+            case "$BASE_SHA" in
+              ''|*[!0-9a-fA-F]*) fail "The base commit for the empty repository is missing." ;;
+            esac
+            PUSH_LOG=$(mktemp)
+            if ! git -c http.extraHeader="AUTHORIZATION: basic ${AUTH_B64}" \
+              push "$REPO_URL" "${BASE_SHA}:refs/heads/${DEFAULT_BRANCH}" >/dev/null 2>"$PUSH_LOG"; then
+              PUSH_ERROR=$(tr '\r\n\t' '   ' < "$PUSH_LOG" 2>/dev/null | tr -s ' ' | cut -c1-400 || true)
+              rm -f "$PUSH_LOG"
+              fail "Pushing the initial base branch failed: ${PUSH_ERROR:-git push failed.}"
+            fi
+            rm -f "$PUSH_LOG"
+          fi
+          PUSH_LOG=$(mktemp)
+          if ! git -c http.extraHeader="AUTHORIZATION: basic ${AUTH_B64}" \
+            push "$REPO_URL" "HEAD:refs/heads/${TASK_BRANCH}" >/dev/null 2>"$PUSH_LOG"; then
+            PUSH_ERROR=$(tr '\r\n\t' '   ' < "$PUSH_LOG" 2>/dev/null | tr -s ' ' | cut -c1-400 || true)
+            rm -f "$PUSH_LOG"
+            fail "Pushing the task branch failed: ${PUSH_ERROR:-git push failed.}"
+          fi
+          rm -f "$PUSH_LOG"
+          unset TARGET_TOKEN AUTH_B64
+          printf '%s' "true" > "$STATE_DIR/branch-pushed"
+          printf '%s' "Pushed branch ${TASK_BRANCH}." > "$STATE_DIR/push-message"
+          chmod 600 "$STATE_DIR/branch-pushed" "$STATE_DIR/push-message" 2>/dev/null || true
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+
       - name: Run checks
         id: checks
         if: success()
@@ -1493,7 +1791,8 @@ jobs:
           const fs = require('node:fs')
           const { execFileSync } = require('node:child_process')
           const changed = execFileSync('git', ['status', '--porcelain', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean)
-          const committed = execFileSync('git', ['diff', '--name-status', '-z', process.env.BASE_SHA, 'HEAD'], { encoding: 'utf8' }).split('\0').filter(Boolean)
+          const commits = execFileSync('git', ['rev-list', '--reverse', `${process.env.BASE_SHA}..HEAD`], { encoding: 'utf8' }).trim().split('\n').filter(Boolean)
+          const committed = commits.flatMap(commit => execFileSync('git', ['diff-tree', '--name-status', '-r', '-z', `${commit}^`, commit], { encoding: 'utf8' }).split('\0').filter(Boolean))
           const forbidden = /^(?:data|backups|dist|build|coverage|playwright-report|test-results|\.wrangler)(\/|$)|(^|\/)(?:\.env(?:\..*)?|\.dev\.vars(?:\..*)?|\.dart_tool|\.flutter-plugins(?:-dependencies)?|\.gradle|Pods|DerivedData|\.symlinks)(\/|$)|(^|\/)(?:android|ios)\/(?:[^/]+\/)*build(\/|$)|\.(?:apk|aab|ipa)$/i
           const essential = /(^|\/)(?:AndroidManifest\.xml|MainActivity\.(?:kt|java)|settings\.gradle(?:\.kts)?|build\.gradle(?:\.kts)?|pubspec\.yaml|package\.json|AGENTS\.md)$/i
           for (let index = 0; index < changed.length; index++) {

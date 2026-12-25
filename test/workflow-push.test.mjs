@@ -7,6 +7,7 @@ import test from 'node:test'
 
 const workflow = readFileSync(new URL('../.github/workflows/open-agent-hub.yml', import.meta.url), 'utf8')
 const commitStep = workflow.slice(workflow.indexOf('      - name: Commit and push changes'), workflow.indexOf('      - name: Create pull request'))
+const checkpointStep = workflow.slice(workflow.indexOf('      - name: Checkpoint task branch'), workflow.indexOf('      - name: Run checks'))
 
 test('clean task branch with an existing commit continues to push and PR', () => {
   const dir = mkdtempSync(join(tmpdir(), 'hub-push-'))
@@ -27,7 +28,10 @@ test('clean task branch with an existing commit continues to push and PR', () =>
 
     assert.match(commitStep, /if \[ "\$\(git rev-parse HEAD\)" = "\$BASE_SHA" \]; then/)
     assert.match(commitStep, /git merge-base --is-ancestor "\$BASE_SHA" HEAD/)
-    assert.match(commitStep, /\['diff', '--name-status', '-z', process\.env\.BASE_SHA, 'HEAD'\]/)
+    assert.match(commitStep, /\['rev-list', '--reverse'/)
+    assert.match(checkpointStep, /\['rev-list', '--reverse'/)
+    assert.match(checkpointStep, /if: always\(\)/)
+    assert.match(checkpointStep, /push "\$REPO_URL" "HEAD:refs\/heads\/\$\{TASK_BRANCH\}"/)
     assert.match(commitStep, /git -c http\.extraHeader="AUTHORIZATION: basic \$\{AUTH_B64\}" \\\s*push "\$REPO_URL" "HEAD:refs\/heads\/\$\{TASK_BRANCH\}"/)
     assert.match(workflow, /if: success\(\) && steps\.commit\.outputs\.pushed == 'true'/)
     assert.match(commitStep, /echo "pushed=true" >> "\$GITHUB_OUTPUT"/)
