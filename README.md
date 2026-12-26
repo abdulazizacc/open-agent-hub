@@ -64,7 +64,7 @@ npx wrangler d1 create open-agent-hub
 # Paste the returned database_id into wrangler.jsonc
 npm run db:migrate:remote
 npx wrangler secret put HUB_PASSWORD_HASH      # paste single pbkdf2-sha256$... line
-npx wrangler secret put HUB_GROQ_API_KEY       # optional: composer Improve request + dictation
+npx wrangler secret put HUB_GROQ_API_KEY       # optional: composer Enhance prompt + dictation
 npm run worker:deploy
 ```
 
@@ -90,10 +90,15 @@ themselves. The Groq key for these helpers is `HUB_GROQ_API_KEY`. Store it as a 
 HUB_GROQ_API_KEY`), or in `.env` for the local Node server / `.dev.vars` for local Worker preview.
 It is read server-side only and is never exposed in `VITE_*`, browser responses, or logs.
 
-- **Improve request** asks Groq to fix grammar, clarity, and directness only when needed while
-  preserving the draft's exact meaning and adding no new requirements or details. Input and
-  output are capped at 4,000 characters and tokens are capped with `max_completion_tokens`. The
-  result is shown in an editable **Suggested wording** box; your original draft stays in the
+- **Enhance prompt** asks Groq to rewrite your draft into a clearer, more actionable prompt
+  for an AI coding agent, fixing grammar, clarity, structure, and ambiguity. It makes implicit
+  goals, constraints, and acceptance criteria explicit only when they follow from the request;
+  it preserves every specific detail (file paths, commands, error messages, versions, names)
+  and does not invent new scope, features, requirements, technologies, or unrelated details.
+  Short requests stay concise; multi-part requests may use brief structure such as Goal,
+  Requirements, Constraints, and Verification when it helps. Input and output are capped at
+  4,000 characters and tokens are capped with `max_completion_tokens` (default 1,600). The
+  result is shown in an editable **Suggested prompt** box; your original draft stays in the
   composer until you choose **Use suggestion**, and **Discard** leaves it untouched.
 - **Microphone dictation** records up to 60 seconds in the browser using `MediaRecorder`, converts
   the clip to base64, and sends it to a dedicated size-limited route (2 MB audio / 3 MB request
@@ -270,7 +275,7 @@ the existing Secrets permission for provider keys.
 | `HUB_EXECUTION_CALLBACK_SECRET` | **Secret.** Authenticates GitHub Actions callbacks. |
 | `HUB_EXECUTION_RUNNER_SECRET` | **Secret.** Authenticates central runner context and token requests. |
 | `HUB_RUNNER_REPOSITORY`, `HUB_RUNNER_REF` | Central workflow repository and branch. |
-| `HUB_GROQ_API_KEY` | **Secret, optional.** Server-side Groq key for composer "Improve request" and microphone dictation; separate from model-pool keys. |
+| `HUB_GROQ_API_KEY` | **Secret, optional.** Server-side Groq key for composer "Enhance prompt" and microphone dictation; separate from model-pool keys. |
 | `HUB_GROQ_TEXT_MODEL`, `HUB_GROQ_TRANSCRIBE_MODEL` | Optional Groq model overrides (defaults `openai/gpt-oss-20b`, `whisper-large-v3-turbo`). |
 | `HUB_GROQ_API_BASE_URL` | Test-only override for the Groq API base URL; leave unset in production. |
 | `VITE_APP_NAME` | Public browser UI title. Never put secrets in `VITE_*`. |
@@ -305,7 +310,7 @@ hub and asks for dynamic next attempts without needing manual edits or legacy
 | `POST/PATCH/DELETE /api/github/model-pool/models[/:id]` | Add, update, enable/disable, or delete model entries. |
 | `PUT /api/github/model-pool/routing` | Save bounded retry, timeout, and cross-tag fallback settings. |
 | `POST /api/github/model-pool/test` | Test a provider key/model connection with configuration vs temporary failure classification. |
-| `POST /api/groq/improve` | Authenticated wording polish (`{ text }`); returns an editable `{ suggestion }` without changing drafts or creating tasks. |
+| `POST /api/groq/improve` | Authenticated prompt enhancement (`{ text }`) that returns an editable `{ suggestion }` without changing drafts or creating tasks. |
 | `POST /api/groq/transcribe` | Authenticated short-clip dictation (`{ audio, mimeType }`, base64, 2 MB decoded cap); returns `{ transcript }` without storing audio. |
 | `POST /api/migration/import` | Confirmed import of legacy browser `localStorage` data. |
 

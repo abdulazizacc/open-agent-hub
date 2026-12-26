@@ -30,7 +30,7 @@ export function ComposerAssist({ state }: ComposerAssistProps) {
   } = state
 
   const progressText = improving
-    ? 'Asking Groq for a small wording improvement…'
+    ? 'Asking Groq to enhance your prompt…'
     : recordingPhase === 'requesting'
       ? 'Waiting for microphone permission…'
       : recordingPhase === 'recording'
@@ -62,7 +62,7 @@ export function ComposerAssist({ state }: ComposerAssistProps) {
           aria-busy={improving}
         >
           <SparklesIcon width={16} height={16} />
-          <span>{improving ? 'Improving…' : 'Improve request'}</span>
+          <span>{improving ? 'Enhancing…' : 'Enhance prompt'}</span>
         </button>
         <button
           type="button"
@@ -87,10 +87,10 @@ export function ComposerAssist({ state }: ComposerAssistProps) {
         <div
           className="composer-assist-suggestion"
           role="region"
-          aria-label="Suggested wording"
+          aria-label="Suggested prompt"
         >
           <label htmlFor={suggestionId} className="composer-label">
-            Suggested wording
+            Suggested prompt
           </label>
           <textarea
             id={suggestionId}
@@ -102,8 +102,8 @@ export function ComposerAssist({ state }: ComposerAssistProps) {
           />
           <div className="composer-assist-suggestion-actions">
             <p id={`${suggestionId}-hint`} className="hint">
-              Only wording changes. Edit the suggestion before using it; your original draft
-              stays in place until you accept.
+              Groq may rewrite the wording and structure while keeping your details. Edit the
+              suggestion before using it; your original draft stays in place until you accept.
             </p>
             <div className="form-actions">
               <button

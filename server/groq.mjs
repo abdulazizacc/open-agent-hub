@@ -1,7 +1,7 @@
 // Shared Groq helper service used by the Node server and Cloudflare Worker.
 //
 // The browser never calls Groq and never receives HUB_GROQ_API_KEY. Authenticated
-// hub routes use this module for small wording polish and short voice dictation.
+// hub routes use this module for prompt enhancement and short voice dictation.
 // Audio is forwarded once to Groq and is never stored or logged.
 
 export const GROQ_DEFAULT_BASE_URL = 'https://api.groq.com/openai/v1'
@@ -9,7 +9,7 @@ export const GROQ_DEFAULT_TEXT_MODEL = 'openai/gpt-oss-20b'
 export const GROQ_DEFAULT_TRANSCRIBE_MODEL = 'whisper-large-v3-turbo'
 export const MAX_IMPROVE_INPUT_CHARS = 4000
 export const MAX_IMPROVE_OUTPUT_CHARS = 4000
-export const GROQ_MAX_COMPLETION_TOKENS = 1200
+export const GROQ_MAX_COMPLETION_TOKENS = 1600
 export const MAX_AUDIO_BYTES = 2 * 1024 * 1024
 export const MAX_IMPROVE_BODY_BYTES = 24 * 1024
 export const MAX_TRANSCRIBE_BODY_BYTES = 3 * 1024 * 1024
@@ -17,11 +17,12 @@ export const GROQ_IMPROVE_TIMEOUT_MS = 15_000
 export const GROQ_TRANSCRIBE_TIMEOUT_MS = 30_000
 
 const IMPROVE_INSTRUCTION = [
-  'Improve the wording of the user request below.',
-  'Preserve its exact meaning, scope, and intent.',
-  'Do not add requirements, features, steps, assumptions, or details that are not already present.',
-  'Only fix grammar, clarity, and directness when needed; if the request is already clear, return it unchanged.',
-  'Return only the improved request text with no preamble, quotes, or explanation.',
+  'Rewrite the user request below into a clearer, more actionable prompt for an AI coding agent.',
+  'Fix grammar, clarity, structure, and ambiguity.',
+  'Make implicit goals, constraints, and acceptance criteria explicit only when they follow from the request; do not invent new scope, features, requirements, technologies, or unrelated details.',
+  'Preserve every specific detail from the original, including file paths, commands, error messages, versions, and names.',
+  'Keep short requests concise; for multi-part requests, use brief structure such as Goal, Requirements, Constraints, and Verification when it helps.',
+  'Return only the rewritten prompt with no preamble, quotes, or explanation.',
 ].join(' ')
 
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/

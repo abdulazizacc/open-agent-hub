@@ -824,7 +824,7 @@ export default function ConversationDetailPage() {
           ? 'A request is already queued in this conversation. Run task is available when it finishes.'
           : 'A task is waiting for approval. Run task is available when it is completed or cancelled.'
   } else if (assist.busy) {
-    runDisabledReason = 'Finish the current wording or recording action before running a task.'
+    runDisabledReason = 'Finish the current enhancement or recording action before running a task.'
   }
   const composerDescribedBy = runDisabledReason
     ? 'conversation-composer-help conversation-run-reason'

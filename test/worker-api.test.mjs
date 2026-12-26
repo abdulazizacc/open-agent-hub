@@ -254,8 +254,11 @@ test('Worker proxies Groq composer assistance with auth, validation, and safe er
     assert.equal(improveRequest.headers.authorization, `Bearer ${MOCK_GROQ_KEY}`)
     const improvePayload = JSON.parse(improveRequest.text)
     assert.equal(improvePayload.model, 'openai/gpt-oss-20b')
+    assert.match(improvePayload.messages[0].content, /Rewrite the user request/)
+    assert.match(improvePayload.messages[0].content, /actionable prompt/)
+    assert.doesNotMatch(improvePayload.messages[0].content, /Only fix grammar/)
     assert.equal(improvePayload.messages[1].content, 'rename title')
-    assert.ok(improvePayload.max_completion_tokens > 0)
+    assert.equal(improvePayload.max_completion_tokens, 1600)
 
     const transcribeRequest = mockServer.requests[1]
     assert.equal(transcribeRequest.url, '/audio/transcriptions')

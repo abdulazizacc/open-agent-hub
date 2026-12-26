@@ -21,7 +21,7 @@
 	],
 	// Optional plain (non-secret) Worker variables. Put HUB_PASSWORD_HASH,
 	// HUB_GITHUB_CLIENT_SECRET, HUB_GITHUB_APP_PRIVATE_KEY, and
-	// HUB_GROQ_API_KEY (optional, for composer Improve request/dictation) in
+	// HUB_GROQ_API_KEY (optional, for composer Enhance prompt/dictation) in
 	// Wrangler secrets, never here or in VITE_* variables.
 	// The public GitHub App identifiers may be plain vars. GitHub integration
 	// stays off unless all five required HUB_GITHUB_* values are present.

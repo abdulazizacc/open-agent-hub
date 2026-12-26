@@ -337,7 +337,7 @@ export function useComposerAssist({
     } catch (caught) {
       if (!mountedRef.current || generation !== generationRef.current) return
       setError(
-        errorText(caught, 'Could not improve the request. Your draft was not changed.'),
+        errorText(caught, 'Could not enhance the prompt. Your draft was not changed.'),
       )
     } finally {
       if (generation === generationRef.current) {
