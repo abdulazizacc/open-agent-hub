@@ -1350,30 +1350,79 @@ jobs:
           const { execFileSync } = require('node:child_process')
           const changed = execFileSync('git', ['status', '--porcelain', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean)
           const commits = execFileSync('git', ['rev-list', '--reverse', `${process.env.BASE_SHA}..HEAD`], { encoding: 'utf8' }).trim().split('\n').filter(Boolean)
-          const committed = commits.flatMap(commit => execFileSync('git', ['diff-tree', '--name-status', '-r', '-z', `${commit}^`, commit], { encoding: 'utf8' }).split('\0').filter(Boolean))
           const forbidden = /^(?:data|backups|dist|build|coverage|playwright-report|test-results|\.wrangler)(\/|$)|(^|\/)(?:\.env(?:\..*)?|\.dev\.vars(?:\..*)?|\.dart_tool|\.flutter-plugins(?:-dependencies)?|\.gradle|Pods|DerivedData|\.symlinks)(\/|$)|(^|\/)(?:android|ios)\/(?:[^/]+\/)*build(\/|$)|\.(?:apk|aab|ipa)$/i
           const essential = /(^|\/)(?:AndroidManifest\.xml|MainActivity\.(?:kt|java)|settings\.gradle(?:\.kts)?|build\.gradle(?:\.kts)?|pubspec\.yaml|package\.json|AGENTS\.md)$/i
+          const movableEssential = /(^|\/)MainActivity\.(?:kt|java)$/i
+          const androidMainSource = /^android\/app\/src\/main\/(?:java|kotlin)\//
+          const sameBaseName = (left, right) => left.split('/').pop().toLowerCase() === right.split('/').pop().toLowerCase()
+          const isMainActivityRelocation = (from, candidates, exists) =>
+            movableEssential.test(from) &&
+            [...candidates].some(
+              (candidate) =>
+                candidate !== from &&
+                androidMainSource.test(candidate) &&
+                sameBaseName(candidate, from) &&
+                exists(candidate),
+            )
+          const hasWorkingFile = (name) => {
+            try {
+              const stat = fs.statSync(name)
+              return stat.isFile() && stat.size > 0
+            } catch {
+              return false
+            }
+          }
+          const untracked = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean)
+          const workingReplacements = new Set(untracked.filter((name) => androidMainSource.test(name)))
+          for (let index = 0; index < changed.length; index++) {
+            const record = changed[index]
+            const status = record.slice(0, 2)
+            const name = record.slice(3)
+            if (!status.includes('D') && androidMainSource.test(name)) workingReplacements.add(name)
+            if (status.includes('R') || status.includes('C')) index++
+          }
           for (let index = 0; index < changed.length; index++) {
             const record = changed[index]
             const status = record.slice(0, 2)
             const name = record.slice(3)
             if (forbidden.test(name)) throw new Error(`Generated or private file in changes: ${name}`)
-            if (status.includes('D') && essential.test(name)) throw new Error(`Essential project file deleted: ${name}`)
             if (status.includes('R') || status.includes('C')) {
               const previousName = changed[++index]
               if (previousName && forbidden.test(previousName)) throw new Error(`Generated or private file in changes: ${previousName}`)
-              if (status.includes('R') && previousName && essential.test(previousName)) throw new Error(`Essential project file renamed: ${previousName}`)
+              if (status.includes('R') && previousName && essential.test(previousName) && !isMainActivityRelocation(previousName, workingReplacements, hasWorkingFile)) throw new Error(`Essential project file renamed: ${previousName}`)
+              continue
             }
+            if (status.includes('D') && essential.test(name) && !isMainActivityRelocation(name, workingReplacements, hasWorkingFile)) throw new Error(`Essential project file deleted: ${name}`)
           }
-          for (let index = 0; index < committed.length; index++) {
-            const status = committed[index]
-            const name = committed[++index]
-            if (forbidden.test(name)) throw new Error(`Generated or private file in committed changes: ${name}`)
-            if (status.startsWith('D') && essential.test(name)) throw new Error(`Essential project file deleted: ${name}`)
-            if (status.startsWith('R') || status.startsWith('C')) {
-              const previousName = committed[++index]
-              if (previousName && forbidden.test(previousName)) throw new Error(`Generated or private file in committed changes: ${previousName}`)
-              if (status.startsWith('R') && previousName && essential.test(previousName)) throw new Error(`Essential project file renamed: ${previousName}`)
+          for (const commit of commits) {
+            const entries = execFileSync('git', ['diff-tree', '--name-status', '-r', '-z', `${commit}^`, commit], { encoding: 'utf8' }).split('\0').filter(Boolean)
+            const tree = new Set(execFileSync('git', ['ls-tree', '-r', '--name-only', '-z', commit], { encoding: 'utf8' }).split('\0').filter(Boolean))
+            const replacementSet = new Set()
+            const records = []
+            for (let index = 0; index < entries.length; index++) {
+              const status = entries[index]
+              const name = entries[++index]
+              const renamed = status.startsWith('R') || status.startsWith('C')
+              const previousName = renamed ? entries[++index] : null
+              records.push({ status, name, previousName })
+              const destination = renamed ? previousName : name
+              if (!status.startsWith('D') && destination && androidMainSource.test(destination)) replacementSet.add(destination)
+            }
+            const hasCommittedFile = (name) => {
+              if (!tree.has(name)) return false
+              try {
+                return Number(execFileSync('git', ['cat-file', '-s', `${commit}:${name}`], { encoding: 'utf8' }).trim()) > 0
+              } catch {
+                return false
+              }
+            }
+            for (const { status, name, previousName } of records) {
+              if (forbidden.test(name)) throw new Error(`Generated or private file in committed changes: ${name}`)
+              if (status.startsWith('D') && essential.test(name) && !isMainActivityRelocation(name, replacementSet, hasCommittedFile)) throw new Error(`Essential project file deleted: ${name}`)
+              if (status.startsWith('R') || status.startsWith('C')) {
+                if (previousName && forbidden.test(previousName)) throw new Error(`Generated or private file in committed changes: ${previousName}`)
+                if (status.startsWith('R') && essential.test(name) && !isMainActivityRelocation(name, replacementSet, hasCommittedFile)) throw new Error(`Essential project file renamed: ${name}`)
+              }
             }
           }
           let metadata
@@ -1864,30 +1913,79 @@ jobs:
           const { execFileSync } = require('node:child_process')
           const changed = execFileSync('git', ['status', '--porcelain', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean)
           const commits = execFileSync('git', ['rev-list', '--reverse', `${process.env.BASE_SHA}..HEAD`], { encoding: 'utf8' }).trim().split('\n').filter(Boolean)
-          const committed = commits.flatMap(commit => execFileSync('git', ['diff-tree', '--name-status', '-r', '-z', `${commit}^`, commit], { encoding: 'utf8' }).split('\0').filter(Boolean))
           const forbidden = /^(?:data|backups|dist|build|coverage|playwright-report|test-results|\.wrangler)(\/|$)|(^|\/)(?:\.env(?:\..*)?|\.dev\.vars(?:\..*)?|\.dart_tool|\.flutter-plugins(?:-dependencies)?|\.gradle|Pods|DerivedData|\.symlinks)(\/|$)|(^|\/)(?:android|ios)\/(?:[^/]+\/)*build(\/|$)|\.(?:apk|aab|ipa)$/i
           const essential = /(^|\/)(?:AndroidManifest\.xml|MainActivity\.(?:kt|java)|settings\.gradle(?:\.kts)?|build\.gradle(?:\.kts)?|pubspec\.yaml|package\.json|AGENTS\.md)$/i
+          const movableEssential = /(^|\/)MainActivity\.(?:kt|java)$/i
+          const androidMainSource = /^android\/app\/src\/main\/(?:java|kotlin)\//
+          const sameBaseName = (left, right) => left.split('/').pop().toLowerCase() === right.split('/').pop().toLowerCase()
+          const isMainActivityRelocation = (from, candidates, exists) =>
+            movableEssential.test(from) &&
+            [...candidates].some(
+              (candidate) =>
+                candidate !== from &&
+                androidMainSource.test(candidate) &&
+                sameBaseName(candidate, from) &&
+                exists(candidate),
+            )
+          const hasWorkingFile = (name) => {
+            try {
+              const stat = fs.statSync(name)
+              return stat.isFile() && stat.size > 0
+            } catch {
+              return false
+            }
+          }
+          const untracked = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean)
+          const workingReplacements = new Set(untracked.filter((name) => androidMainSource.test(name)))
+          for (let index = 0; index < changed.length; index++) {
+            const record = changed[index]
+            const status = record.slice(0, 2)
+            const name = record.slice(3)
+            if (!status.includes('D') && androidMainSource.test(name)) workingReplacements.add(name)
+            if (status.includes('R') || status.includes('C')) index++
+          }
           for (let index = 0; index < changed.length; index++) {
             const record = changed[index]
             const status = record.slice(0, 2)
             const name = record.slice(3)
             if (forbidden.test(name)) throw new Error(`Generated or private file in changes: ${name}`)
-            if (status.includes('D') && essential.test(name)) throw new Error(`Essential project file deleted: ${name}`)
             if (status.includes('R') || status.includes('C')) {
               const previousName = changed[++index]
               if (previousName && forbidden.test(previousName)) throw new Error(`Generated or private file in changes: ${previousName}`)
-              if (status.includes('R') && previousName && essential.test(previousName)) throw new Error(`Essential project file renamed: ${previousName}`)
+              if (status.includes('R') && previousName && essential.test(previousName) && !isMainActivityRelocation(previousName, workingReplacements, hasWorkingFile)) throw new Error(`Essential project file renamed: ${previousName}`)
+              continue
             }
+            if (status.includes('D') && essential.test(name) && !isMainActivityRelocation(name, workingReplacements, hasWorkingFile)) throw new Error(`Essential project file deleted: ${name}`)
           }
-          for (let index = 0; index < committed.length; index++) {
-            const status = committed[index]
-            const name = committed[++index]
-            if (forbidden.test(name)) throw new Error(`Generated or private file in committed changes: ${name}`)
-            if (status.startsWith('D') && essential.test(name)) throw new Error(`Essential project file deleted: ${name}`)
-            if (status.startsWith('R') || status.startsWith('C')) {
-              const previousName = committed[++index]
-              if (previousName && forbidden.test(previousName)) throw new Error(`Generated or private file in committed changes: ${previousName}`)
-              if (status.startsWith('R') && previousName && essential.test(previousName)) throw new Error(`Essential project file renamed: ${previousName}`)
+          for (const commit of commits) {
+            const entries = execFileSync('git', ['diff-tree', '--name-status', '-r', '-z', `${commit}^`, commit], { encoding: 'utf8' }).split('\0').filter(Boolean)
+            const tree = new Set(execFileSync('git', ['ls-tree', '-r', '--name-only', '-z', commit], { encoding: 'utf8' }).split('\0').filter(Boolean))
+            const replacementSet = new Set()
+            const records = []
+            for (let index = 0; index < entries.length; index++) {
+              const status = entries[index]
+              const name = entries[++index]
+              const renamed = status.startsWith('R') || status.startsWith('C')
+              const previousName = renamed ? entries[++index] : null
+              records.push({ status, name, previousName })
+              const destination = renamed ? previousName : name
+              if (!status.startsWith('D') && destination && androidMainSource.test(destination)) replacementSet.add(destination)
+            }
+            const hasCommittedFile = (name) => {
+              if (!tree.has(name)) return false
+              try {
+                return Number(execFileSync('git', ['cat-file', '-s', `${commit}:${name}`], { encoding: 'utf8' }).trim()) > 0
+              } catch {
+                return false
+              }
+            }
+            for (const { status, name, previousName } of records) {
+              if (forbidden.test(name)) throw new Error(`Generated or private file in committed changes: ${name}`)
+              if (status.startsWith('D') && essential.test(name) && !isMainActivityRelocation(name, replacementSet, hasCommittedFile)) throw new Error(`Essential project file deleted: ${name}`)
+              if (status.startsWith('R') || status.startsWith('C')) {
+                if (previousName && forbidden.test(previousName)) throw new Error(`Generated or private file in committed changes: ${previousName}`)
+                if (status.startsWith('R') && essential.test(name) && !isMainActivityRelocation(name, replacementSet, hasCommittedFile)) throw new Error(`Essential project file renamed: ${name}`)
+              }
             }
           }
           let metadata

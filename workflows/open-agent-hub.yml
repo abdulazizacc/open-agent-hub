@@ -1439,11 +1439,47 @@ jobs:
           const changed = execFileSync('git', ['status', '--porcelain', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean)
           const forbidden = /(^|\/)(?:\.env(?:\..*)?|\.dev\.vars(?:\..*)?|\.wrangler|data|backups|dist|build|coverage|playwright-report|test-results|\.dart_tool|\.gradle|Pods|DerivedData|\.symlinks)(\/|$)|\.(?:apk|aab|ipa)$/i
           const essential = /(^|\/)(?:AndroidManifest\.xml|MainActivity\.(?:kt|java)|settings\.gradle(?:\.kts)?|build\.gradle(?:\.kts)?|pubspec\.yaml|package\.json|AGENTS\.md)$/i
-          for (const record of changed) {
+          const movableEssential = /(^|\/)MainActivity\.(?:kt|java)$/i
+          const androidMainSource = /^android\/app\/src\/main\/(?:java|kotlin)\//
+          const sameBaseName = (left, right) => left.split('/').pop().toLowerCase() === right.split('/').pop().toLowerCase()
+          const isMainActivityRelocation = (from, candidates, exists) =>
+            movableEssential.test(from) &&
+            [...candidates].some(
+              (candidate) =>
+                candidate !== from &&
+                androidMainSource.test(candidate) &&
+                sameBaseName(candidate, from) &&
+                exists(candidate),
+            )
+          const hasWorkingFile = (name) => {
+            try {
+              const stat = fs.statSync(name)
+              return stat.isFile() && stat.size > 0
+            } catch {
+              return false
+            }
+          }
+          const untracked = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean)
+          const workingReplacements = new Set(untracked.filter((name) => androidMainSource.test(name)))
+          for (let index = 0; index < changed.length; index++) {
+            const record = changed[index]
+            const status = record.slice(0, 2)
+            const name = record.slice(3)
+            if (!status.includes('D') && androidMainSource.test(name)) workingReplacements.add(name)
+            if (status.includes('R') || status.includes('C')) index++
+          }
+          for (let index = 0; index < changed.length; index++) {
+            const record = changed[index]
             const status = record.slice(0, 2)
             const name = record.slice(3)
             if (forbidden.test(name)) throw new Error(`Generated or private file in changes: ${name}`)
-            if (status.includes('D') && essential.test(name)) throw new Error(`Essential project file deleted: ${name}`)
+            if (status.includes('R') || status.includes('C')) {
+              const previousName = changed[++index]
+              if (previousName && forbidden.test(previousName)) throw new Error(`Generated or private file in changes: ${previousName}`)
+              if (status.includes('R') && previousName && essential.test(previousName) && !isMainActivityRelocation(previousName, workingReplacements, hasWorkingFile)) throw new Error(`Essential project file renamed: ${previousName}`)
+              continue
+            }
+            if (status.includes('D') && essential.test(name) && !isMainActivityRelocation(name, workingReplacements, hasWorkingFile)) throw new Error(`Essential project file deleted: ${name}`)
           }
           let metadata
           try { metadata = JSON.parse(fs.readFileSync('.open-agent-hub-result.json', 'utf8')) } catch { metadata = null }
