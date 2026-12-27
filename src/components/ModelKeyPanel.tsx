@@ -455,20 +455,20 @@ export function ModelKeyPanel() {
         ...(discoverKey.trim() ? { apiKey: discoverKey.trim() } : {}),
       })
       if (response.ok) {
-        const freeModels = response.models.filter((entry) => entry.isFree)
+        const liveModels = response.models.filter((entry) => entry.isFree)
         setDiscoveredModels((current) => ({
           ...current,
-          [modelForm.provider]: freeModels,
+          [modelForm.provider]: liveModels,
         }))
         setDiscoverMessage(
-          freeModels.length > 0
-            ? `Loaded ${freeModels.length} free model${freeModels.length === 1 ? '' : 's'} from ${response.provider}.`
-            : `No free models were reported by ${response.provider}'s live catalog. Enter a free-tier model id manually if the provider offers one.`,
+          liveModels.length > 0
+            ? `Loaded ${liveModels.length} live model${liveModels.length === 1 ? '' : 's'} from ${response.provider}.`
+            : `No free-tier models were reported by ${response.provider}'s live catalog. Enter a model id manually if the provider offers one.`,
         )
-        if (freeModels.length > 0) {
+        if (liveModels.length > 0) {
           setModelForm((current) => ({
             ...current,
-            modelId: current.modelId || freeModels[0].modelId,
+            modelId: current.modelId || liveModels[0].modelId,
           }))
           setDiscoverKey('')
         }
@@ -519,7 +519,7 @@ export function ModelKeyPanel() {
       if (response.stored) {
         const failed = response.results.filter((result) => !result.ok).length
         const catalogSummary = [
-          `added ${response.discoveredCount ?? 0} free live model${(response.discoveredCount ?? 0) === 1 ? '' : 's'}`,
+          `added ${response.discoveredCount ?? 0} live model${(response.discoveredCount ?? 0) === 1 ? '' : 's'}`,
         ]
         if ((response.staleCount ?? 0) > 0) {
           catalogSummary.push(
@@ -752,13 +752,15 @@ export function ModelKeyPanel() {
           <p className="hint">
             Save up to three write-only API keys per provider, then add the provider models the
             hub may route tasks to. Saving or rotating a key fetches that provider&apos;s live
-            model catalog and imports free or zero-price models automatically; retired models
-            disappear from routing, and you can also fetch the free catalog models or enter a
-            free-tier model id by hand when the catalog does not publish pricing. The hub only
-            stores metadata and a masked key hint in its database; raw keys are written to
-            GitHub Actions secrets and never returned here. Each task routes by capability tags,
-            enabled state, and priority, then falls back on rate limits, transient provider
-            errors, timeouts, and unavailable models.
+            model catalog and imports live models automatically: free or zero-price models are
+            imported where catalogs publish pricing, and free-tier providers whose catalogs do
+            not publish pricing (Google Gemini, NVIDIA NIM) have all live models imported without
+            a pricing check. Retired models disappear from routing, and you can also fetch the
+            live catalog or enter a provider model id by hand. The hub only stores metadata and a
+            masked key hint in its database; raw keys are written to GitHub Actions secrets and
+            never returned here. Each task routes by capability tags, enabled state, and
+            priority, then falls back on rate limits, transient provider errors, timeouts, and
+            unavailable models.
           </p>
         </div>
       </div>
@@ -1118,9 +1120,10 @@ export function ModelKeyPanel() {
                     ))}
                   </datalist>
                   <p className="hint">
-                    Use Fetch live models to load free models from the current catalog, or enter
-                    a free-tier provider model id by hand when pricing or free markers are not
-                    published. Saving a provider key also imports free live models automatically.
+                    Use Fetch live models to load models from the current catalog, or enter a
+                    free-tier provider model id by hand. Saving a provider key also imports live
+                    models automatically, including free-tier providers whose catalogs do not
+                    publish pricing.
                   </p>
                   <div className="button-row" style={{ marginTop: '0.35rem' }}>
                     {!modelFormProvider?.supportsPublicCatalog ? (
@@ -1392,8 +1395,8 @@ export function ModelKeyPanel() {
                     ))}
                   </datalist>
                   <p className="hint">
-                    Enter a free-tier provider model id. Configured pool models and live-fetched
-                    free models appear as suggestions.
+                    Enter a provider model id. Configured pool models and live-fetched models
+                    appear as suggestions.
                   </p>
                   {testErrors.model ? (
                     <p className="field-error">{testErrors.model}</p>

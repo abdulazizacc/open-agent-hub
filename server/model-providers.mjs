@@ -46,6 +46,8 @@ const PROVIDER_DEFINITIONS = [
     keyPrefixes: ['AIza'],
     modelsEndpoint: 'https://generativelanguage.googleapis.com/v1beta/models',
     supportsPublicCatalog: false,
+    // Catalog entries do not publish pricing; the provider offers a free tier.
+    assumesFreeTier: true,
   },
   {
     id: 'nvidia',
@@ -57,6 +59,8 @@ const PROVIDER_DEFINITIONS = [
     keyPrefixes: ['nvapi-'],
     modelsEndpoint: 'https://integrate.api.nvidia.com/v1/models',
     supportsPublicCatalog: false,
+    // Catalog entries do not publish pricing; the provider offers a free tier.
+    assumesFreeTier: true,
   },
 ]
 
@@ -90,6 +94,7 @@ export function publicModelProvider(provider) {
     keyHint: provider.keyHint,
     maxCredentials: MAX_CREDENTIAL_SLOTS,
     supportsPublicCatalog: Boolean(provider.supportsPublicCatalog),
+    assumesFreeTier: Boolean(provider.assumesFreeTier),
   }
 }
 

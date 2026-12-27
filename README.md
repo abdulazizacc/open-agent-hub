@@ -186,24 +186,23 @@ Mutations require the same CSRF token and Origin checks as other hub routes.
      written to the hub repository's GitHub Actions secrets, never returned to the browser, and
      only metadata plus a masked key hint are stored in D1.
      No model IDs are hardcoded in the hub. Saving a key fetches that provider's live catalog and
-     imports up to 40 provider-reported free models (models whose id/name ends in `:free` or
-     `-free`, or whose catalog pricing is zero for both prompt and completion). Paid models are
-     never imported automatically, and catalogs that do not publish pricing or free markers
-     (Google Gemini, NVIDIA NIM) do not get guessed models imported. Existing model
-     settings, including disabled models, priority, and tags, are preserved. Models for that
-     provider that are missing from the live catalog are marked unavailable and skipped by
-     routing instead of being retried; they are restored automatically if they reappear in a
-     later catalog fetch. Catalog names provide conservative capability hints; otherwise models
-     remain general. Healthy general models at the same priority are spread across different task
-     prompts.
+     imports live models automatically for every provider (up to 40 per save). For providers whose
+     catalogs publish pricing (OpenCode, OpenRouter), only free models are imported (ids ending in
+     `:free` or `-free`, or zero prompt/completion pricing). Google Gemini and NVIDIA NIM are
+     treated as free-tier providers: their catalogs do not publish pricing, so all of their live
+     catalog models are imported without a pricing check. Existing model settings, including
+     disabled models, priority, and tags, are preserved. Models for that provider that are missing
+     from the live catalog are marked unavailable and skipped by routing instead of being retried;
+     they are restored automatically if they reappear in a later catalog fetch. Catalog names
+     provide conservative capability hints; otherwise models remain general. Healthy general
+     models at the same priority are spread across different task prompts.
    - Add multiple model entries per provider with a display name, enabled flag, priority (lower runs
      first among equally matching models), and capability tags (`general`, `coding`, `planning`, `fast`, `simple`, `review`,
-     `docs`). Use **Fetch live models** with a pasted key to load the provider's current free
-     catalog models and pick a returned id, or enter a free-tier provider model id by hand when
-     the catalog does not publish pricing/free markers. Catalogs change over time, so refresh
-     discovery or use **Test connection** to verify a model id. Enabled models with a valid saved
-     credential participate in routing; models marked invalid by validation or catalog
-     reconciliation are skipped.
+     `docs`). Use **Fetch live models** with a pasted key to load models from the provider's current
+     catalog and pick a returned id, or enter a provider model id by hand. Catalogs change over
+     time, so refresh discovery or use **Test connection** to verify a model id. Enabled models with
+     a valid saved credential participate in routing; models marked invalid by validation or
+     catalog reconciliation are skipped.
    - Adjust the per-model timeout (30–3600 seconds) and whether to fall back across enabled models
      that do not match the task's capability tags. Every eligible model is planned within the
      8,400-second watchdog budget; unused time carries forward to later models.

@@ -523,6 +523,7 @@ export async function discoverProviderModels({
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
     const isGemini = provider.id === 'gemini'
+    const assumesFreeTier = Boolean(provider.assumesFreeTier)
     const url = resolveEndpoint(provider.modelsEndpoint, baseUrl)
     const headers = { Accept: 'application/json' }
     if (trimmedKey) {
@@ -575,9 +576,9 @@ export async function discoverProviderModels({
           return {
             modelId,
             label: typeof entry.displayName === 'string' && entry.displayName ? entry.displayName : bare,
-            // Gemini's catalog does not publish per-model pricing. Do not guess
-            // free-tier access from model names.
-            isFree: false,
+            // Gemini's catalog does not publish per-model pricing; the provider
+            // offers a free tier, so all catalog models are free-tier eligible.
+            isFree: assumesFreeTier,
           }
         })
     } else if (Array.isArray(body?.data)) {
@@ -587,6 +588,7 @@ export async function discoverProviderModels({
           const bare = entry.id
           const modelId = `${provider.id}/${bare}`
           const isFree =
+            assumesFreeTier ||
             /:free$/i.test(bare) ||
             /-free$/i.test(bare) ||
             (entry.pricing &&

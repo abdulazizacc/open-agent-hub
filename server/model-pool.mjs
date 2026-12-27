@@ -203,12 +203,13 @@ export const CATALOG_MISSING_VALIDATION_MESSAGE =
 
 /**
  * Plan how a successful live catalog fetch changes a provider's model pool.
- * Only provider-reported free models (free markers or zero prompt/completion
+ * Provider-reported free models (free markers or zero prompt/completion
  * pricing) are imported up to the cap. Providers whose catalogs do not publish
- * pricing or free markers (Gemini, NVIDIA) do not get guessed models
- * imported. Existing entries absent from the live catalog are marked stale
- * without deleting user configuration, and previously stale entries that
- * reappear are restored.
+ * pricing or free markers but offer a free tier (Gemini, NVIDIA) have all
+ * their live catalog models treated as free-tier eligible and imported without
+ * a pricing check. Existing entries absent from the live catalog are marked
+ * stale without deleting user configuration, and previously stale entries
+ * that reappear are restored.
  */
 export function planCatalogReconciliation({
   providerId,
@@ -223,6 +224,7 @@ export function planCatalogReconciliation({
   if (!provider) {
     return { applied: false, newModels: [], staleModels: [], restoredModels: [], catalogSize: 0 }
   }
+  const assumesFreeTier = Boolean(provider.assumesFreeTier)
   const catalogIds = new Set()
   const entries = []
   for (const model of discovered.models) {
@@ -233,7 +235,7 @@ export function planCatalogReconciliation({
       modelId,
       label:
         typeof model?.label === 'string' && model.label.trim() ? model.label.trim() : modelId,
-      isFree: Boolean(model?.isFree),
+      isFree: assumesFreeTier || Boolean(model?.isFree),
     })
   }
   entries.sort((a, b) => {

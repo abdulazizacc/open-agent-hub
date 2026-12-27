@@ -41,6 +41,7 @@ const OPENROUTER_KEY_2 = 'sk-or-v1-pool-openrouter-secret-key-2-abcdef123456'
 const OPENROUTER_KEY_3 = 'sk-or-v1-pool-openrouter-secret-key-3-fedcba654321'
 const OPENROUTER_ROTATED = 'sk-or-v1-pool-openrouter-rotated-key-9876543210'
 const GEMINI_KEY = 'AIzaPoolGeminiSecretKey1234567890'
+const NVIDIA_KEY = 'nvapi-pool-nvidia-secret-key-1234567890'
 const OPENROUTER_MODEL = 'openrouter/deepseek/deepseek-v4.1-flash'
 const OPENROUTER_MODEL_2 = 'openrouter/anthropic/claude-test-model'
 const GEMINI_MODEL = 'google/gemini-3.8-flash'
@@ -227,6 +228,48 @@ test('saving a key imports the live catalog, retires missing models, and restore
     const back = status.body.models.find((entry) => entry.id === freeModel.id)
     assert.equal(back.validationStatus, 'unknown')
     assert.equal(back.enabled, false)
+  } finally {
+    await server.close()
+  }
+})
+
+test('saving Gemini and NVIDIA keys imports their live catalog models without pricing checks', async () => {
+  const modelFetch = async (url) => {
+    const target = String(url)
+    if (target.includes('generativelanguage.googleapis.com')) {
+      return mockProviderResponse(200, {
+        models: [
+          { name: 'models/gemini-live', displayName: 'Gemini Live' },
+          { name: 'models/gemini-live-pro', displayName: 'Gemini Live Pro' },
+        ],
+      })
+    }
+    if (target.includes('integrate.api.nvidia.com')) {
+      return mockProviderResponse(200, {
+        data: [
+          { id: 'meta/llama-live', name: 'Llama Live' },
+          { id: 'mistralai/mistral-live', name: 'Mistral Live' },
+        ],
+      })
+    }
+    return mockProviderResponse(404, { error: 'not found' })
+  }
+  const { server, client } = await setupPoolServer({ modelFetch })
+  try {
+    const gemini = await saveCredential(client, { provider: 'gemini', apiKey: GEMINI_KEY })
+    assert.equal(gemini.status, 200, JSON.stringify(gemini.body))
+    assert.equal(gemini.body.discoveredCount, 2)
+
+    const nvidia = await saveCredential(client, { provider: 'nvidia', apiKey: NVIDIA_KEY })
+    assert.equal(nvidia.status, 200, JSON.stringify(nvidia.body))
+    assert.equal(nvidia.body.discoveredCount, 2)
+
+    const status = await client.request('/api/github/model-pool')
+    const modelIds = status.body.models.map((entry) => entry.modelId)
+    assert.ok(modelIds.includes('google/gemini-live'))
+    assert.ok(modelIds.includes('google/gemini-live-pro'))
+    assert.ok(modelIds.includes('nvidia/meta/llama-live'))
+    assert.ok(modelIds.includes('nvidia/mistralai/mistral-live'))
   } finally {
     await server.close()
   }
@@ -541,6 +584,30 @@ test('model pool discovery validates input and returns live catalog results with
     assert.equal(missingKey.status, 200)
     assert.equal(missingKey.body.ok, false)
     assert.equal(missingKey.body.code, 'invalid_key')
+
+    nextResponse = mockProviderResponse(200, {
+      models: [{ name: 'models/gemini-live', displayName: 'Gemini Live' }],
+    })
+    const geminiDiscovered = await client.request('/api/github/model-pool/discover', {
+      method: 'POST',
+      body: { provider: 'gemini', apiKey: GEMINI_KEY },
+    })
+    assert.equal(geminiDiscovered.status, 200, JSON.stringify(geminiDiscovered.body))
+    assert.deepEqual(geminiDiscovered.body.models, [
+      { modelId: 'google/gemini-live', label: 'Gemini Live', isFree: true },
+    ])
+
+    nextResponse = mockProviderResponse(200, {
+      data: [{ id: 'meta/llama-live', name: 'Llama Live' }],
+    })
+    const nvidiaDiscovered = await client.request('/api/github/model-pool/discover', {
+      method: 'POST',
+      body: { provider: 'nvidia', apiKey: NVIDIA_KEY },
+    })
+    assert.equal(nvidiaDiscovered.status, 200, JSON.stringify(nvidiaDiscovered.body))
+    assert.deepEqual(nvidiaDiscovered.body.models, [
+      { modelId: 'nvidia/meta/llama-live', label: 'Llama Live', isFree: true },
+    ])
 
     nextResponse = mockProviderResponse(401, { error: 'invalid api key' })
     const rejected = await client.request('/api/github/model-pool/discover', {
@@ -1105,8 +1172,8 @@ test('provider metadata exposes no hardcoded models and requires explicit model 
   assert.equal(normalizeModelForProvider('openrouter', OPENCODE_MODEL), null)
 })
 
-test('catalog reconciliation imports only provider-reported free models and respects the cap', () => {
-  const paidOnly = planCatalogReconciliation({
+test('catalog reconciliation imports free models where priced and all free-tier provider models', () => {
+  const geminiFreeTier = planCatalogReconciliation({
     providerId: 'gemini',
     discovered: {
       ok: true,
@@ -1114,9 +1181,29 @@ test('catalog reconciliation imports only provider-reported free models and resp
     },
     existingModels: [],
   })
-  assert.equal(paidOnly.applied, true)
-  assert.equal(paidOnly.newModels.length, 0)
-  assert.equal(paidOnly.catalogSize, 1)
+  assert.equal(geminiFreeTier.applied, true)
+  assert.deepEqual(
+    geminiFreeTier.newModels.map((entry) => entry.modelId),
+    ['google/gemini-custom-model'],
+  )
+  assert.equal(geminiFreeTier.catalogSize, 1)
+
+  const nvidiaFreeTier = planCatalogReconciliation({
+    providerId: 'nvidia',
+    discovered: {
+      ok: true,
+      models: [
+        { modelId: 'nvidia/meta/llama-live', label: 'Llama Live', isFree: false },
+        { modelId: 'nvidia/mistralai/mistral-live', label: 'Mistral Live', isFree: false },
+      ],
+    },
+    existingModels: [],
+  })
+  assert.equal(nvidiaFreeTier.applied, true)
+  assert.deepEqual(
+    nvidiaFreeTier.newModels.map((entry) => entry.modelId),
+    ['nvidia/meta/llama-live', 'nvidia/mistralai/mistral-live'],
+  )
 
   const mixed = planCatalogReconciliation({
     providerId: 'openrouter',
@@ -1180,10 +1267,11 @@ test('UI panels render configured and disabled states and separate configuration
   assert.match(panel, /type="password"/)
   assert.match(panel, /apiKey: ''/)
   assert.match(panel, /fetches that provider&apos;s live\s+model catalog/)
-  assert.match(panel, /imports free or zero-price models automatically/)
-  assert.match(panel, /imports free live models automatically/)
+  assert.match(panel, /imports live models automatically/)
+  assert.match(panel, /free or zero-price models/)
+  assert.match(panel, /free-tier providers/)
   assert.match(panel, /Fetch live models/)
-  assert.match(panel, /free models/)
+  assert.match(panel, /free-tier models/)
   assert.match(panel, /free-tier provider model id by hand/)
   assert.match(panel, /entry\.isFree/)
   assert.match(panel, /modelIdHint/)
@@ -1197,7 +1285,8 @@ test('UI panels render configured and disabled states and separate configuration
     'utf8',
   )
   assert.match(apiKeysPage, /No model IDs are hardcoded/)
-  assert.match(apiKeysPage, /imports free or zero-price models/)
+  assert.match(apiKeysPage, /imports live models automatically/)
+  assert.match(apiKeysPage, /free-tier providers/)
   assert.equal(/deepseek|free models such/i.test(apiKeysPage), false)
 
   const taskDetail = readFileSync(

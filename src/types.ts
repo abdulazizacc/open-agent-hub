@@ -142,6 +142,7 @@ export interface ModelProviderInfo {
   keyHint: string
   maxCredentials?: number
   supportsPublicCatalog?: boolean
+  assumesFreeTier?: boolean
 }
 
 export interface DiscoveredModelEntry {
