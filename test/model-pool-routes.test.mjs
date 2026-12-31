@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { readdirSync, readFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -1253,10 +1253,16 @@ test('catalog reconciliation imports free models where priced and all free-tier 
 })
 
 test('UI panels render configured and disabled states and separate configuration from temporary failures', () => {
-  const panel = readFileSync(
-    new URL('../src/components/ModelKeyPanel.tsx', import.meta.url),
-    'utf8',
-  )
+  const readDirFiles = (dirUrl) =>
+    readdirSync(dirUrl)
+      .sort()
+      .map((name) => readFileSync(new URL(name, dirUrl), 'utf8'))
+  const panel = [
+    readFileSync(new URL('../src/components/ModelKeyPanel.tsx', import.meta.url), 'utf8'),
+    ...readDirFiles(new URL('../src/components/model-keys/', import.meta.url)),
+    readFileSync(new URL('../src/hooks/useModelPool.ts', import.meta.url), 'utf8'),
+    ...readDirFiles(new URL('../src/hooks/modelPool/', import.meta.url)),
+  ].join('\n')
   assert.match(panel, /Model pool ready/)
   assert.match(panel, /No provider keys saved/)
   assert.match(panel, /No enabled models/)
@@ -1289,10 +1295,10 @@ test('UI panels render configured and disabled states and separate configuration
   assert.match(apiKeysPage, /free-tier providers/)
   assert.equal(/deepseek|free models such/i.test(apiKeysPage), false)
 
-  const taskDetail = readFileSync(
-    new URL('../src/pages/TaskDetailPage.tsx', import.meta.url),
-    'utf8',
-  )
+  const taskDetail = [
+    readFileSync(new URL('../src/pages/TaskDetailPage.tsx', import.meta.url), 'utf8'),
+    readFileSync(new URL('../src/components/TaskRoutingSections.tsx', import.meta.url), 'utf8'),
+  ].join('\n')
   assert.match(taskDetail, /Model routing/)
   assert.match(taskDetail, /Selected model/)
   assert.match(taskDetail, /Provider rate limit/)

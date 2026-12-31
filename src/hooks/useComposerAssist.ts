@@ -6,6 +6,7 @@ import {
   type SetStateAction,
 } from 'react'
 import { api } from '../api/client'
+import { errorText } from '../lib/errors'
 import {
   MAX_AUDIO_BYTES,
   MAX_COMPOSER_CHARS,
@@ -39,11 +40,6 @@ interface UseComposerAssistOptions {
   value: string
   setValue: Dispatch<SetStateAction<string>>
   maxLength?: number
-}
-
-function errorText(error: unknown, fallback: string): string {
-  if (error instanceof Error && error.message) return error.message
-  return fallback
 }
 
 export function useComposerAssist({

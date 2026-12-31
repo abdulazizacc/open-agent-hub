@@ -1,13 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
-import { ApiError, api } from '../api/client'
+import { api } from '../api/client'
 import { Notice, PageLoading } from '../components/StateViews'
-
-function errorMessage(error: unknown, fallback: string): string {
-  if (error instanceof ApiError) return error.message
-  if (error instanceof Error && error.message) return error.message
-  return fallback
-}
+import { simpleErrorMessage } from '../lib/errors'
 
 export default function GitHubCallbackPage() {
   const location = useLocation()
@@ -50,7 +45,7 @@ export default function GitHubCallbackPage() {
         })
         .catch((caught: unknown) => {
           setError(
-            errorMessage(
+            simpleErrorMessage(
               caught,
               'Could not continue the GitHub connection. Start again from Projects.',
             ),
@@ -79,7 +74,7 @@ export default function GitHubCallbackPage() {
         })
         .catch((caught: unknown) => {
           setError(
-            errorMessage(
+            simpleErrorMessage(
               caught,
               'Could not finish the GitHub connection. Start again from Projects.',
             ),

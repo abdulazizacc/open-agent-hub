@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer as createHttpServer } from 'node:http'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { cpSync, mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -76,6 +76,32 @@ export function applyWorkerMigrations(stateDir) {
   }
 }
 
+let migratedTemplateDir = null
+const passwordHashCache = new Map()
+
+function getMigratedTemplateDir() {
+  if (!migratedTemplateDir) {
+    const dir = mkdtempSync(join(tmpdir(), 'oah-worker-template-'))
+    applyWorkerMigrations(dir)
+    migratedTemplateDir = dir
+    process.once('exit', () => {
+      try {
+        rmSync(dir, { recursive: true, force: true })
+      } catch {
+        // Ignore cleanup errors on exit.
+      }
+    })
+  }
+  return migratedTemplateDir
+}
+
+async function getCachedPasswordHash(password) {
+  if (!passwordHashCache.has(password)) {
+    passwordHashCache.set(password, await hashPasswordPbkdf2(password))
+  }
+  return passwordHashCache.get(password)
+}
+
 export async function startWorkerServer({
   persistTo,
   migrate = true,
@@ -84,9 +110,15 @@ export async function startWorkerServer({
 } = {}) {
   const ownsState = !persistTo
   const stateDir = persistTo ?? mkdtempSync(join(tmpdir(), 'oah-worker-state-'))
-  if (migrate) applyWorkerMigrations(stateDir)
+  if (migrate) {
+    if (ownsState) {
+      cpSync(getMigratedTemplateDir(), stateDir, { recursive: true })
+    } else {
+      applyWorkerMigrations(stateDir)
+    }
+  }
 
-  const passwordHash = await hashPasswordPbkdf2(password)
+  const passwordHash = await getCachedPasswordHash(password)
   const port = await freePort()
   const baseUrl = `http://127.0.0.1:${port}`
   // wrangler.jsonc may pin HUB_PUBLIC_ORIGIN to the deployed origin; local

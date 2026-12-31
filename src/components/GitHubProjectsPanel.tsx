@@ -1,15 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { ApiError, api } from '../api/client'
+import { api } from '../api/client'
+import { simpleErrorMessage } from '../lib/errors'
 import { useTaskStore } from '../store/TaskStore'
 import type { GitHubRepository, GitHubStatus } from '../types'
 import { EmptyState, Notice, PageLoading } from './StateViews'
-
-function errorMessage(error: unknown, fallback: string): string {
-  if (error instanceof ApiError) return error.message
-  if (error instanceof Error && error.message) return error.message
-  return fallback
-}
 
 function visibilityLabel(visibility: GitHubRepository['visibility']): string {
   if (visibility === 'private') return 'Private'
@@ -63,7 +58,7 @@ export function GitHubProjectsPanel() {
       setStatus(nextStatus)
     } catch (error) {
       setStatusError(
-        errorMessage(error, 'Could not check the GitHub connection. Try again.'),
+        simpleErrorMessage(error, 'Could not check the GitHub connection. Try again.'),
       )
     } finally {
       setStatusLoading(false)
@@ -99,7 +94,7 @@ export function GitHubProjectsPanel() {
       setRepositories([])
       setSelectedIds(new Set())
       setRepositoriesError(
-        errorMessage(error, 'Could not load repositories from GitHub. Try again.'),
+        simpleErrorMessage(error, 'Could not load repositories from GitHub. Try again.'),
       )
     } finally {
       if (requestId === repositoriesRequest.current) {
@@ -135,7 +130,7 @@ export function GitHubProjectsPanel() {
       window.location.assign(targetUrl)
     } catch (error) {
       setConnecting(false)
-      setConnectError(errorMessage(error, 'Could not start the GitHub connection.'))
+      setConnectError(simpleErrorMessage(error, 'Could not start the GitHub connection.'))
     }
   }
 
@@ -161,7 +156,7 @@ export function GitHubProjectsPanel() {
       setSelectedIds(new Set())
       await loadRepositories()
     } catch (error) {
-      setAddError(errorMessage(error, 'The selected repositories could not be added.'))
+      setAddError(simpleErrorMessage(error, 'The selected repositories could not be added.'))
       await loadRepositories()
     } finally {
       setAdding(false)
@@ -186,7 +181,7 @@ export function GitHubProjectsPanel() {
       setNotice('GitHub disconnected. Your registered projects were kept.')
     } catch (error) {
       setConfirmingDisconnect(false)
-      setDisconnectError(errorMessage(error, 'Could not disconnect GitHub.'))
+      setDisconnectError(simpleErrorMessage(error, 'Could not disconnect GitHub.'))
     } finally {
       setDisconnecting(false)
     }

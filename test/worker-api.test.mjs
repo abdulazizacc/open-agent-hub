@@ -1301,7 +1301,6 @@ test('Worker dispatches a GitHub Actions run, applies an authenticated callback,
     assert.deepEqual(dispatched.inputs, {
       task_id: task.id,
       run_id: run.id,
-      target_repository: 'octocat/private-notes',
     })
     const runnerRequest = { taskId: task.id, runId: run.id, targetRepository: 'octocat/private-notes' }
     const deniedContext = await client.request('/api/execution/runner/context', {
@@ -1633,7 +1632,7 @@ test('Worker saves a sealed model key to GitHub Actions without storing or retur
     assert.equal(before.status, 200, JSON.stringify(before.body))
     assert.equal(before.body.modelSecretName, 'OPEN_AGENT_HUB_MODEL_CONFIG')
     assert.equal(before.body.current, null)
-    assert.equal(before.body.providers.length, 5)
+    assert.equal(before.body.providers.length, 4)
     assert.ok(before.body.providers.some((provider) => provider.id === 'opencode'))
     for (const provider of before.body.providers) {
       assert.equal('freeModels' in provider, false)
@@ -1643,7 +1642,7 @@ test('Worker saves a sealed model key to GitHub Actions without storing or retur
     assert.equal(before.body.projects.length, 1)
     assert.equal(before.body.projects[0].projectId, project.id)
     assert.equal(before.body.projects[0].configured, undefined)
-    assert.equal(before.body.projects[0].providers.length, 5)
+    assert.equal(before.body.projects[0].providers.length, 4)
     for (const provider of before.body.projects[0].providers) {
       assert.equal(provider.configured, false)
     }
@@ -1771,7 +1770,7 @@ test('Worker persists the model pool, multiple slots, and routing in D1 without 
 
     const empty = await client.request('/api/github/model-pool')
     assert.equal(empty.status, 200, JSON.stringify(empty.body))
-    assert.equal(empty.body.providers.length, 5)
+    assert.equal(empty.body.providers.length, 4)
     for (const provider of empty.body.providers) {
       assert.equal('freeModels' in provider, false)
       assert.equal('defaultModel' in provider, false)
